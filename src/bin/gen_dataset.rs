@@ -1,0 +1,234 @@
+//! Synthetic dataset generator for GIS Cup 2026.
+//!
+//! Produces a JSON file of building footprints that can be fed directly into
+//! the solver.  Buildings are convex polygons (rectangles optionally rotated)
+//! placed randomly in a 2D area without overlapping.
+//!
+//! Usage:
+//!   cargo run --bin gen_dataset -- --num-buildings 200 --output data/sample.json
+//!   cargo run --bin gen_dataset -- -n 500 --area 2000 --min-size 8 --max-size 40 --seed 42
+
+use clap::Parser;
+use rand::prelude::*;
+use rand::SeedableRng;
+use rand_distr::Uniform;
+use serde::Serialize;
+use std::f64::consts::PI;
+use std::fs;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+#[derive(Parser, Debug)]
+#[command(name = "gen_dataset")]
+#[command(about = "Generate a synthetic building footprint dataset for GIS Cup 2026")]
+struct Args {
+    /// Number of buildings to generate.
+    #[arg(short = 'n', long, default_value = "100")]
+    num_buildings: usize,
+
+    /// Side length of the square area (buildings placed in [0, area] x [0, area]).
+    #[arg(long, default_value = "1000.0")]
+    area: f64,
+
+    /// Minimum building side length.
+    #[arg(long, default_value = "10.0")]
+    min_size: f64,
+
+    /// Maximum building side length.
+    #[arg(long, default_value = "30.0")]
+    max_size: f64,
+
+    /// Allow rotated (non-axis-aligned) buildings.
+    #[arg(long, default_value = "true")]
+    rotate: bool,
+
+    /// Random seed (omit for a random seed).
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Output JSON file path.
+    #[arg(short, long, default_value = "data/sample.json")]
+    output: PathBuf,
+
+    /// Maximum attempts to place each building without overlapping.
+    #[arg(long, default_value = "200")]
+    max_attempts: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Output format (matches io::BuildingRecord)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct BuildingRecord {
+    id: usize,
+    coordinates: Vec<[f64; 2]>,
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+/// An axis-aligned or rotated rectangle, represented as 4 vertices (CCW).
+struct Rect {
+    vertices: [[f64; 2]; 4],
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    angle: f64,
+}
+
+impl Rect {
+    fn new(cx: f64, cy: f64, w: f64, h: f64, angle: f64) -> Self {
+        let (sa, ca) = angle.sin_cos();
+        let hw = w / 2.0;
+        let hh = h / 2.0;
+        // Four corners in local space, rotated and translated
+        let corners = [
+            [-hw, -hh],
+            [hw, -hh],
+            [hw, hh],
+            [-hw, hh],
+        ];
+        let vertices = corners.map(|[lx, ly]| {
+            [cx + lx * ca - ly * sa, cy + lx * sa + ly * ca]
+        });
+        Self { vertices, cx, cy, half_w: hw, half_h: hh, angle }
+    }
+
+    /// Axis-aligned bounding box.
+    fn aabb(&self) -> [f64; 4] {
+        let xs = self.vertices.map(|v| v[0]);
+        let ys = self.vertices.map(|v| v[1]);
+        [
+            xs.iter().cloned().fold(f64::INFINITY, f64::min),
+            ys.iter().cloned().fold(f64::INFINITY, f64::min),
+            xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        ]
+    }
+
+    /// SAT (Separating Axis Theorem) overlap test with another rect.
+    fn overlaps(&self, other: &Rect) -> bool {
+        sat_overlap(self, other)
+    }
+}
+
+/// Project all vertices onto axis (ax, ay), return (min, max).
+fn project(verts: &[[f64; 2]], ax: f64, ay: f64) -> (f64, f64) {
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+    for &[x, y] in verts {
+        let d = x * ax + y * ay;
+        mn = mn.min(d);
+        mx = mx.max(d);
+    }
+    (mn, mx)
+}
+
+fn sat_overlap(a: &Rect, b: &Rect) -> bool {
+    // Test 4 axes: normals of each edge of both rectangles
+    let axes: [[f64; 2]; 4] = {
+        let (sa, ca) = a.angle.sin_cos();
+        let (sb, cb) = b.angle.sin_cos();
+        [[ca, sa], [-sa, ca], [cb, sb], [-sb, cb]]
+    };
+    for [ax, ay] in axes {
+        let (a_min, a_max) = project(&a.vertices, ax, ay);
+        let (b_min, b_max) = project(&b.vertices, ax, ay);
+        if a_max <= b_min || b_max <= a_min {
+            return false; // Separating axis found — no overlap
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let args = Args::parse();
+
+    // Create output directory if needed
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).expect("Failed to create output directory");
+        }
+    }
+
+    let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
+    println!("Seed: {seed}");
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+
+    let size_dist = Uniform::new(args.min_size, args.max_size);
+    let angle_dist = Uniform::new(0.0_f64, PI / 2.0);
+    let pos_dist = Uniform::new(0.0_f64, args.area);
+
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut buildings: Vec<BuildingRecord> = Vec::new();
+
+    let mut attempts_total = 0usize;
+
+    while buildings.len() < args.num_buildings {
+        let mut placed_this = false;
+
+        for _ in 0..args.max_attempts {
+            attempts_total += 1;
+            let w = size_dist.sample(&mut rng);
+            let h = size_dist.sample(&mut rng);
+            let angle = if args.rotate { angle_dist.sample(&mut rng) } else { 0.0 };
+            let cx = pos_dist.sample(&mut rng);
+            let cy = pos_dist.sample(&mut rng);
+
+            let rect = Rect::new(cx, cy, w, h, angle);
+
+            // Check AABB is within bounds
+            let [min_x, min_y, max_x, max_y] = rect.aabb();
+            if min_x < 0.0 || min_y < 0.0 || max_x > args.area || max_y > args.area {
+                continue;
+            }
+
+            // Check for overlap with all placed buildings (with a small gap)
+            let gap = 2.0;
+            let padded = Rect::new(cx, cy, w + gap * 2.0, h + gap * 2.0, angle);
+            if placed.iter().any(|p| padded.overlaps(p)) {
+                continue;
+            }
+
+            // Accept
+            let id = buildings.len();
+            let coords: Vec<[f64; 2]> = rect.vertices.iter().map(|&v| v).collect();
+            buildings.push(BuildingRecord { id, coordinates: coords });
+            placed.push(rect);
+            placed_this = true;
+            break;
+        }
+
+        if !placed_this {
+            eprintln!(
+                "Warning: could only place {} of {} buildings (area too dense)",
+                buildings.len(),
+                args.num_buildings
+            );
+            break;
+        }
+    }
+
+    println!(
+        "Placed {} buildings in {:.0}x{:.0} area ({} total placement attempts)",
+        buildings.len(),
+        args.area,
+        args.area,
+        attempts_total,
+    );
+
+    let json = serde_json::to_string_pretty(&buildings).expect("JSON serialization failed");
+    fs::write(&args.output, json).expect("Failed to write output file");
+    println!("Written to {:?}", args.output);
+}
