@@ -441,4 +441,102 @@ mod edge_cases {
             "Union coverage ({cov_union}) should be ≥ max-single ({}, {})", cov_a, cov_b
         );
     }
+
+    // ------------------------------------------------------------------
+    // 10. CoverageState — incremental union coverage
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn coverage_state_zero_before_any_antenna() {
+        use crate::coverage::CoverageState;
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b];
+        let rtree = build_rtree(&buildings);
+        let state = CoverageState::new(&buildings, &rtree, 2.0);
+        assert_eq!(state.service_score(), 0);
+        assert!(state.coverage[0] < EPS);
+    }
+
+    #[test]
+    fn coverage_state_incremental_update_is_union() {
+        use crate::coverage::CoverageState;
+        // Building 10×10. Two antennas on opposite edges.
+        // Each alone sees ~25% (facing side only).
+        // Together they should cover the two facing sides = ~50%.
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b];
+        let rtree = build_rtree(&buildings);
+        let mut state = CoverageState::new(&buildings, &rtree, 2.0);
+
+        let ant1 = Point::new(5.0, 0.0);  // bottom edge
+        let ant2 = Point::new(5.0, 10.0); // top edge
+
+        state.place_antenna(ant1, 1.1); // tau > 1 so no building gets serviced yet
+        let cov1 = state.coverage[0];
+
+        state.place_antenna(ant2, 1.1);
+        let cov2 = state.coverage[0];
+
+        assert!(cov2 > cov1, "Adding second antenna should increase union coverage");
+        assert!(cov2 >= 0.40, "Two opposite antennas should together see ≥ 40%, got {cov2}");
+    }
+
+    #[test]
+    fn coverage_state_serviced_flag_set_at_threshold() {
+        use crate::coverage::CoverageState;
+        // Single building, low tau=0.20. An antenna on its edge should service it.
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b];
+        let rtree = build_rtree(&buildings);
+        let mut state = CoverageState::new(&buildings, &rtree, 2.0);
+
+        let ant = Point::new(5.0, 0.0);
+        state.place_antenna(ant, 0.20);
+        // Coverage ≈ 25% ≥ tau 20% → should be serviced
+        assert!(state.serviced[0], "Building should be marked serviced at tau=0.20");
+        assert_eq!(state.service_score(), 1);
+    }
+
+    #[test]
+    fn coverage_state_marginal_gain_counts_correct() {
+        use crate::coverage::CoverageState;
+        // Three buildings: b0 (antenna on its right edge), a wide short blocker,
+        // and b1 hidden behind the blocker.
+        //
+        //   [b0(0-4,0-4)]  gap  [blocker(6-16,0-4)]  gap  [b1(18-22,0-4)]
+        //   antenna at (4,2) — right edge of b0, mid-height
+        //
+        // Antenna sees b0's right edge (collinear, always visible) → 4/16=25% ≥ τ=20%.
+        // Blocker left face = 4 / perimeter 28 ≈ 14% < τ → not serviced.
+        // All sight lines to b1 cross the blocker's interior → b1 not serviced.
+        let b0      = make_rect(0,  0.0, 0.0,  4.0, 4.0);
+        let blocker = make_rect(1,  6.0, 0.0, 10.0, 4.0); // wide: face/perimeter ≈ 14% < τ
+        let b1      = make_rect(2, 18.0, 0.0,  4.0, 4.0);
+        let buildings = vec![b0, blocker, b1];
+        let rtree = build_rtree(&buildings);
+        let state = CoverageState::new(&buildings, &rtree, 2.0);
+
+        let ant_near = Point::new(4.0, 2.0); // right edge of b0, mid-height
+        let gain = state.marginal_gain(ant_near, 0.20);
+        // b0: right edge visible (collinear guard, not blocked) → 25% ≥ 20% → serviced.
+        // blocker: left face ≈ 14% < 20% → not serviced.
+        // b1: all sight lines cross blocker interior → 0% → not serviced.
+        assert_eq!(gain, 1, "Antenna near b0 should gain exactly 1 building (b1 is blocked)");
+    }
+
+    #[test]
+    fn coverage_state_already_serviced_not_double_counted() {
+        use crate::coverage::CoverageState;
+        let b = make_rect(0, 0.0, 0.0, 4.0, 4.0);
+        let buildings = vec![b];
+        let rtree = build_rtree(&buildings);
+        let mut state = CoverageState::new(&buildings, &rtree, 2.0);
+
+        state.place_antenna(Point::new(2.0, 0.0), 0.20);
+        assert!(state.serviced[0]);
+
+        // marginal_gain for a second antenna should be 0 (already serviced)
+        let gain = state.marginal_gain(Point::new(2.0, 4.0), 0.20);
+        assert_eq!(gain, 0, "Already-serviced building should not be counted again");
+    }
 }

@@ -55,6 +55,17 @@ Current: coverage = max over individual antennas (approximation).
 Correct: a boundary point is visible if visible from ANY antenna (union of intervals).
 This matters when multiple antennas each see different parts of a building.
 
+### Phase 5: Test and refine (TODO)
+
+Generate multiple test datasets, measure how long it takes to solve them. Check for any errors or edge cases,
+fix them. Keep doing this until you are sure we are solving the competition correctly. make sure we have test 
+cases that can find any errors when we start to optimize the cod.
+
+### Phase 6: Optimize (TODO)
+
+On differen branches, test different approaches to significantly optimize the solution without compromising
+solution quality. keep iterating until we cannot significantly reduce latency.
+
 ## Key TODOs for Competition Readiness
 
 1. **[ ] Test with sample dataset** (available March 31st)
