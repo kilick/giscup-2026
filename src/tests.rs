@@ -541,3 +541,222 @@ mod edge_cases {
         assert_eq!(gain, 0, "Already-serviced building should not be counted again");
     }
 }
+
+// ======================================================================
+// Brute-force optimality checker
+// ======================================================================
+
+#[cfg(test)]
+mod brute_force {
+    use crate::geometry::*;
+    use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots};
+    use crate::visibility::compute_coverage_from_set;
+    use rstar::RTree;
+
+    fn make_rect(id: usize, x: f64, y: f64, w: f64, h: f64) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(x,     y),
+            Point::new(x + w, y),
+            Point::new(x + w, y + h),
+            Point::new(x,     y + h),
+        ])
+    }
+
+    fn build_rtree(buildings: &[Polygon]) -> RTree<PolygonEnvelope> {
+        RTree::bulk_load(buildings.iter().map(PolygonEnvelope::from_polygon).collect())
+    }
+
+    /// Count serviced buildings for a given set of antenna positions.
+    fn count_serviced(
+        antennas: &[Point],
+        buildings: &[Polygon],
+        rtree: &RTree<PolygonEnvelope>,
+        tau: f64,
+    ) -> usize {
+        buildings.iter().filter(|b| {
+            compute_coverage_from_set(antennas, b, buildings, rtree) >= tau
+        }).count()
+    }
+
+    /// Brute-force: try all combinations of k positions from candidates,
+    /// return the best score.
+    fn brute_force_optimal(
+        candidates: &[Point],
+        k: usize,
+        buildings: &[Polygon],
+        rtree: &RTree<PolygonEnvelope>,
+        tau: f64,
+    ) -> usize {
+        if k == 0 { return 0; }
+        let n = candidates.len();
+        assert!(k <= n, "k={k} > candidates={n}");
+
+        let mut best = 0;
+        // Generate combinations using iterative index tracking
+        let mut indices: Vec<usize> = (0..k).collect();
+
+        loop {
+            let antennas: Vec<Point> = indices.iter().map(|&i| candidates[i]).collect();
+            let score = count_serviced(&antennas, buildings, rtree, tau);
+            if score > best {
+                best = score;
+            }
+
+            // Advance to next combination
+            let mut i = k;
+            loop {
+                if i == 0 { return best; } // exhausted all combinations
+                i -= 1;
+                indices[i] += 1;
+                if indices[i] <= n - k + i { break; }
+            }
+            for j in (i + 1)..k {
+                indices[j] = indices[j - 1] + 1;
+            }
+        }
+    }
+
+    /// Small scenario: 4 buildings in a row, k=1, τ=0.3
+    /// Greedy should find the optimal single antenna placement.
+    #[test]
+    fn greedy_matches_optimal_4_buildings_k1() {
+        let buildings = vec![
+            make_rect(0, 0.0,  0.0, 5.0, 5.0),
+            make_rect(1, 8.0,  0.0, 5.0, 5.0),
+            make_rect(2, 16.0, 0.0, 5.0, 5.0),
+            make_rect(3, 24.0, 0.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let tau = 0.3;
+        let k = 1;
+
+        let cands = generate_candidates(&buildings, 2.0, &rtree);
+        let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
+
+        let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
+        let greedy_solutions = greedy_placement_with_snapshots(
+            k, tau, &buildings, &cands, &rtree, &[],
+        );
+        let greedy_score = count_serviced(
+            &greedy_solutions[0].antennas, &buildings, &rtree, tau,
+        );
+
+        assert_eq!(
+            greedy_score, optimal,
+            "Greedy ({greedy_score}) should match optimal ({optimal}) for k=1"
+        );
+    }
+
+    /// 4 buildings in a square, k=2, τ=0.3
+    /// Greedy should find optimal or near-optimal.
+    #[test]
+    fn greedy_matches_optimal_4_buildings_k2() {
+        let buildings = vec![
+            make_rect(0, 0.0,  0.0,  5.0, 5.0),
+            make_rect(1, 10.0, 0.0,  5.0, 5.0),
+            make_rect(2, 0.0,  10.0, 5.0, 5.0),
+            make_rect(3, 10.0, 10.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let tau = 0.3;
+        let k = 2;
+
+        let cands = generate_candidates(&buildings, 2.0, &rtree);
+        let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
+
+        let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
+        let greedy_solutions = greedy_placement_with_snapshots(
+            k, tau, &buildings, &cands, &rtree, &[],
+        );
+        let greedy_score = count_serviced(
+            &greedy_solutions[0].antennas, &buildings, &rtree, tau,
+        );
+
+        // Greedy on submodular functions guarantees >= (1-1/e) * optimal ≈ 63%
+        // For small instances it should usually find optimal.
+        assert!(
+            greedy_score >= optimal,
+            "Greedy ({greedy_score}) should match optimal ({optimal}) for this small instance"
+        );
+    }
+
+    /// 6 buildings in two clusters, k=2, τ=0.5
+    /// Tests that greedy correctly places one antenna per cluster.
+    #[test]
+    fn greedy_vs_optimal_two_clusters_k2() {
+        // Cluster 1: three buildings close together
+        // Cluster 2: three buildings close together, far away
+        let buildings = vec![
+            make_rect(0, 0.0,  0.0, 4.0, 4.0),
+            make_rect(1, 6.0,  0.0, 4.0, 4.0),
+            make_rect(2, 3.0,  6.0, 4.0, 4.0),
+            make_rect(3, 50.0, 0.0, 4.0, 4.0),
+            make_rect(4, 56.0, 0.0, 4.0, 4.0),
+            make_rect(5, 53.0, 6.0, 4.0, 4.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let tau = 0.5;
+        let k = 2;
+
+        let cands = generate_candidates(&buildings, 2.0, &rtree);
+        let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
+
+        let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
+        let greedy_solutions = greedy_placement_with_snapshots(
+            k, tau, &buildings, &cands, &rtree, &[],
+        );
+        let greedy_score = count_serviced(
+            &greedy_solutions[0].antennas, &buildings, &rtree, tau,
+        );
+
+        // For k=2 with well-separated clusters, greedy should be optimal
+        assert_eq!(
+            greedy_score, optimal,
+            "Greedy ({greedy_score}) vs optimal ({optimal}) for two-cluster layout"
+        );
+    }
+
+    /// Stress test: 9 buildings in a 3x3 grid, k=3, τ=0.3
+    /// This is larger but still feasible for brute force with reduced candidates.
+    #[test]
+    fn greedy_near_optimal_3x3_grid_k3() {
+        let mut buildings = Vec::new();
+        for row in 0..3 {
+            for col in 0..3 {
+                buildings.push(make_rect(
+                    row * 3 + col,
+                    col as f64 * 10.0,
+                    row as f64 * 10.0,
+                    5.0, 5.0,
+                ));
+            }
+        }
+        let rtree = build_rtree(&buildings);
+        let tau = 0.3;
+        let k = 3;
+
+        // Use coarse spacing to keep candidate count manageable for brute force
+        let cands = generate_candidates(&buildings, 5.0, &rtree);
+        let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
+
+        let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
+        let greedy_solutions = greedy_placement_with_snapshots(
+            k, tau, &buildings, &cands, &rtree, &[],
+        );
+        let greedy_score = count_serviced(
+            &greedy_solutions[0].antennas, &buildings, &rtree, tau,
+        );
+
+        // Greedy guarantees at least 63% of optimal
+        let min_expected = ((1.0 - 1.0_f64.exp().recip()) * optimal as f64).floor() as usize;
+        assert!(
+            greedy_score >= min_expected,
+            "Greedy ({greedy_score}) below submodular guarantee ({min_expected}) vs optimal ({optimal})"
+        );
+        // In practice, greedy usually finds optimal for small instances
+        println!(
+            "3x3 grid k=3: greedy={greedy_score} optimal={optimal} ({} candidates)",
+            cand_points.len()
+        );
+    }
+}
