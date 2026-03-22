@@ -6,8 +6,9 @@
 //! 2. **Local search / simulated annealing** — refine the greedy solution by
 //!    perturbing antenna positions.
 
-use crate::coverage::CoverageState;
+use crate::coverage::{CoverageState, SampledBuilding};
 use crate::geometry::*;
+use crate::visibility::is_visible;
 use log::info;
 use rand::prelude::*;
 use rayon::prelude::*;
@@ -303,12 +304,27 @@ pub fn greedy_placement_with_snapshots(
 // Local search refinement (simulated annealing)
 // ---------------------------------------------------------------------------
 
-/// Refine a solution using simulated annealing.
+/// Refine a solution using simulated annealing with an **incremental warm start**.
 ///
-/// Perturbation moves:
-/// - Slide an antenna along its current building edge
-/// - Move an antenna to a random candidate position
-/// - Swap two antenna positions
+/// ### Key design: incremental coverage state
+///
+/// The naive approach calls `evaluate_service_score` every iteration, which
+/// rebuilds `CoverageState` from all k antennas — O(k × n_samples) per move.
+/// For k = 200 and 50 000 iterations that is ~10^7 visibility queries just
+/// for bookkeeping.
+///
+/// Instead we maintain:
+/// - `antenna_sees[a][b][s]` — does antenna `a` see sample `s` of building `b`?
+///   Computed once per antenna when it is placed or moved.
+/// - `vis_count[b][s]` — number of antennas currently seeing that sample.
+///   A sample is visible iff `vis_count > 0`.
+///
+/// A move (antenna `i`: old_pos → new_pos) costs O(n_buildings × n_samples):
+/// - **Evaluate**: for each sample, subtract the old contribution, add the new,
+///   and count buildings that flip across τ.  Read-only; no state changes.
+/// - **Apply** (if accepted): update `vis_count`, `coverage`, `serviced`, `score`.
+///
+/// This is a factor of k/2 faster than the old approach (≈100× for k = 200).
 pub fn simulated_annealing(
     initial: Solution,
     tau: f64,
@@ -319,30 +335,127 @@ pub fn simulated_annealing(
     initial_temp: f64,
     cooling_rate: f64,
 ) -> Solution {
+    if initial.antennas.is_empty() || candidates.is_empty() {
+        return initial;
+    }
+
     let mut rng = thread_rng();
-    let mut current = initial.clone();
-    let mut best = initial;
+    let n_buildings = buildings.len();
+
+    // --- Build sampled buildings (same density as CoverageState) ---
+    let sampled: Vec<SampledBuilding> = buildings
+        .iter()
+        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .collect();
+
+    // --- Warm start: precompute per-antenna visibility from greedy solution ---
+    let k = initial.antennas.len();
+    info!(
+        "SA warm start: building per-antenna visibility for {} antennas × {} buildings",
+        k, n_buildings
+    );
+    // antenna_sees[a] is a flat bool matrix over (b, s) stored as Vec<Vec<bool>>.
+    let mut antenna_sees: Vec<Vec<Vec<bool>>> = initial
+        .antennas
+        .iter()
+        .map(|&ant_pos| {
+            sampled
+                .iter()
+                .zip(buildings.iter())
+                .map(|(sb, bld)| {
+                    sb.samples
+                        .iter()
+                        .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+
+    // vis_count[b][s] = number of antennas currently illuminating sample s.
+    let mut vis_count: Vec<Vec<u8>> = sampled
+        .iter()
+        .map(|sb| vec![0u8; sb.samples.len()])
+        .collect();
+    for sees in &antenna_sees {
+        for (b, b_sees) in sees.iter().enumerate() {
+            for (s, &v) in b_sees.iter().enumerate() {
+                if v {
+                    vis_count[b][s] = vis_count[b][s].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // Derive coverage and serviced from vis_count.
+    let mut coverage: Vec<f64> = (0..n_buildings)
+        .map(|b| {
+            let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+            sampled[b].coverage(&mask)
+        })
+        .collect();
+    let mut serviced: Vec<bool> = coverage.iter().map(|&c| c >= tau).collect();
+    let mut score: usize = serviced.iter().filter(|&&s| s).count();
+
+    let mut current_antennas = initial.antennas.clone();
+    let mut best_antennas = current_antennas.clone();
+    let mut best_score = score;
     let mut temp = initial_temp;
 
+    info!("SA starting: initial score = {} (greedy warm start)", score);
+
     for iter in 0..max_iterations {
-        if current.antennas.is_empty() {
-            break;
+        let ant_idx = rng.gen_range(0..k);
+        let new_pos = candidates[rng.gen_range(0..candidates.len())].position;
+
+        // Skip no-op moves.
+        let old_pos = current_antennas[ant_idx];
+        if (new_pos.x - old_pos.x).abs() < EPS && (new_pos.y - old_pos.y).abs() < EPS {
+            temp *= cooling_rate;
+            continue;
         }
 
-        // Choose a random perturbation
-        let antenna_idx = rng.gen_range(0..current.antennas.len());
+        // --- Evaluate: compute visibility of new position (read-only) ---
+        let new_sees: Vec<Vec<bool>> = sampled
+            .iter()
+            .zip(buildings.iter())
+            .map(|(sb, bld)| {
+                sb.samples
+                    .iter()
+                    .map(|&(pt, _)| is_visible(new_pos, pt, bld.id, buildings, rtree))
+                    .collect()
+            })
+            .collect();
 
-        // Move to a random candidate position
-        let new_cand = &candidates[rng.gen_range(0..candidates.len())];
-        let mut new_antennas = current.antennas.clone();
-        new_antennas[antenna_idx] = new_cand.position;
+        // Compute score delta without modifying state.
+        let old_sees = &antenna_sees[ant_idx];
+        let mut delta: i64 = 0;
+        for b in 0..n_buildings {
+            if sampled[b].perimeter < EPS {
+                continue;
+            }
+            let was_serviced = serviced[b];
+            let mut new_vis_len = 0.0f64;
+            for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                let count = vis_count[b][s];
+                let loses = old_sees[b][s] as u8;
+                let gains = new_sees[b][s] as u8;
+                let new_count = count.saturating_sub(loses) + gains;
+                if new_count > 0 {
+                    new_vis_len += w;
+                }
+            }
+            let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+            let now_serviced = new_cov >= tau;
+            if now_serviced && !was_serviced {
+                delta += 1;
+            }
+            if !now_serviced && was_serviced {
+                delta -= 1;
+            }
+        }
 
-        // Evaluate new solution
-        let new_score = evaluate_service_score(&new_antennas, tau, buildings, rtree);
-
-        let delta = new_score as i64 - current.service_score as i64;
-
-        // Accept or reject
+        // --- Accept / reject ---
         let accept = if delta > 0 {
             true
         } else {
@@ -351,16 +464,46 @@ pub fn simulated_annealing(
         };
 
         if accept {
-            current.antennas = new_antennas;
-            current.service_score = new_score;
+            // Apply the move: update vis_count, coverage, serviced, score.
+            for b in 0..n_buildings {
+                if sampled[b].perimeter < EPS {
+                    continue;
+                }
+                let mut changed = false;
+                for s in 0..sampled[b].samples.len() {
+                    let o = antenna_sees[ant_idx][b][s];
+                    let n = new_sees[b][s];
+                    if o != n {
+                        if o {
+                            vis_count[b][s] -= 1;
+                        } else {
+                            vis_count[b][s] += 1;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                    let new_cov = sampled[b].coverage(&mask);
+                    let was = serviced[b];
+                    let now = new_cov >= tau;
+                    coverage[b] = new_cov;
+                    serviced[b] = now;
+                    if now && !was {
+                        score += 1;
+                    }
+                    if !now && was {
+                        score -= 1;
+                    }
+                }
+            }
+            antenna_sees[ant_idx] = new_sees;
+            current_antennas[ant_idx] = new_pos;
 
-            if new_score > best.service_score {
-                best.antennas = current.antennas.clone();
-                best.service_score = new_score;
-                info!(
-                    "  SA iter {}: new best score = {}",
-                    iter, best.service_score
-                );
+            if score > best_score {
+                best_score = score;
+                best_antennas = current_antennas.clone();
+                info!("  SA iter {}: new best score = {}", iter, best_score);
             }
         }
 
@@ -369,20 +512,25 @@ pub fn simulated_annealing(
         if iter % 1000 == 0 {
             info!(
                 "  SA iter {}: current = {}, best = {}, temp = {:.4}",
-                iter, current.service_score, best.service_score, temp
+                iter, score, best_score, temp
             );
         }
     }
 
-    // Recompute serviced buildings for best solution
-    best.serviced_buildings = compute_serviced_buildings(&best.antennas, tau, buildings, rtree);
-    best.service_score = best.serviced_buildings.len();
+    // Recompute serviced building IDs for the best antenna set.
+    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree);
+    info!("SA complete: best score = {}", best_score);
 
-    info!("SA complete: best score = {}", best.service_score);
-    best
+    Solution {
+        antennas: best_antennas,
+        serviced_buildings: best_serviced,
+        service_score: best_score,
+    }
 }
 
 /// Evaluate the service score for a set of antennas using proper union coverage.
+/// Kept for use in tests and external callers; SA uses its own incremental state.
+#[allow(dead_code)]
 pub fn evaluate_service_score(
     antennas: &[Point],
     tau: f64,
@@ -467,6 +615,47 @@ mod tests {
         assert!(
             solutions[1].service_score >= solutions[0].service_score,
             "More antennas should not reduce service score"
+        );
+    }
+
+    #[test]
+    fn test_sa_warmstart_does_not_regress() {
+        // 10 well-separated buildings in a row.  Greedy with k=5 should service ~5.
+        // SA from that warm start should service >= greedy score.
+        let buildings: Vec<Polygon> = (0..10)
+            .map(|i| make_square(i, i as f64 * 20.0, 0.0, 6.0))
+            .collect();
+        let rtree = RTree::bulk_load(
+            buildings.iter().map(PolygonEnvelope::from_polygon).collect(),
+        );
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        let mut greedy_solutions =
+            greedy_placement_with_snapshots(5, 0.3, &buildings, &candidates, &rtree, &[]);
+        let greedy = greedy_solutions.pop().unwrap();
+        let greedy_score = greedy.service_score;
+        let greedy_k = greedy.antennas.len(); // may be < 5 if greedy stops early
+
+        let refined = simulated_annealing(
+            greedy,
+            0.3,
+            &buildings,
+            &candidates,
+            &rtree,
+            500,   // small iteration count for a fast test
+            10.0,
+            0.99,
+        );
+
+        assert!(
+            refined.service_score >= greedy_score,
+            "SA should not reduce the greedy score (got {} < {})",
+            refined.service_score, greedy_score
+        );
+        assert_eq!(
+            refined.antennas.len(),
+            greedy_k,
+            "SA should preserve the antenna count from the initial solution"
         );
     }
 }
