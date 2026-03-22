@@ -84,11 +84,18 @@ write_submission_file(path, &results)
 - Outward normal for a CCW polygon edge (dx, dy): rotate right → `(dy, -dx)` normalized
 - `EPS = 1e-9` for floating-point comparisons; `1e-6` for collinearity in the midpoint guard
 
+## Plan Tracking
+
+- Always keep `plan.md` in the project root up to date with current status, priorities, and next steps.
+- When completing work, update `plan.md` to reflect what was done and what remains.
+- When starting new work, check `plan.md` first for context and priorities.
+
 ## Branch / PR Workflow
 
+- Any new significant component must be on its own branch, pushed to remote, and merged to master via PR.
 - Branch from the latest merged state (`master` or latest feature branch if PRs are pending)
 - After squash-merge, rebase dependent branches: `git rebase origin/master` (git will skip already-applied commits)
-- All 38 tests must pass before creating a PR: `cargo test`
+- All tests must pass before creating a PR: `cargo test`
 - Use `gh pr create` and `gh pr merge --squash --delete-branch` via `"/c/Program Files/GitHub CLI/gh.exe"`
 
 ## Pending Work (in priority order)
