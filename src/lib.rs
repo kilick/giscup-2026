@@ -1,0 +1,11 @@
+//! GIS Cup 2026 — library crate for benchmarking and integration testing.
+//!
+//! The main entry point is `src/main.rs`.  This file re-exports the internal
+//! modules so that `benches/` and external tests can reference them without
+//! duplicating the module tree.
+
+pub mod coverage;
+pub mod geometry;
+pub mod io;
+pub mod optimizer;
+pub mod visibility;
