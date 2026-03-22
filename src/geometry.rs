@@ -38,6 +38,7 @@ impl Point {
 
     /// Angle from this point to another, in radians [-π, π].
     #[inline]
+    #[allow(dead_code)]
     pub fn angle_to(self, other: Point) -> f64 {
         (other.y - self.y).atan2(other.x - self.x)
     }
@@ -50,6 +51,7 @@ impl Point {
 
     /// Dot product of vectors (self→a) · (self→b).
     #[inline]
+    #[allow(dead_code)]
     pub fn dot(self, a: Point, b: Point) -> f64 {
         (a.x - self.x) * (b.x - self.x) + (a.y - self.y) * (b.y - self.y)
     }
@@ -196,11 +198,13 @@ impl Polygon {
     }
 
     /// Number of edges.
+    #[allow(dead_code)]
     pub fn num_edges(&self) -> usize {
         self.vertices.len()
     }
 
     /// Get the i-th edge as a Segment.
+    #[allow(dead_code)]
     pub fn edge(&self, i: usize) -> Segment {
         let n = self.vertices.len();
         Segment::new(self.vertices[i], self.vertices[(i + 1) % n])
@@ -218,6 +222,7 @@ impl Polygon {
     }
 
     /// Signed area (positive if CCW, negative if CW).
+    #[allow(dead_code)]
     pub fn signed_area(&self) -> f64 {
         let n = self.vertices.len();
         let mut area = 0.0;
@@ -245,6 +250,7 @@ impl Polygon {
     }
 
     /// Centroid of the polygon.
+    #[allow(dead_code)]
     pub fn centroid(&self) -> Point {
         let n = self.vertices.len() as f64;
         let sx: f64 = self.vertices.iter().map(|v| v.x).sum();
