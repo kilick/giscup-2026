@@ -15,7 +15,7 @@ mod tests;
 
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
-use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots, simulated_annealing};
+use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, simulated_annealing};
 use crate::svg::{render_svg, SvgColors};
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
@@ -52,6 +52,11 @@ struct Args {
     /// Candidate sampling spacing (smaller = more candidates = slower but better).
     #[arg(long, default_value = "5.0")]
     spacing: f64,
+
+    /// Coverage samples per unit length for greedy (lower = faster, less accurate ranking).
+    /// Default 2.0. Use 0.5 for ~4x faster greedy with minimal quality loss.
+    #[arg(long, default_value = "2.0")]
+    greedy_spu: f64,
 
     /// Enable simulated annealing refinement.
     #[arg(long, default_value = "false")]
@@ -188,8 +193,8 @@ fn main() {
         let greedy_start = Instant::now();
         info!("=== Solving τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?}) ===");
 
-        let mut solutions = greedy_placement_with_snapshots(
-            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks,
+        let mut solutions = greedy_placement_with_snapshots_spu(
+            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, args.greedy_spu,
         );
         let greedy_elapsed = greedy_start.elapsed();
         info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
