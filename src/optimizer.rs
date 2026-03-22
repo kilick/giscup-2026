@@ -106,9 +106,30 @@ pub fn greedy_placement(
     candidates: &[Candidate],
     rtree: &RTree<PolygonEnvelope>,
 ) -> Solution {
-    // 2 samples per unit length on each edge (matches previous density)
+    greedy_placement_with_snapshots(k, tau, buildings, candidates, rtree, &[])
+        .pop()
+        .expect("greedy_placement_with_snapshots returned empty vec")
+}
+
+/// Run greedy up to `k` antennas, capturing snapshots at the given `snapshot_ks`.
+///
+/// `snapshot_ks` must be sorted ascending and all ≤ k.
+/// Returns one Solution per snapshot_k (in order), plus the final solution at k.
+/// If `snapshot_ks` is empty, returns only the final solution at k.
+pub fn greedy_placement_with_snapshots(
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    snapshot_ks: &[usize],
+) -> Vec<Solution> {
     let mut state = CoverageState::new(buildings, rtree, 2.0);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
+    let mut solutions: Vec<Solution> = Vec::new();
+
+    // snapshot_ks sorted ascending; track which we've emitted
+    let mut snap_iter = snapshot_ks.iter().peekable();
 
     for round in 0..k {
         info!(
@@ -117,7 +138,6 @@ pub fn greedy_placement(
             buildings.len() - state.service_score()
         );
 
-        // Evaluate all candidates in parallel using the shared (read-only) state
         let gains: Vec<(usize, usize)> = candidates
             .par_iter()
             .enumerate()
@@ -144,7 +164,6 @@ pub fn greedy_placement(
             best_gain,
         );
 
-        // Update coverage state incrementally (union)
         state.place_antenna(best_candidate.position, tau);
 
         info!(
@@ -153,8 +172,19 @@ pub fn greedy_placement(
             state.service_score()
         );
 
+        // Capture snapshot if this round matches a requested k
+        let antennas_placed = round + 1;
+        while snap_iter.peek() == Some(&&antennas_placed) {
+            snap_iter.next();
+            solutions.push(Solution {
+                antennas: placed_antennas.clone(),
+                serviced_buildings: state.serviced_ids(),
+                service_score: state.service_score(),
+            });
+        }
+
         if best_gain == 0 {
-            info!("  No further gain possible, stopping early at {} antennas", round + 1);
+            info!("  No further gain possible, stopping early at {} antennas", antennas_placed);
             break;
         }
     }
@@ -162,11 +192,13 @@ pub fn greedy_placement(
     let service_score = state.service_score();
     info!("Greedy placement complete: service score = {}", service_score);
 
-    Solution {
+    solutions.push(Solution {
         antennas: placed_antennas,
         serviced_buildings: state.serviced_ids(),
         service_score,
-    }
+    });
+
+    solutions
 }
 
 // ---------------------------------------------------------------------------
@@ -287,20 +319,52 @@ pub fn compute_serviced_buildings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstar::RTree;
+    use crate::geometry::PolygonEnvelope;
+
+    fn make_square(id: usize, x: f64, y: f64, size: f64) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(x, y),
+            Point::new(x + size, y),
+            Point::new(x + size, y + size),
+            Point::new(x, y + size),
+        ])
+    }
 
     #[test]
     fn test_candidate_generation() {
-        let square = Polygon::new(
-            0,
-            vec![
-                Point::new(0.0, 0.0),
-                Point::new(10.0, 0.0),
-                Point::new(10.0, 10.0),
-                Point::new(0.0, 10.0),
-            ],
-        );
+        let square = make_square(0, 0.0, 0.0, 10.0);
         let candidates = generate_candidates(&[square], 5.0);
         // Should have at least vertices (4) + midpoints (4)
         assert!(candidates.len() >= 8, "Expected >= 8 candidates, got {}", candidates.len());
+    }
+
+    #[test]
+    fn test_greedy_snapshots_produce_correct_k_solutions() {
+        // Two separate buildings far apart.
+        // A single antenna should service the nearer one; two antennas service both.
+        let b0 = make_square(0, 0.0, 0.0, 4.0);
+        let b1 = make_square(1, 100.0, 0.0, 4.0);
+        let buildings = vec![b0, b1];
+        let rtree = RTree::bulk_load(
+            buildings.iter().map(PolygonEnvelope::from_polygon).collect(),
+        );
+        let candidates = generate_candidates(&buildings, 2.0);
+
+        // Run up to k=2 with a snapshot at k=1
+        let solutions = greedy_placement_with_snapshots(
+            2, 0.20, &buildings, &candidates, &rtree, &[1],
+        );
+
+        // Should return 2 solutions: snapshot at k=1 and final at k=2
+        assert_eq!(solutions.len(), 2, "Expected snapshot + final");
+        assert_eq!(solutions[0].antennas.len(), 1, "Snapshot should have 1 antenna");
+        assert_eq!(solutions[1].antennas.len(), 2, "Final should have 2 antennas");
+
+        // The k=2 solution should service at least as many buildings as k=1
+        assert!(
+            solutions[1].service_score >= solutions[0].service_score,
+            "More antennas should not reduce service score"
+        );
     }
 }
