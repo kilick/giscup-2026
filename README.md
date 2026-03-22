@@ -2,9 +2,23 @@
 
 Solution for the [ACM SIGSPATIAL 2026 GIS Cup](https://sigspatial2026.sigspatial.org/giscup/).
 
-## The Problem
+## The Problem in Plain English
 
-Given a set of 2D building footprints (polygons), place **k antennas** on building perimeters to maximize the number of buildings that are "serviced." A building is serviced when at least **τ fraction** of its perimeter is visible (line-of-sight) from at least one antenna.
+Imagine looking at a city from directly above — a bird's-eye view where every building is a flat shape (its footprint). You need to place a limited number of wireless antennas on the edges of these buildings so that as many buildings as possible have good "line-of-sight" coverage.
+
+**What counts as coverage?** Picture drawing a straight line from an antenna to a point on the wall of a building. If that line doesn't pass through the inside of any building along the way, the antenna can "see" that point. It's fine if the line grazes a building corner or slides along a wall — only lines that cut through a building's interior are blocked.
+
+**What counts as "serviced"?** Walk around the entire perimeter of a building and check which portions can be seen by at least one antenna (different antennas can cover different parts). If the total visible wall length is at least some threshold fraction (τ) of the building's full perimeter, that building is considered serviced. For example, with τ = 0.3, a building is serviced if at least 30% of its perimeter has line-of-sight to some antenna.
+
+**What's the goal?** Maximize the number of serviced buildings. You get a fixed budget of k antennas, and each antenna must be placed exactly on the edge of some building (any building — it doesn't have to be the one you're trying to service).
+
+**The competition twist:** You solve the same city layout 9 times with different difficulty settings — three coverage thresholds (τ = 0.3, 0.5, 0.7) crossed with three antenna budgets (k = 50, 100, 200). Lower thresholds and more antennas are easier; higher thresholds with fewer antennas are harder. Your score for each setting is compared against the best team's score for that setting, and the ratios are summed for a final ranking.
+
+**Why is this hard?** Finding the optimal antenna placement is computationally intractable (NP-hard). With thousands of buildings, millions of possible antenna locations, and expensive visibility calculations for each one, teams must design clever approximation algorithms that find good-enough solutions within a 24-hour competition window.
+
+## Formal Problem Statement
+
+Given a set of 2D building footprints (polygons), place **k antennas** on building perimeters to maximize the number of buildings that are "serviced." A building is serviced when at least **τ fraction** of its perimeter is visible (line-of-sight) from at least one antenna. The line-of-sight test checks that the straight line between two points does not intersect the **interior** of any building — boundary touches (tangent edges, vertex grazes) do not block visibility.
 
 The competition defines **9 sub-problems**: all combinations of τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
 
