@@ -19,7 +19,11 @@ use clap::Parser;
 use log::info;
 use rstar::RTree;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
 
 #[derive(Parser, Debug)]
 #[command(name = "giscup-2026")]
@@ -60,34 +64,91 @@ struct Args {
     /// SA cooling rate.
     #[arg(long, default_value = "0.9995")]
     sa_cooling: f64,
+
+    /// Print a detailed phase timing breakdown at the end.
+    #[arg(long, default_value = "false")]
+    profile: bool,
 }
+
+// ---------------------------------------------------------------------------
+// Phase timing tracker
+// ---------------------------------------------------------------------------
+
+struct PhaseTimer {
+    phases: Vec<(String, Duration)>,
+    current_phase: Option<(String, Instant)>,
+}
+
+impl PhaseTimer {
+    fn new() -> Self {
+        Self { phases: Vec::new(), current_phase: None }
+    }
+
+    fn start(&mut self, name: impl Into<String>) {
+        self.finish(); // close previous phase if any
+        self.current_phase = Some((name.into(), Instant::now()));
+    }
+
+    fn finish(&mut self) {
+        if let Some((name, start)) = self.current_phase.take() {
+            self.phases.push((name, start.elapsed()));
+        }
+    }
+
+    fn print_report(&mut self, total: Duration) {
+        self.finish();
+        println!();
+        println!("┌─────────────────────────────────────────────┬──────────┬────────┐");
+        println!("│ Phase                                        │   Time   │   %    │");
+        println!("├─────────────────────────────────────────────┼──────────┼────────┤");
+        let total_secs = total.as_secs_f64();
+        for (name, dur) in &self.phases {
+            let secs = dur.as_secs_f64();
+            let pct = if total_secs > 0.0 { secs / total_secs * 100.0 } else { 0.0 };
+            println!(
+                "│ {:<44} │ {:>6.1}s  │ {:>5.1}% │",
+                name, secs, pct
+            );
+        }
+        println!("├─────────────────────────────────────────────┼──────────┼────────┤");
+        println!("│ {:<44} │ {:>6.1}s  │ 100.0% │", "TOTAL", total_secs);
+        println!("└─────────────────────────────────────────────┴──────────┴────────┘");
+        println!();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
 
 fn main() {
     env_logger::init();
     let args = Args::parse();
     let total_start = Instant::now();
+    let mut timer = PhaseTimer::new();
 
-    // Parse input
+    // ── Parse input ──────────────────────────────────────────────────────────
+    timer.start("Parse input");
     info!("Parsing input from {:?}", args.input);
     let dataset = io::parse_input(&args.input).expect("Failed to parse input file");
     let buildings = dataset.buildings;
-    info!("Loaded {} buildings", buildings.len());
+    let n = buildings.len();
+    info!("Loaded {} buildings", n);
 
-    // Build R-tree spatial index
-    info!("Building R-tree spatial index...");
-    let envelopes: Vec<PolygonEnvelope> = buildings
-        .iter()
-        .map(|b| PolygonEnvelope::from_polygon(b))
-        .collect();
+    // ── Build R-tree ─────────────────────────────────────────────────────────
+    timer.start("Build R-tree");
+    let envelopes: Vec<PolygonEnvelope> =
+        buildings.iter().map(|b| PolygonEnvelope::from_polygon(b)).collect();
     let rtree = RTree::bulk_load(envelopes);
-    info!("R-tree built");
 
-    // Generate candidate positions
+    // ── Generate candidates ──────────────────────────────────────────────────
+    timer.start("Generate candidates");
     info!("Generating candidate antenna positions (spacing = {})...", args.spacing);
     let candidates = generate_candidates(&buildings, args.spacing, &rtree);
 
-    // Solve each sub-problem
+    // ── Solve sub-problems ───────────────────────────────────────────────────
     let mut results: Vec<SubProblemResult> = Vec::new();
+    let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> = Vec::new();
 
     let mut k_values = args.k.clone();
     k_values.sort_unstable();
@@ -97,30 +158,34 @@ fn main() {
     tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     tau_values.dedup();
 
-    // For each τ, run greedy once up to k_max and capture solutions at each
-    // requested k. This gives all smaller-k solutions for free since greedy
-    // builds up incrementally.
+    // For each τ, run greedy once up to k_max and snapshot at smaller k values.
     for &tau in &tau_values {
         let k_max = *k_values.last().expect("at least one k value");
         let snapshot_ks: Vec<usize> = k_values[..k_values.len() - 1].to_vec();
 
-        let start = Instant::now();
-        info!(
-            "=== Solving τ = {} up to k = {} (snapshots at {:?}) ===",
-            tau, k_max, snapshot_ks
+        // ── Greedy ───────────────────────────────────────────────────────────
+        timer.start(format!("Greedy τ={tau} k={k_max}"));
+        let greedy_start = Instant::now();
+        info!("=== Solving τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?}) ===");
+
+        let mut solutions = greedy_placement_with_snapshots(
+            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks,
         );
+        let greedy_elapsed = greedy_start.elapsed();
+        info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
 
-        let mut solutions =
-            greedy_placement_with_snapshots(k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks);
+        let all_ks: Vec<usize> =
+            snapshot_ks.iter().cloned().chain(std::iter::once(k_max)).collect();
 
-        let elapsed = start.elapsed();
-        info!("  Greedy (τ={}) done in {:.1}s", tau, elapsed.as_secs_f64());
-
-        // solutions: one per snapshot_k, then the final at k_max
-        let all_ks: Vec<usize> = snapshot_ks.iter().cloned().chain(std::iter::once(k_max)).collect();
         for (k, mut solution) in all_ks.into_iter().zip(solutions.drain(..)) {
+            let greedy_score = solution.service_score;
+            let sa_elapsed;
+
             if args.anneal {
-                info!("Running simulated annealing for τ={}, k={}...", tau, k);
+                // ── Simulated annealing ───────────────────────────────────────
+                timer.start(format!("SA τ={tau} k={k}"));
+                let sa_start = Instant::now();
+                info!("Running simulated annealing for τ={tau}, k={k}...");
                 solution = simulated_annealing(
                     solution,
                     tau,
@@ -131,12 +196,24 @@ fn main() {
                     args.sa_temp,
                     args.sa_cooling,
                 );
+                sa_elapsed = sa_start.elapsed();
+                info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());
+            } else {
+                sa_elapsed = Duration::ZERO;
             }
 
             info!(
-                "  Sub-problem (τ={}, k={}): score = {}",
-                tau, k, solution.service_score
+                "  Sub-problem (τ={tau}, k={k}): greedy={greedy_score}  final={}",
+                solution.service_score
             );
+
+            phase_scores.push((
+                format!("τ={tau} k={k}"),
+                greedy_score,
+                solution.service_score,
+                greedy_elapsed,
+                sa_elapsed,
+            ));
 
             results.push(SubProblemResult {
                 tau,
@@ -147,16 +224,56 @@ fn main() {
         }
     }
 
-    // Write output
+    // ── Write submission ─────────────────────────────────────────────────────
+    timer.start("Write output");
     info!("Writing submission to {:?}", args.output);
     io::write_submission_file(&args.output, &results).expect("Failed to write output");
+    timer.finish();
 
     let total_elapsed = total_start.elapsed();
-    info!("Total time: {:.1}s", total_elapsed.as_secs_f64());
 
-    println!("Done! Submission written to {:?}", args.output);
-    println!("Total service scores:");
-    for r in &results {
-        println!("  τ={}, k={}: score = {}", r.tau, r.k, r.serviced_building_ids.len());
+    // ── Summary report ───────────────────────────────────────────────────────
+    println!();
+    println!("╔═══════════════════════════════════════════════════════════════════╗");
+    println!("║               GIS Cup 2026 — Results Summary                     ║");
+    println!("╠══════════╦═════╦══════════╦══════════╦═════════════════════════╗  ║");
+    println!("║   τ      ║  k  ║  Greedy  ║  Final   ║  Serviced / Total       ║  ║");
+    println!("╠══════════╬═════╬══════════╬══════════╬═════════════════════════╣  ║");
+    for (label, greedy_score, final_score, _g_dur, _sa_dur) in &phase_scores {
+        let pct = *final_score as f64 / n as f64 * 100.0;
+        let sa_improvement = if *final_score > *greedy_score {
+            format!("+{}", final_score - greedy_score)
+        } else {
+            "  —".to_string()
+        };
+        println!(
+            "║  {:<7} ║ {:>3} ║  {:>6}  ║  {:>6}  ║  {}/{} ({:.1}%)  SA: {:>4} ║  ║",
+            label,
+            "",         // k is in label
+            greedy_score,
+            final_score,
+            final_score, n, pct,
+            sa_improvement,
+        );
+    }
+    println!("╚══════════╩═════╩══════════╩══════════╩═════════════════════════╝  ║");
+    println!("╚═══════════════════════════════════════════════════════════════════╝");
+
+    println!();
+    println!(
+        "  Input:      {} buildings,  {} candidates",
+        n, candidates.len()
+    );
+    println!(
+        "  Output:     {:?}",
+        args.output
+    );
+    println!(
+        "  Total time: {:.1}s",
+        total_elapsed.as_secs_f64()
+    );
+
+    if args.profile {
+        timer.print_report(total_elapsed);
     }
 }
