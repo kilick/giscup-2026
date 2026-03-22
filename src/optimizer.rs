@@ -13,6 +13,7 @@ use log::info;
 use rand::prelude::*;
 use rayon::prelude::*;
 use rstar::RTree;
+use std::collections::BinaryHeap;
 
 /// A candidate antenna position on a building boundary.
 #[derive(Clone, Copy, Debug)]
@@ -230,27 +231,63 @@ pub fn greedy_placement_with_snapshots(
     // snapshot_ks sorted ascending; track which we've emitted
     let mut snap_iter = snapshot_ks.iter().peekable();
 
+    // --- Round 1: evaluate ALL candidates in parallel to seed the heap ---
+    info!(
+        "Greedy round 1/{}: evaluating all {} candidates ({} unserviced buildings)",
+        k, candidates.len(),
+        buildings.len() - state.service_score()
+    );
+
+    // Heap entries: (gain, candidate_index, round_evaluated)
+    // BinaryHeap is a max-heap, which is what we want.
+    let mut heap: BinaryHeap<(usize, usize)> = candidates
+        .par_iter()
+        .enumerate()
+        .map(|(cand_idx, cand)| {
+            let gain = state.marginal_gain(cand.position, tau);
+            (gain, cand_idx)
+        })
+        .collect();
+
     for round in 0..k {
-        info!(
-            "Greedy round {}/{}: evaluating {} candidates ({} unserviced buildings)",
-            round + 1, k, candidates.len(),
-            buildings.len() - state.service_score()
-        );
+        let unserviced = buildings.len() - state.service_score();
+        if round > 0 {
+            info!(
+                "Greedy round {}/{}: lazy evaluation ({} unserviced buildings)",
+                round + 1, k, unserviced
+            );
+        }
 
-        let gains: Vec<(usize, usize)> = candidates
-            .par_iter()
-            .enumerate()
-            .map(|(cand_idx, cand)| {
-                let gain = state.marginal_gain(cand.position, tau);
-                (cand_idx, gain)
-            })
-            .collect();
+        // --- Lazy greedy: pop-and-reeval until the top is fresh ---
+        let mut reeval_count = 0usize;
+        let (best_gain, best_idx) = loop {
+            let (stale_gain, cand_idx) = match heap.pop() {
+                Some(entry) => entry,
+                None => (0, 0), // shouldn't happen
+            };
 
-        let (best_idx, best_gain) = gains
-            .iter()
-            .max_by_key(|(_, gain)| *gain)
-            .copied()
-            .unwrap_or((0, 0));
+            if round == 0 {
+                // First round: all gains are fresh from the parallel eval
+                break (stale_gain, cand_idx);
+            }
+
+            // Re-evaluate this candidate's gain with current state
+            let fresh_gain = state.marginal_gain(candidates[cand_idx].position, tau);
+            reeval_count += 1;
+
+            // If fresh gain is still >= the next best stale gain, it's the true best
+            let next_best = heap.peek().map_or(0, |&(g, _)| g);
+            if fresh_gain >= next_best {
+                break (fresh_gain, cand_idx);
+            }
+
+            // Push back with updated gain
+            heap.push((fresh_gain, cand_idx));
+        };
+
+        if round > 0 {
+            info!("  Re-evaluated {} candidates to find best", reeval_count);
+        }
 
         let best_candidate = candidates[best_idx];
         placed_antennas.push(best_candidate.position);
