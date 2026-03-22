@@ -84,7 +84,7 @@ fn main() {
 
     // Generate candidate positions
     info!("Generating candidate antenna positions (spacing = {})...", args.spacing);
-    let candidates = generate_candidates(&buildings, args.spacing);
+    let candidates = generate_candidates(&buildings, args.spacing, &rtree);
 
     // Solve each sub-problem
     let mut results: Vec<SubProblemResult> = Vec::new();

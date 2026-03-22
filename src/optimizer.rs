@@ -43,15 +43,33 @@ pub struct Solution {
 /// - Every vertex
 /// - Midpoint of every edge
 /// - Additional samples on long edges (one per `sample_spacing` units of length)
+///
+/// Edges that are immediately adjacent to another building (the outward-facing
+/// probe point is inside another building's bounding box) are assigned fewer
+/// samples, since an antenna there will have most of its view blocked.
+///
+/// Near-duplicate candidates (within `sample_spacing / 4` of each other) are
+/// deduplicated to avoid redundant greedy evaluations.
 pub fn generate_candidates(
     buildings: &[Polygon],
     sample_spacing: f64,
+    rtree: &RTree<PolygonEnvelope>,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
 
     for building in buildings {
         for (edge_idx, edge) in building.edges().enumerate() {
-            // Vertex
+            let len = edge.length();
+            if len < EPS {
+                continue;
+            }
+
+            // Outward-normal probe: step a tiny distance outward from the edge
+            // midpoint. If that point immediately falls inside another building's
+            // envelope, this edge faces another building and we add fewer samples.
+            let facing_open = edge_faces_open_space(&edge, building.id, buildings, rtree);
+
+            // Vertex (always included)
             candidates.push(Candidate {
                 position: edge.a,
                 building_id: building.id,
@@ -59,7 +77,7 @@ pub fn generate_candidates(
                 edge_t: 0.0,
             });
 
-            // Midpoint
+            // Midpoint (always included)
             candidates.push(Candidate {
                 position: edge.at(0.5),
                 building_id: building.id,
@@ -67,14 +85,14 @@ pub fn generate_candidates(
                 edge_t: 0.5,
             });
 
-            // Additional samples on long edges
-            let len = edge.length();
-            if len > sample_spacing * 2.0 {
-                let n_extra = (len / sample_spacing).ceil() as usize;
+            // Additional samples on longer edges.
+            // Edges facing open space get full density; blocked edges get half.
+            let effective_spacing = if facing_open { sample_spacing } else { sample_spacing * 2.0 };
+            if len > effective_spacing * 2.0 {
+                let n_extra = (len / effective_spacing).ceil() as usize;
                 for i in 1..n_extra {
                     let t = i as f64 / n_extra as f64;
                     if (t - 0.5).abs() > 0.01 {
-                        // Don't duplicate midpoint
                         candidates.push(Candidate {
                             position: edge.at(t),
                             building_id: building.id,
@@ -87,8 +105,103 @@ pub fn generate_candidates(
         }
     }
 
-    info!("Generated {} candidate positions", candidates.len());
+    // Deduplicate candidates that are within sample_spacing/4 of each other.
+    // Sort by (rounded_x, rounded_y) and remove near-duplicates.
+    let dedup_radius = (sample_spacing / 4.0).max(EPS * 10.0);
+    let before = candidates.len();
+    candidates = deduplicate_candidates(candidates, dedup_radius);
+    let after = candidates.len();
+
+    info!(
+        "Generated {} candidate positions ({} before dedup)",
+        after, before
+    );
     candidates
+}
+
+/// Return true if the outward-facing side of this edge is NOT immediately
+/// adjacent to another building. Uses a small probe step from the edge midpoint
+/// in the outward normal direction and checks against building envelopes.
+fn edge_faces_open_space(
+    edge: &Segment,
+    own_id: usize,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+) -> bool {
+    // Outward normal: rotate edge direction 90° to the right (CCW polygon → right is outward)
+    let dx = edge.b.x - edge.a.x;
+    let dy = edge.b.y - edge.a.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < EPS {
+        return true;
+    }
+    // Outward normal (right-hand side for CCW polygon): (dy, -dx) / len
+    let nx = dy / len;
+    let ny = -dx / len;
+
+    // Probe point: midpoint + small step outward
+    let probe_dist = 0.5_f64.max(len * 0.05);
+    let mid = edge.at(0.5);
+    let probe = Point::new(mid.x + nx * probe_dist, mid.y + ny * probe_dist);
+
+    // Check if probe is inside any OTHER building's bounding box
+    let probe_aabb = rstar::AABB::from_corners(
+        [probe.x - EPS, probe.y - EPS],
+        [probe.x + EPS, probe.y + EPS],
+    );
+    for env in rtree.locate_in_envelope_intersecting(&probe_aabb) {
+        if env.polygon_id == own_id {
+            continue;
+        }
+        // Fine-grained check: is the probe inside the actual polygon?
+        if buildings[env.polygon_id].contains(probe) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Remove near-duplicate candidates (within `radius` of each other).
+/// Keeps one representative per cluster (the first encountered).
+fn deduplicate_candidates(mut candidates: Vec<Candidate>, radius: f64) -> Vec<Candidate> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // Sort by x then y for spatial locality
+    candidates.sort_by(|a, b| {
+        a.position.x.partial_cmp(&b.position.x)
+            .unwrap()
+            .then(a.position.y.partial_cmp(&b.position.y).unwrap())
+    });
+
+    let r2 = radius * radius;
+    let mut keep = vec![true; candidates.len()];
+
+    for i in 0..candidates.len() {
+        if !keep[i] {
+            continue;
+        }
+        let pi = candidates[i].position;
+        // Only need to check candidates with x within radius (sorted by x)
+        for j in (i + 1)..candidates.len() {
+            let pj = candidates[j].position;
+            if pj.x - pi.x > radius {
+                break; // sorted by x: no further candidates can be within radius
+            }
+            let dx = pj.x - pi.x;
+            let dy = pj.y - pi.y;
+            if dx * dx + dy * dy < r2 {
+                keep[j] = false;
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| c)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +447,11 @@ mod tests {
     #[test]
     fn test_candidate_generation() {
         let square = make_square(0, 0.0, 0.0, 10.0);
-        let candidates = generate_candidates(&[square], 5.0);
+        let buildings = [square];
+        let rtree = RTree::bulk_load(
+            buildings.iter().map(PolygonEnvelope::from_polygon).collect(),
+        );
+        let candidates = generate_candidates(&buildings, 5.0, &rtree);
         // Should have at least vertices (4) + midpoints (4)
         assert!(candidates.len() >= 8, "Expected >= 8 candidates, got {}", candidates.len());
     }
@@ -349,7 +466,7 @@ mod tests {
         let rtree = RTree::bulk_load(
             buildings.iter().map(PolygonEnvelope::from_polygon).collect(),
         );
-        let candidates = generate_candidates(&buildings, 2.0);
+        let candidates = generate_candidates(&buildings, 2.0, &rtree);
 
         // Run up to k=2 with a snapshot at k=1
         let solutions = greedy_placement_with_snapshots(

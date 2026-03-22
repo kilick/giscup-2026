@@ -333,7 +333,8 @@ mod edge_cases {
             make_rect(0, 0.0, 0.0, 10.0, 5.0),
             make_rect(1, 20.0, 20.0, 8.0, 8.0),
         ];
-        let candidates = generate_candidates(&buildings, 2.0);
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 2.0, &rtree);
 
         for cand in &candidates {
             let b = &buildings[cand.building_id];
