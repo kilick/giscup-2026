@@ -17,6 +17,7 @@ use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
 use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots, simulated_annealing};
 use crate::svg::{render_svg, SvgColors};
+use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
 use rstar::RTree;
@@ -140,6 +141,7 @@ fn main() {
     info!("Parsing input from {:?}", args.input);
     let dataset = io::parse_input(&args.input).expect("Failed to parse input file");
     let buildings = dataset.buildings;
+    let original_ids = dataset.original_ids;
     let n = buildings.len();
     info!("Loaded {} buildings", n);
 
@@ -225,30 +227,68 @@ fn main() {
                 solution.service_score
             );
 
+            // ── Verification pass ────────────────────────────────────────────
+            timer.start(format!("Verify τ={tau} k={k}"));
+            let mut verified_ids: Vec<usize> = Vec::new();
+            let mut gained = 0usize;
+            let mut lost = 0usize;
+            let solver_serviced: std::collections::HashSet<usize> =
+                solution.serviced_buildings.iter().copied().collect();
+
+            for (bid, building) in buildings.iter().enumerate() {
+                let cov = compute_coverage_from_set(
+                    &solution.antennas, building, &buildings, &rtree,
+                );
+                let passes = cov >= tau;
+                let solver_said = solver_serviced.contains(&bid);
+                if passes {
+                    verified_ids.push(bid);
+                }
+                if passes && !solver_said {
+                    gained += 1;
+                }
+                if !passes && solver_said {
+                    lost += 1;
+                }
+            }
+            if gained > 0 || lost > 0 {
+                info!(
+                    "  Verification adjusted: +{gained} gained, -{lost} lost (solver={}, verified={})",
+                    solution.service_score, verified_ids.len()
+                );
+            }
+            let verified_score = verified_ids.len();
+
             phase_scores.push((
                 format!("τ={tau} k={k}"),
                 greedy_score,
-                solution.service_score,
+                verified_score,
                 greedy_elapsed,
                 sa_elapsed,
             ));
+
+            // Map internal indices → original IDs for output
+            let serviced_orig_ids: Vec<String> = verified_ids
+                .iter()
+                .map(|&idx| original_ids[idx].clone())
+                .collect();
 
             let result = SubProblemResult {
                 tau,
                 k,
                 antennas: solution.antennas,
-                serviced_building_ids: solution.serviced_buildings,
+                serviced_building_ids: serviced_orig_ids,
             };
 
             // ── Optional: write per-subproblem SVG ───────────────────────────
             if let Some(ref vis_dir) = args.visualize_dir {
                 let colors = SvgColors::default();
                 let tau_str = format!("{}", tau).replace('.', "p");
-                let title = format!("τ={tau} k={k}  serviced={}/{}", result.serviced_building_ids.len(), n);
+                let title = format!("τ={tau} k={k}  serviced={}/{}", verified_ids.len(), n);
                 let svg = render_svg(
                     &buildings,
                     &result.antennas,
-                    &result.serviced_building_ids,
+                    &verified_ids,
                     900,
                     30.0,
                     &colors,

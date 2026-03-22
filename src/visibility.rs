@@ -211,8 +211,10 @@ pub fn is_visible(
     if dist > EPS && target_building_id < buildings.len() {
         let target_bld = &buildings[target_building_id];
         let on_edge = target_bld.edges().any(|e| {
-            // Both points lie on the LINE containing this edge?
-            e.a.cross(e.b, antenna).abs() < 1e-6 && e.a.cross(e.b, target).abs() < 1e-6
+            // Both points lie on this edge SEGMENT (not just the infinite line)?
+            let closest_ant = e.closest_point(antenna);
+            let closest_tgt = e.closest_point(target);
+            antenna.dist(closest_ant) < 1e-6 && target.dist(closest_tgt) < 1e-6
         });
         if !on_edge {
             let mid = antenna.lerp(target, 0.5);

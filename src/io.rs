@@ -24,7 +24,7 @@ use std::path::Path;
 #[derive(Deserialize, Debug)]
 pub struct BuildingRecord {
     /// Building ID (may be string or integer in input).
-    pub id: Option<usize>,
+    pub id: Option<serde_json::Value>,
     /// Coordinates as a list of [x, y] pairs.
     pub coordinates: Vec<[f64; 2]>,
 }
@@ -32,6 +32,9 @@ pub struct BuildingRecord {
 /// Parsed input dataset.
 pub struct Dataset {
     pub buildings: Vec<Polygon>,
+    /// Original building IDs from the input file, for use in submission output.
+    /// Index-aligned with `buildings`: `original_ids[i]` is the original ID of `buildings[i]`.
+    pub original_ids: Vec<String>,
 }
 
 /// Parse buildings from a JSON file containing an array of building records.
@@ -40,21 +43,26 @@ pub fn parse_json(path: &Path) -> io::Result<Dataset> {
     let records: Vec<BuildingRecord> =
         serde_json::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let buildings: Vec<Polygon> = records
-        .into_iter()
-        .enumerate()
-        .map(|(idx, rec)| {
-            let id = rec.id.unwrap_or(idx);
-            let vertices: Vec<Point> = rec
-                .coordinates
-                .into_iter()
-                .map(|[x, y]| Point::new(x, y))
-                .collect();
-            Polygon::new(id, vertices)
-        })
-        .collect();
+    let mut buildings = Vec::with_capacity(records.len());
+    let mut original_ids = Vec::with_capacity(records.len());
 
-    Ok(Dataset { buildings })
+    for (idx, rec) in records.into_iter().enumerate() {
+        let orig_id = match rec.id {
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::String(s)) => s,
+            _ => idx.to_string(),
+        };
+        original_ids.push(orig_id);
+
+        let vertices: Vec<Point> = rec
+            .coordinates
+            .into_iter()
+            .map(|[x, y]| Point::new(x, y))
+            .collect();
+        buildings.push(Polygon::new(idx, vertices));
+    }
+
+    Ok(Dataset { buildings, original_ids })
 }
 
 /// Parse buildings from a simple CSV/TSV format:
@@ -63,6 +71,8 @@ pub fn parse_json(path: &Path) -> io::Result<Dataset> {
 pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
     let content = fs::read_to_string(path)?;
     let mut buildings = Vec::new();
+    let mut original_ids = Vec::new();
+    let mut seq_idx: usize = 0;
 
     for (line_idx, line) in content.lines().enumerate() {
         let line = line.trim();
@@ -76,7 +86,7 @@ pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
             continue;
         }
 
-        let id: usize = parts[0].parse().unwrap_or(line_idx);
+        let orig_id = parts[0].to_string();
         let coords: Vec<f64> = parts[1..]
             .iter()
             .filter_map(|s| s.parse().ok())
@@ -89,11 +99,13 @@ pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
             .collect();
 
         if vertices.len() >= 3 {
-            buildings.push(Polygon::new(id, vertices));
+            original_ids.push(orig_id);
+            buildings.push(Polygon::new(seq_idx, vertices));
+            seq_idx += 1;
         }
     }
 
-    Ok(Dataset { buildings })
+    Ok(Dataset { buildings, original_ids })
 }
 
 /// Auto-detect format and parse.
@@ -123,7 +135,7 @@ pub struct SubProblemResult {
     pub tau: f64,
     pub k: usize,
     pub antennas: Vec<Point>,
-    pub serviced_building_ids: Vec<usize>,
+    pub serviced_building_ids: Vec<String>,
 }
 
 /// Write the competition submission output.
@@ -144,12 +156,7 @@ pub fn write_submission<W: Write>(
         writeln!(writer, "{}", coords.join(","))?;
 
         // Line 3: comma-separated building IDs
-        let ids: Vec<String> = result
-            .serviced_building_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect();
-        writeln!(writer, "{}", ids.join(","))?;
+        writeln!(writer, "{}", result.serviced_building_ids.join(","))?;
     }
 
     Ok(())
