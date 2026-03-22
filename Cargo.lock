@@ -223,6 +223,7 @@ dependencies = [
  "log",
  "ordered-float",
  "rand",
+ "rand_chacha",
  "rand_distr",
  "rayon",
  "rstar",
