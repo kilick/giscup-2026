@@ -8,4 +8,5 @@ pub mod coverage;
 pub mod geometry;
 pub mod io;
 pub mod optimizer;
+pub mod svg;
 pub mod visibility;
