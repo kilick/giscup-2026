@@ -1,28 +1,45 @@
 //! Visibility computation: determine what fraction of a building's perimeter
 //! is visible from a given antenna point.
 //!
-//! The core approach:
-//! 1. For a query point (antenna) and a target building, we want to know which
-//!    portions of the target's boundary are visible.
-//! 2. A point on the boundary is visible if the line segment from the antenna
-//!    to that point does not pass through the interior of any building.
-//! 3. We use an angular sweep approach: from the antenna's perspective, sort
-//!    all relevant occluder edges by angle, then for each edge of the target
-//!    building, determine what portions are blocked.
+//! ## Adaptive sampling
+//!
+//! Visibility along a building edge can change at most O(n_buildings) times
+//! (once per occluder edge entering/leaving the line of sight).  We exploit
+//! this by doing a coarse uniform sweep first, then binary-searching for the
+//! exact transition point wherever visibility flips.  This gives sub-unit arc
+//! accuracy with far fewer `is_visible` calls than brute-force uniform sampling
+//! at the same resolution.
+//!
+//! The default minimum arc resolution is [`DEFAULT_MIN_ARC`] metres.
 
 use crate::geometry::*;
 use rstar::RTree;
+
+/// Minimum arc length (in coordinate units) to resolve during adaptive sampling.
+/// Binary search stops when the bracket shrinks below this threshold.
+pub const DEFAULT_MIN_ARC: f64 = 0.1;
 
 /// For a given antenna position and a target building, compute what fraction
 /// of the target building's perimeter is visible, considering occlusion by
 /// all buildings in `buildings`.
 ///
-/// Returns a value in [0.0, 1.0].
+/// Uses adaptive binary-search sampling (see module doc).  Returns [0, 1].
 pub fn compute_coverage(
     antenna: Point,
     target: &Polygon,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+) -> f64 {
+    compute_coverage_adaptive(antenna, target, buildings, rtree, DEFAULT_MIN_ARC)
+}
+
+/// Like [`compute_coverage`] but with an explicit minimum arc resolution.
+pub fn compute_coverage_adaptive(
+    antenna: Point,
+    target: &Polygon,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    min_arc: f64,
 ) -> f64 {
     let perimeter = target.perimeter();
     if perimeter < EPS {
@@ -30,50 +47,116 @@ pub fn compute_coverage(
     }
 
     let mut visible_length = 0.0;
-
-    // For each edge of the target building, compute what fraction is visible
     for edge in target.edges() {
-        visible_length += visible_length_of_edge(antenna, edge, target.id, buildings, rtree);
+        visible_length +=
+            visible_length_of_edge(antenna, edge, target.id, buildings, rtree, min_arc);
     }
 
     (visible_length / perimeter).min(1.0)
 }
 
-/// Compute the visible length of a single edge from an antenna position.
+// ---------------------------------------------------------------------------
+// Adaptive edge-visibility computation
+// ---------------------------------------------------------------------------
+
+/// Compute the visible arc length of a single edge using adaptive binary search.
 ///
-/// We sample the edge and do exact intersection tests. For each sub-segment,
-/// we check if the midpoint is visible; if so, we count that sub-segment length.
-///
-/// A more sophisticated approach uses exact interval computation, but sampling
-/// is simpler to implement and sufficient for competition accuracy.
+/// ### Algorithm
+/// 1. Evaluate at `initial_n` uniformly-spaced boundary points to get a coarse
+///    visibility map (`initial_n` ≈ edge_len / (10 * min_arc), clamped to [4, 32]).
+/// 2. For every adjacent pair whose visibility differs, binary-search the
+///    transition parameter to within `min_arc / edge_len`.
+/// 3. Accumulate the lengths of all visible intervals.
 fn visible_length_of_edge(
     antenna: Point,
     edge: Segment,
     target_id: usize,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+    min_arc: f64,
 ) -> f64 {
     let edge_len = edge.length();
     if edge_len < EPS {
         return 0.0;
     }
 
-    // Adaptive sampling: more samples for longer edges
-    let num_samples = ((edge_len * 2.0).ceil() as usize).max(8).min(128);
+    let min_arc = min_arc.max(EPS);
+    let min_dt = min_arc / edge_len; // parameter-space resolution
 
-    let mut visible_count = 0usize;
+    // --- Step 1: coarse uniform sweep ----------------------------------------
+    // Sample at n+1 boundary points (t = 0, 1/n, 2/n, ..., 1) so that each
+    // coarse interval is ≤ 10 * min_arc long.
+    let initial_n = ((edge_len / (10.0 * min_arc)).ceil() as usize).clamp(4, 32);
+    let ts: Vec<f64> = (0..=initial_n)
+        .map(|i| i as f64 / initial_n as f64)
+        .collect();
+    // Clamp t slightly away from 1.0 to avoid sampling exactly at the next vertex.
+    let vis: Vec<bool> = ts
+        .iter()
+        .map(|&t| {
+            let pt = edge.at(t.min(1.0 - 1e-12));
+            is_visible(antenna, pt, target_id, buildings, rtree)
+        })
+        .collect();
 
-    for i in 0..num_samples {
-        // Sample at the midpoint of each sub-interval
-        let t = (i as f64 + 0.5) / num_samples as f64;
-        let sample = edge.at(t);
+    // --- Step 2: binary-search at every transition ---------------------------
+    // Build a refined list of (t, visible) events.  Between two coarse points
+    // with different visibility we insert the transition point.
+    let mut events: Vec<(f64, bool)> = Vec::with_capacity(initial_n * 2);
+    events.push((ts[0], vis[0]));
 
-        if is_visible(antenna, sample, target_id, buildings, rtree) {
-            visible_count += 1;
+    for i in 0..initial_n {
+        let (t_lo, t_hi) = (ts[i], ts[i + 1]);
+        let (v_lo, v_hi) = (vis[i], vis[i + 1]);
+
+        if v_lo != v_hi {
+            let t_trans = binary_search_transition(
+                antenna, edge, target_id, buildings, rtree,
+                t_lo, t_hi, v_lo, min_dt,
+            );
+            events.push((t_trans, v_hi));
         }
+        events.push((t_hi, v_hi));
     }
 
-    edge_len * (visible_count as f64) / (num_samples as f64)
+    // --- Step 3: integrate visible arc length --------------------------------
+    let mut visible_len = 0.0;
+    for w in events.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, _) = w[1];
+        if v0 {
+            visible_len += (t1 - t0) * edge_len;
+        }
+    }
+    visible_len
+}
+
+/// Binary search for the parameter t ∈ [t_lo, t_hi] where visibility flips.
+///
+/// `vis_lo` is the known visibility at `t_lo`.  We search until the bracket
+/// is narrower than `min_dt` and return the midpoint.
+#[inline]
+fn binary_search_transition(
+    antenna: Point,
+    edge: Segment,
+    target_id: usize,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    mut t_lo: f64,
+    mut t_hi: f64,
+    vis_lo: bool,
+    min_dt: f64,
+) -> f64 {
+    while t_hi - t_lo > min_dt {
+        let t_mid = (t_lo + t_hi) * 0.5;
+        let pt_mid = edge.at(t_mid);
+        if is_visible(antenna, pt_mid, target_id, buildings, rtree) == vis_lo {
+            t_lo = t_mid;
+        } else {
+            t_hi = t_mid;
+        }
+    }
+    (t_lo + t_hi) * 0.5
 }
 
 /// Check if point `target` is visible from `antenna`, i.e. the line segment
@@ -145,12 +228,23 @@ pub fn is_visible(
 /// Properly compute the coverage of a building from a SET of antennas.
 ///
 /// A point on the boundary is visible if it's visible from ANY antenna.
-/// We compute visible intervals from each antenna on each edge, then union them.
+/// Uses adaptive binary-search sampling per edge (see module doc).
 pub fn compute_coverage_from_set(
     antennas: &[Point],
     target: &Polygon,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+) -> f64 {
+    compute_coverage_from_set_adaptive(antennas, target, buildings, rtree, DEFAULT_MIN_ARC)
+}
+
+/// Like [`compute_coverage_from_set`] but with an explicit minimum arc resolution.
+pub fn compute_coverage_from_set_adaptive(
+    antennas: &[Point],
+    target: &Polygon,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    min_arc: f64,
 ) -> f64 {
     let perimeter = target.perimeter();
     if perimeter < EPS {
@@ -158,46 +252,71 @@ pub fn compute_coverage_from_set(
     }
 
     let mut visible_length = 0.0;
-
     for edge in target.edges() {
         visible_length +=
-            visible_length_of_edge_from_set(antennas, edge, target.id, buildings, rtree);
+            visible_length_of_edge_from_set(antennas, edge, target.id, buildings, rtree, min_arc);
     }
 
     (visible_length / perimeter).min(1.0)
 }
 
-/// Compute visible length of an edge from a SET of antennas (union).
+/// Compute visible arc length of one edge from a SET of antennas using adaptive sampling.
+///
+/// A point is visible if ANY antenna can see it.  We still use the binary-search
+/// transition technique but the visibility predicate queries all antennas.
 fn visible_length_of_edge_from_set(
     antennas: &[Point],
     edge: Segment,
     target_id: usize,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+    min_arc: f64,
 ) -> f64 {
     let edge_len = edge.length();
     if edge_len < EPS {
         return 0.0;
     }
-
-    let num_samples = ((edge_len * 2.0).ceil() as usize).max(8).min(128);
-    let mut visible_count = 0usize;
-
-    for i in 0..num_samples {
-        let t = (i as f64 + 0.5) / num_samples as f64;
-        let sample = edge.at(t);
-
-        // Visible if visible from ANY antenna
-        let visible = antennas
-            .iter()
-            .any(|&ant| is_visible(ant, sample, target_id, buildings, rtree));
-
-        if visible {
-            visible_count += 1;
-        }
+    if antennas.is_empty() {
+        return 0.0;
     }
 
-    edge_len * (visible_count as f64) / (num_samples as f64)
+    // Closure: is this parameter-point visible from any antenna?
+    let any_visible = |t: f64| -> bool {
+        let pt = edge.at(t.min(1.0 - 1e-12));
+        antennas.iter().any(|&ant| is_visible(ant, pt, target_id, buildings, rtree))
+    };
+
+    let min_dt = (min_arc / edge_len).max(EPS);
+    let initial_n = ((edge_len / (10.0 * min_arc)).ceil() as usize).clamp(4, 32);
+    let ts: Vec<f64> = (0..=initial_n).map(|i| i as f64 / initial_n as f64).collect();
+    let vis: Vec<bool> = ts.iter().map(|&t| any_visible(t)).collect();
+
+    // Inject transition points via binary search.
+    let mut events: Vec<(f64, bool)> = Vec::with_capacity(initial_n * 2);
+    events.push((ts[0], vis[0]));
+    for i in 0..initial_n {
+        let (t_lo, t_hi) = (ts[i], ts[i + 1]);
+        let (v_lo, v_hi) = (vis[i], vis[i + 1]);
+        if v_lo != v_hi {
+            // Binary search using the any_visible predicate.
+            let mut lo = t_lo;
+            let mut hi = t_hi;
+            while hi - lo > min_dt {
+                let mid = (lo + hi) * 0.5;
+                if any_visible(mid) == v_lo { lo = mid; } else { hi = mid; }
+            }
+            events.push(((lo + hi) * 0.5, v_hi));
+        }
+        events.push((t_hi, v_hi));
+    }
+
+    let mut visible_len = 0.0;
+    for w in events.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, _) = w[1];
+        if v0 { visible_len += (t1 - t0) * edge_len; }
+    }
+    visible_len
 }
 
 // ---------------------------------------------------------------------------
@@ -254,5 +373,71 @@ mod tests {
 
         // Target should be mostly blocked by the blocker
         assert!(cov < 0.5, "Coverage should be < 0.5 (blocked), got {}", cov);
+    }
+
+    #[test]
+    fn test_adaptive_sampling_half_visible_edge() {
+        // Antenna at (0, 0).  Target building: a tall thin rectangle at x=10,
+        // y from -10 to 10.  A blocker covers the lower half (y < 0).
+        //
+        //   Blocker: x=[8,12], y=[-10,0]   (covers lower half of target's left edge)
+        //   Target:  x=[10,11], y=[-10,10]
+        //   Antenna: (0, 5)  — unobstructed view of target's left edge above y=0,
+        //                       blocked below y=0 by the blocker.
+        //
+        // The left edge of the target runs from (10,-10) to (10,10), length=20.
+        // The lower half (y<0, t∈[0,0.5]) is blocked; upper half (y>0, t∈[0.5,1]) visible.
+        // Expected coverage of that edge ≈ 50%.
+        //
+        // Adaptive sampling should find the transition near t=0.5 and report ~10/20 = 50%.
+        let blocker = Polygon::new(0, vec![
+            Point::new(8.0, -10.0),
+            Point::new(12.0, -10.0),
+            Point::new(12.0, 0.0),
+            Point::new(8.0, 0.0),
+        ]);
+        let target = Polygon::new(1, vec![
+            Point::new(10.0, -10.0),
+            Point::new(11.0, -10.0),
+            Point::new(11.0, 10.0),
+            Point::new(10.0, 10.0),
+        ]);
+        let buildings = vec![blocker, target.clone()];
+        let rtree = RTree::bulk_load(
+            buildings.iter().map(|b| PolygonEnvelope::from_polygon(b)).collect(),
+        );
+
+        let antenna = Point::new(0.0, 5.0);
+        let cov = compute_coverage_adaptive(antenna, &target, &buildings, &rtree, 0.05);
+
+        // The left edge (length 20) contributes ≈10 visible, right/top/bottom edges
+        // are blocked or tiny.  Overall coverage should be in the rough range [0.2, 0.6].
+        assert!(
+            cov > 0.1 && cov < 0.7,
+            "Expected partial coverage ~0.2–0.6, got {:.4}",
+            cov
+        );
+    }
+
+    #[test]
+    fn test_adaptive_matches_fine_uniform_for_open_building() {
+        // Single isolated building; antenna directly facing one edge.
+        // Both coarse (min_arc=1.0) and fine (min_arc=0.05) should agree to within 5%.
+        let building = make_square(0, 10.0, 0.0, 10.0);
+        let buildings = vec![building.clone()];
+        let rtree = RTree::bulk_load(
+            buildings.iter().map(|b| PolygonEnvelope::from_polygon(b)).collect(),
+        );
+        let antenna = Point::new(0.0, 5.0);
+
+        let cov_coarse = compute_coverage_adaptive(antenna, &building, &buildings, &rtree, 1.0);
+        let cov_fine   = compute_coverage_adaptive(antenna, &building, &buildings, &rtree, 0.05);
+
+        let diff = (cov_coarse - cov_fine).abs();
+        assert!(
+            diff < 0.05,
+            "Coarse and fine adaptive should agree within 5%, got {:.4} vs {:.4}",
+            cov_coarse, cov_fine
+        );
     }
 }
