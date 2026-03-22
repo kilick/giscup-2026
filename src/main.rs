@@ -8,6 +8,8 @@ mod geometry;
 mod io;
 mod optimizer;
 mod visibility;
+#[cfg(test)]
+mod tests;
 
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;

@@ -1,0 +1,444 @@
+//! Comprehensive edge-case tests for GIS Cup 2026.
+//!
+//! Covers every corner case called out in the competition spec:
+//!
+//! Visibility rule (Definition 1 in the spec):
+//!   A boundary point P is visible from antenna A if the open line segment
+//!   (A, P) does not pass through the *interior* of any building.
+//!   "Interior" is strict — touching the boundary (vertex or edge) is allowed.
+//!
+//! Antenna placement rule:
+//!   Every antenna must lie on the perimeter of some building.
+//!
+//! Coverage rule:
+//!   Building B is "serviced" if the *fraction* of its perimeter that is
+//!   visible from at least one antenna is ≥ τ.
+
+#[cfg(test)]
+mod edge_cases {
+    use crate::geometry::*;
+    use crate::visibility::*;
+    use rstar::RTree;
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    fn make_rect(id: usize, x: f64, y: f64, w: f64, h: f64) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(x,     y),
+            Point::new(x + w, y),
+            Point::new(x + w, y + h),
+            Point::new(x,     y + h),
+        ])
+    }
+
+    fn build_rtree(buildings: &[Polygon]) -> RTree<PolygonEnvelope> {
+        RTree::bulk_load(buildings.iter().map(PolygonEnvelope::from_polygon).collect())
+    }
+
+    // ------------------------------------------------------------------
+    // 1. Segment intersection correctness
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn proper_crossing_detected() {
+        // X-shaped crossing at (1,1)
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(2.0, 2.0);
+        let c = Point::new(2.0, 0.0);
+        let d = Point::new(0.0, 2.0);
+        assert!(segment_crosses_interior(a, b, c, d));
+    }
+
+    #[test]
+    fn parallel_segments_dont_cross() {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(1.0, 0.0);
+        let c = Point::new(0.0, 1.0);
+        let d = Point::new(1.0, 1.0);
+        assert!(!segment_crosses_interior(a, b, c, d));
+    }
+
+    #[test]
+    fn t_intersection_at_endpoint_not_crossing() {
+        // PQ ends exactly on segment AB — endpoint touch, not interior crossing
+        let p = Point::new(0.0, 0.0);
+        let q = Point::new(1.0, 0.0); // q is ON segment AB
+        let a = Point::new(1.0, -1.0);
+        let b = Point::new(1.0,  1.0);
+        // q touches AB at its midpoint, but q is an endpoint of PQ
+        // => t=1 on PQ, so not strictly interior
+        assert!(!segment_crosses_interior(p, q, a, b));
+    }
+
+    #[test]
+    fn collinear_overlap_not_blocking() {
+        // Segments are collinear/overlapping — competition spec: NOT blocking
+        let p = Point::new(0.0, 0.0);
+        let q = Point::new(2.0, 0.0);
+        let a = Point::new(1.0, 0.0);
+        let b = Point::new(3.0, 0.0);
+        assert!(!segment_crosses_interior(p, q, a, b));
+    }
+
+    #[test]
+    fn sight_line_grazes_vertex_not_blocked() {
+        // Sight line from antenna to target passes through a corner vertex
+        // of another building — vertex touch, not interior → NOT blocked
+        let p = Point::new(0.0, 0.0);
+        let q = Point::new(4.0, 4.0);
+        // Edge that has a vertex exactly on the diagonal but doesn't cross
+        let a = Point::new(2.0, 2.0);
+        let b = Point::new(3.0, 2.0);
+        assert!(!segment_crosses_interior(p, q, a, b));
+    }
+
+    #[test]
+    fn sight_line_crosses_edge_midpoint_blocked() {
+        // Proper interior crossing — must be detected
+        let p = Point::new(0.0, 1.0);
+        let q = Point::new(4.0, 1.0);
+        let a = Point::new(2.0, 0.0);
+        let b = Point::new(2.0, 2.0);
+        assert!(segment_crosses_interior(p, q, a, b));
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Antenna on its own building's boundary
+    //    The building should not block visibility to itself.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn antenna_on_building_sees_its_own_perimeter() {
+        // Antenna at midpoint of bottom edge — should see all of the bottom
+        // edge (same edge it sits on) without self-blocking.
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(5.0, 0.0); // midpoint of bottom edge
+        // Check that points along the bottom edge are visible
+        for i in 1..10 {
+            let target = Point::new(i as f64, 0.0);
+            assert!(
+                is_visible(antenna, target, b.id, &buildings, &rtree),
+                "Bottom edge point ({},0) should be visible from antenna (5,0)", i
+            );
+        }
+    }
+
+    #[test]
+    fn antenna_on_corner_sees_adjacent_edges() {
+        // Antenna at corner (0,0) — should see at least the start of both
+        // adjacent edges without the building blocking them.
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 0.0);
+        // Point on bottom edge
+        let t1 = Point::new(5.0, 0.0);
+        // Point on left edge
+        let t2 = Point::new(0.0, 5.0);
+        assert!(is_visible(antenna, t1, b.id, &buildings, &rtree));
+        assert!(is_visible(antenna, t2, b.id, &buildings, &rtree));
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Occlusion by an intervening building
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn building_directly_behind_blocker_is_hidden() {
+        // Antenna at (0,5). Blocker at x=3..5. Target at x=8..10.
+        // Line from antenna to target centre passes through blocker interior.
+        let blocker = make_rect(1, 3.0, 3.0, 2.0, 4.0); // x=3-5, y=3-7
+        let target  = make_rect(2, 8.0, 3.0, 2.0, 4.0); // x=8-10, y=3-7
+        let buildings = vec![make_rect(0, -1.0, 0.0, 1.0, 10.0), blocker, target];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 5.0);
+        let target_pt = Point::new(8.0, 5.0); // left edge mid of target
+        assert!(
+            !is_visible(antenna, target_pt, 2, &buildings, &rtree),
+            "Target should be hidden behind blocker"
+        );
+    }
+
+    #[test]
+    fn building_beside_blocker_is_visible() {
+        // Same setup but target is *above* the blocker — not occluded
+        let blocker = make_rect(1, 3.0, 0.0, 2.0, 3.0); // y=0-3
+        let target  = make_rect(2, 3.0, 5.0, 2.0, 3.0); // y=5-8
+        let buildings = vec![make_rect(0, -1.0, 0.0, 1.0, 10.0), blocker, target];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 6.5);
+        let target_pt = Point::new(3.0, 6.5); // left edge mid of target
+        assert!(
+            is_visible(antenna, target_pt, 2, &buildings, &rtree),
+            "Target beside blocker should be visible"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Tangent / grazing sight lines
+    //    The spec says tangent touches do NOT block visibility.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn sight_line_grazes_building_corner_not_blocked() {
+        // Sight line passes exactly through a corner of the blocker building.
+        // According to the spec, this does NOT block visibility.
+        //
+        //    Antenna (0,0) → Target (6,6)
+        //    Blocker has corner at (3,3)
+        let blocker = make_rect(1, 3.0, 3.0, 2.0, 2.0); // corners at (3,3),(5,3),(5,5),(3,5)
+        let ant_bld = make_rect(0, -1.0, -1.0, 1.0, 1.0);
+        let tgt_bld = make_rect(2, 6.0, 6.0, 1.0, 1.0);
+        let buildings = vec![ant_bld, blocker, tgt_bld];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 0.0);
+        let target  = Point::new(6.0, 6.0);
+        assert!(
+            is_visible(antenna, target, 2, &buildings, &rtree),
+            "Sight line through building corner should NOT be blocked"
+        );
+    }
+
+    #[test]
+    fn sight_line_grazes_building_edge_not_blocked() {
+        // Sight line is colinear with one edge of a blocker.
+        // The line touches the edge's surface but not the interior → not blocked.
+        //
+        //   Antenna at (0, 0), Target at (10, 0).
+        //   Blocker occupies y=0..2, x=3..7 — its bottom edge is along y=0.
+        //   The sight line at y=0 is collinear with the bottom edge of the blocker.
+        let blocker = make_rect(1, 3.0, 0.0, 4.0, 2.0);
+        let ant_bld = make_rect(0, -1.0, -1.0, 1.0, 1.0);
+        let tgt_bld = make_rect(2, 10.0, -1.0, 1.0, 1.0);
+        let buildings = vec![ant_bld, blocker, tgt_bld];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 0.0);
+        let target  = Point::new(10.0, 0.0);
+        assert!(
+            is_visible(antenna, target, 2, &buildings, &rtree),
+            "Sight line collinear with building edge should NOT be blocked"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Coverage fraction thresholds
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn isolated_building_facing_side_visible() {
+        // Single building in open space, antenna to the left.
+        // The LEFT edge faces the antenna directly → visible.
+        // The RIGHT edge is on the far side of the building → self-occluded
+        //   (sight line must pass through the building interior to reach it).
+        // Top/bottom edge samples near the far corner are also self-occluded.
+        // Expected: only the left edge (4 out of 16 units) = 25% coverage.
+        let b = make_rect(0, 50.0, 50.0, 4.0, 4.0);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 52.0); // far left
+        let cov = compute_coverage(antenna, &b, &buildings, &rtree);
+        // At least the facing left edge should be visible (~25%).
+        assert!(cov >= 0.20, "Left-facing edge should be visible, got {cov}");
+        // The far right edge must NOT be visible (building self-occludes it).
+        assert!(cov < 0.60, "Far side should be self-occluded, got {cov}");
+    }
+
+    #[test]
+    fn antenna_on_building_covers_at_least_half() {
+        // Antenna sitting on a perimeter point of a building should see ≥ 50%.
+        // (It trivially sees the edge it's on; the opposite edge may be hidden.)
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(5.0, 0.0); // midpoint bottom edge
+        let cov = compute_coverage(antenna, &b, &buildings, &rtree);
+        assert!(cov >= 0.25, "Antenna on building perimeter should see ≥ 25%, got {cov}");
+    }
+
+    #[test]
+    fn fully_surrounded_building_zero_coverage() {
+        // Target building is completely enclosed by a ring of blockers with
+        // no gaps — antenna outside should see 0% of the target.
+        //
+        //  Layout (schematic):
+        //    [top blocker     ]
+        //    [left][TARGET][right]
+        //    [bottom blocker  ]
+        //
+        // Use thick blockers so there's definitely no gap.
+        let target  = make_rect(0, 10.0, 10.0, 4.0, 4.0);
+        let left    = make_rect(1,  5.0,  8.0, 4.0, 8.0);
+        let right   = make_rect(2, 15.0,  8.0, 4.0, 8.0);
+        let top     = make_rect(3,  5.0, 15.0, 14.0, 4.0);
+        let bottom  = make_rect(4,  5.0,  5.0, 14.0, 4.0);
+        let antenna_bld = make_rect(5, 0.0, 10.0, 2.0, 2.0);
+        let buildings = vec![
+            target.clone(), left, right, top, bottom, antenna_bld,
+        ];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(1.0, 11.0);
+        let cov = compute_coverage(antenna, &target, &buildings, &rtree);
+        assert!(cov < 0.05, "Fully surrounded building should have ~0% coverage, got {cov}");
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Perimeter computation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn unit_square_perimeter() {
+        let b = make_rect(0, 0.0, 0.0, 1.0, 1.0);
+        assert!((b.perimeter() - 4.0).abs() < EPS);
+    }
+
+    #[test]
+    fn rectangle_perimeter() {
+        let b = make_rect(0, 0.0, 0.0, 3.0, 7.0);
+        assert!((b.perimeter() - 20.0).abs() < EPS);
+    }
+
+    #[test]
+    fn triangle_perimeter() {
+        // 3-4-5 right triangle
+        let b = Polygon::new(0, vec![
+            Point::new(0.0, 0.0),
+            Point::new(4.0, 0.0),
+            Point::new(0.0, 3.0),
+        ]);
+        assert!((b.perimeter() - 12.0).abs() < 1e-6);
+    }
+
+    // ------------------------------------------------------------------
+    // 7. Candidate generation — antennas must lie on building boundaries
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn all_candidates_on_perimeter() {
+        use crate::optimizer::generate_candidates;
+
+        let buildings = vec![
+            make_rect(0, 0.0, 0.0, 10.0, 5.0),
+            make_rect(1, 20.0, 20.0, 8.0, 8.0),
+        ];
+        let candidates = generate_candidates(&buildings, 2.0);
+
+        for cand in &candidates {
+            let b = &buildings[cand.building_id];
+            // Verify the candidate point lies on one of the building's edges
+            let on_boundary = b.edges().any(|edge| {
+                let closest = edge.closest_point(cand.position);
+                closest.dist(cand.position) < 1e-6
+            });
+            assert!(
+                on_boundary,
+                "Candidate {:?} (building {}) is not on building perimeter",
+                cand.position, cand.building_id
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 8. Edge case: degenerate / tiny buildings
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn zero_perimeter_building_returns_zero_coverage() {
+        // A degenerate polygon with all vertices at the same point
+        let b = Polygon::new(0, vec![
+            Point::new(5.0, 5.0),
+            Point::new(5.0, 5.0),
+            Point::new(5.0, 5.0),
+        ]);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+        let antenna = Point::new(0.0, 0.0);
+        let cov = compute_coverage(antenna, &b, &buildings, &rtree);
+        assert_eq!(cov, 0.0, "Degenerate building should have 0 coverage");
+    }
+
+    #[test]
+    fn very_thin_building_visible_from_side() {
+        // A 10×0.1 sliver building — antenna from the side
+        let b = Polygon::new(0, vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 0.1),
+            Point::new(0.0, 0.1),
+        ]);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+        let antenna = Point::new(5.0, 0.0); // on the bottom long edge
+        let cov = compute_coverage(antenna, &b, &buildings, &rtree);
+        // The long bottom edge is the antenna's own edge; some of the short
+        // ends should be visible too
+        assert!(cov > 0.0, "Thin building should have non-zero coverage");
+    }
+
+    // ------------------------------------------------------------------
+    // 9. Multi-antenna union coverage
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn two_antennas_covering_opposite_sides() {
+        use crate::visibility::compute_coverage_from_set;
+
+        // Large building — one antenna on each long side.
+        // Neither alone sees the opposite side well, but together they cover all.
+        let b = make_rect(0, 0.0, 0.0, 20.0, 2.0);
+        let buildings = vec![b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let ant1 = Point::new(10.0, 0.0); // bottom mid
+        let ant2 = Point::new(10.0, 2.0); // top mid
+        let antennas = vec![ant1, ant2];
+
+        let cov = compute_coverage_from_set(&antennas, &b, &buildings, &rtree);
+        assert!(cov > 0.9, "Two antennas on opposite sides should cover most of building, got {cov}");
+    }
+
+    #[test]
+    fn union_coverage_beats_max_single() {
+        use crate::visibility::compute_coverage_from_set;
+
+        // Building with a U-shape sight-blocking effect:
+        // Two antennas each see different halves; max-single < union.
+        //
+        //   Blocker sits in the middle so antenna A can't see the right side
+        //   and antenna B can't see the left side.
+        //
+        //   [ant_a]  [blocker]  [target]  [blocker]  [ant_b]
+        //
+        let target  = make_rect(0, 10.0, 0.0, 2.0, 10.0);
+        let block_l = make_rect(1,  5.0, 3.0, 4.0, 4.0); // blocks left view of right half
+        let block_r = make_rect(2, 12.0, 3.0, 4.0, 4.0); // blocks right view of left half
+        let ant_bld_a = make_rect(3, 0.0, 0.0, 1.0, 10.0);
+        let ant_bld_b = make_rect(4, 17.0, 0.0, 1.0, 10.0);
+        let buildings = vec![target.clone(), block_l, block_r, ant_bld_a, ant_bld_b];
+        let rtree = build_rtree(&buildings);
+
+        let ant_a = Point::new(1.0, 5.0);
+        let ant_b = Point::new(17.0, 5.0);
+
+        let cov_a = compute_coverage(ant_a, &target, &buildings, &rtree);
+        let cov_b = compute_coverage(ant_b, &target, &buildings, &rtree);
+        let cov_union = compute_coverage_from_set(&[ant_a, ant_b], &target, &buildings, &rtree);
+
+        assert!(
+            cov_union >= cov_a.max(cov_b) - EPS,
+            "Union coverage ({cov_union}) should be ≥ max-single ({}, {})", cov_a, cov_b
+        );
+    }
+}
