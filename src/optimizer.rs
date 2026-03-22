@@ -8,7 +8,6 @@
 
 use crate::coverage::CoverageState;
 use crate::geometry::*;
-use crate::visibility::*;
 use log::info;
 use rand::prelude::*;
 use rayon::prelude::*;
@@ -20,8 +19,10 @@ pub struct Candidate {
     pub position: Point,
     /// Which building this candidate is on.
     pub building_id: usize,
-    /// Parameter along the edge (for perturbation).
+    /// Parameter along the edge (reserved for SA edge-sliding perturbation).
+    #[allow(dead_code)]
     pub edge_index: usize,
+    #[allow(dead_code)]
     pub edge_t: f64,
 }
 
@@ -207,22 +208,6 @@ fn deduplicate_candidates(mut candidates: Vec<Candidate>, radius: f64) -> Vec<Ca
 // ---------------------------------------------------------------------------
 // Greedy placement
 // ---------------------------------------------------------------------------
-
-/// Greedy antenna placement with correct union coverage tracking.
-///
-/// Samples are precomputed once per building. A sample becomes "visible"
-/// as soon as ANY placed antenna can see it. Coverage = union, not max.
-pub fn greedy_placement(
-    k: usize,
-    tau: f64,
-    buildings: &[Polygon],
-    candidates: &[Candidate],
-    rtree: &RTree<PolygonEnvelope>,
-) -> Solution {
-    greedy_placement_with_snapshots(k, tau, buildings, candidates, rtree, &[])
-        .pop()
-        .expect("greedy_placement_with_snapshots returned empty vec")
-}
 
 /// Run greedy up to `k` antennas, capturing snapshots at the given `snapshot_ks`.
 ///

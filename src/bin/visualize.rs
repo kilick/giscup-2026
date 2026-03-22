@@ -277,24 +277,24 @@ fn main() {
         .collect();
     println!("Loaded {} buildings", buildings.len());
 
-    let sub_owned: Option<SubProblem>;
-    let sub: Option<&SubProblem> = if let Some(path) = &args.submission {
+    // Parse the optional submission file. sub_owned keeps the value alive so
+    // we can hand out a reference to it via sub.
+    let sub_owned: Option<SubProblem> = if let Some(path) = &args.submission {
         let text = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("Cannot read {:?}: {e}", path));
         let tau = args.tau.expect("--tau required with --submission");
         let k = args.k.expect("--k required with --submission");
-        sub_owned = parse_submission(&text)
+        let sp = parse_submission(&text)
             .into_iter()
-            .find(|sp| (sp.tau - tau).abs() < 1e-6 && sp.k == k);
-        let sp = sub_owned.as_ref()
+            .find(|sp| (sp.tau - tau).abs() < 1e-6 && sp.k == k)
             .unwrap_or_else(|| panic!("Sub-problem τ={tau} k={k} not found in submission"));
         println!("Sub-problem τ={} k={}: {} antennas, {} serviced",
             sp.tau, sp.k, sp.antennas.len(), sp.serviced_ids.len());
         Some(sp)
     } else {
-        sub_owned = None;
         None
     };
+    let sub: Option<&SubProblem> = sub_owned.as_ref();
 
     let t = Transform::new(&buildings, args.canvas, args.padding);
     let svg = render_svg(&buildings, sub, &t, args.canvas);

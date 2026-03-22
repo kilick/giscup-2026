@@ -1,0 +1,8 @@
+[target.x86_64-pc-windows-gnu]
+linker = "C:/msys64/mingw64/bin/gcc.exe"
+ar = "C:/msys64/mingw64/bin/ar.exe"
+
+[build]
+# Optimise for the machine that compiles the binary.
+# Strip this line when cross-compiling for a different CPU.
+rustflags = ["-C", "target-cpu=native"]

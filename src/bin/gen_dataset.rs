@@ -75,10 +75,11 @@ struct BuildingRecord {
 /// An axis-aligned or rotated rectangle, represented as 4 vertices (CCW).
 struct Rect {
     vertices: [[f64; 2]; 4],
-    cx: f64,
-    cy: f64,
-    half_w: f64,
-    half_h: f64,
+    /// Centre and half-extents kept for future perturbation / SAT refinement.
+    #[allow(dead_code)] cx: f64,
+    #[allow(dead_code)] cy: f64,
+    #[allow(dead_code)] half_w: f64,
+    #[allow(dead_code)] half_h: f64,
     angle: f64,
 }
 

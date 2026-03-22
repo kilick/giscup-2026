@@ -142,32 +142,6 @@ pub fn is_visible(
     true
 }
 
-/// Compute coverage for all buildings from a set of antenna positions.
-///
-/// Returns a Vec where entry[i] = coverage of buildings[i] from the antenna set.
-pub fn compute_all_coverages(
-    antennas: &[Point],
-    buildings: &[Polygon],
-    rtree: &RTree<PolygonEnvelope>,
-) -> Vec<f64> {
-    buildings
-        .iter()
-        .map(|building| {
-            // Coverage from the antenna set is the union of visibility from each antenna.
-            // For now, we compute per-antenna coverage and take the max as an approximation.
-            // TODO: Properly compute union coverage (a point is visible if visible from ANY antenna).
-            // The correct approach is to compute visibility intervals per edge from each antenna,
-            // then union the intervals.
-            let mut best = 0.0_f64;
-            for &antenna in antennas {
-                let cov = compute_coverage(antenna, building, buildings, rtree);
-                best = best.max(cov);
-            }
-            best
-        })
-        .collect()
-}
-
 /// Properly compute the coverage of a building from a SET of antennas.
 ///
 /// A point on the boundary is visible if it's visible from ANY antenna.
