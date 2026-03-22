@@ -8,6 +8,7 @@ mod coverage;
 mod geometry;
 mod io;
 mod optimizer;
+mod svg;
 mod visibility;
 #[cfg(test)]
 mod tests;
@@ -15,9 +16,11 @@ mod tests;
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
 use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots, simulated_annealing};
+use crate::svg::{render_svg, SvgColors};
 use clap::Parser;
 use log::info;
 use rstar::RTree;
+use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -68,6 +71,11 @@ struct Args {
     /// Print a detailed phase timing breakdown at the end.
     #[arg(long, default_value = "false")]
     profile: bool,
+
+    /// Directory for SVG visualizations (input overview + per-subproblem results).
+    /// Created automatically if it does not exist. Skip SVG output when absent.
+    #[arg(long)]
+    visualize_dir: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +142,16 @@ fn main() {
     let buildings = dataset.buildings;
     let n = buildings.len();
     info!("Loaded {} buildings", n);
+
+    // ── Optional: write input overview SVG ───────────────────────────────────
+    if let Some(ref vis_dir) = args.visualize_dir {
+        fs::create_dir_all(vis_dir).expect("Failed to create visualize-dir");
+        let colors = SvgColors::default();
+        let svg = render_svg(&buildings, &[], &[], 900, 30.0, &colors, "Input — all buildings");
+        let path = vis_dir.join("input.svg");
+        fs::write(&path, &svg).expect("Failed to write input.svg");
+        info!("Wrote {:?}", path);
+    }
 
     // ── Build R-tree ─────────────────────────────────────────────────────────
     timer.start("Build R-tree");
@@ -215,12 +233,34 @@ fn main() {
                 sa_elapsed,
             ));
 
-            results.push(SubProblemResult {
+            let result = SubProblemResult {
                 tau,
                 k,
                 antennas: solution.antennas,
                 serviced_building_ids: solution.serviced_buildings,
-            });
+            };
+
+            // ── Optional: write per-subproblem SVG ───────────────────────────
+            if let Some(ref vis_dir) = args.visualize_dir {
+                let colors = SvgColors::default();
+                let tau_str = format!("{}", tau).replace('.', "p");
+                let title = format!("τ={tau} k={k}  serviced={}/{}", result.serviced_building_ids.len(), n);
+                let svg = render_svg(
+                    &buildings,
+                    &result.antennas,
+                    &result.serviced_building_ids,
+                    900,
+                    30.0,
+                    &colors,
+                    &title,
+                );
+                let filename = format!("result_tau{}_k{}.svg", tau_str, k);
+                let path = vis_dir.join(&filename);
+                fs::write(&path, &svg).expect("Failed to write result SVG");
+                info!("Wrote {:?}", path);
+            }
+
+            results.push(result);
         }
     }
 

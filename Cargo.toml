@@ -34,6 +34,10 @@ env_logger = "0.11"
 # Micro-benchmarks (run with: cargo bench)
 criterion = { version = "0.5", features = ["html_reports"] }
 
+[[bin]]
+name = "animate"
+path = "src/bin/animate.rs"
+
 [[bench]]
 name = "hotpaths"
 harness = false
