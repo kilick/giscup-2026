@@ -6,6 +6,7 @@
 //! 2. **Local search / simulated annealing** — refine the greedy solution by
 //!    perturbing antenna positions.
 
+use crate::coverage::CoverageState;
 use crate::geometry::*;
 use crate::visibility::*;
 use log::info;
@@ -94,11 +95,10 @@ pub fn generate_candidates(
 // Greedy placement
 // ---------------------------------------------------------------------------
 
-/// Greedy antenna placement: iteratively place the antenna that maximizes
-/// the marginal gain in service score.
+/// Greedy antenna placement with correct union coverage tracking.
 ///
-/// For each candidate, we compute how many NEW buildings would meet the
-/// threshold if this antenna were added to the current set.
+/// Samples are precomputed once per building. A sample becomes "visible"
+/// as soon as ANY placed antenna can see it. Coverage = union, not max.
 pub fn greedy_placement(
     k: usize,
     tau: f64,
@@ -106,46 +106,30 @@ pub fn greedy_placement(
     candidates: &[Candidate],
     rtree: &RTree<PolygonEnvelope>,
 ) -> Solution {
-    let n = buildings.len();
+    // 2 samples per unit length on each edge (matches previous density)
+    let mut state = CoverageState::new(buildings, rtree, 2.0);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
-    let mut serviced = vec![false; n];
-
-    // Track per-building coverage from the current antenna set.
-    // This is an approximation: we track the best single-antenna coverage
-    // and update it as we add antennas.
-    // TODO: For proper union coverage, we need interval merging per edge.
-    let mut best_coverage = vec![0.0_f64; n];
 
     for round in 0..k {
-        info!("Greedy round {}/{}: evaluating {} candidates", round + 1, k, candidates.len());
+        info!(
+            "Greedy round {}/{}: evaluating {} candidates ({} unserviced buildings)",
+            round + 1, k, candidates.len(),
+            buildings.len() - state.service_score()
+        );
 
-        // Evaluate all candidates in parallel
+        // Evaluate all candidates in parallel using the shared (read-only) state
         let gains: Vec<(usize, usize)> = candidates
             .par_iter()
             .enumerate()
             .map(|(cand_idx, cand)| {
-                let mut gain = 0usize;
-                for (bid, building) in buildings.iter().enumerate() {
-                    if serviced[bid] {
-                        continue;
-                    }
-                    let cov = compute_coverage(cand.position, building, buildings, rtree);
-                    // Check if this antenna alone, or combined with existing coverage,
-                    // would push the building over the threshold.
-                    // Approximation: take max of current best and this antenna's coverage.
-                    let combined = best_coverage[bid].max(cov);
-                    if combined >= tau {
-                        gain += 1;
-                    }
-                }
+                let gain = state.marginal_gain(cand.position, tau);
                 (cand_idx, gain)
             })
             .collect();
 
-        // Pick the candidate with the highest marginal gain
         let (best_idx, best_gain) = gains
             .iter()
-            .max_by_key(|(_idx, gain)| *gain)
+            .max_by_key(|(_, gain)| *gain)
             .copied()
             .unwrap_or((0, 0));
 
@@ -160,17 +144,14 @@ pub fn greedy_placement(
             best_gain,
         );
 
-        // Update coverage and serviced status
-        for (bid, building) in buildings.iter().enumerate() {
-            if serviced[bid] {
-                continue;
-            }
-            let cov = compute_coverage(best_candidate.position, building, buildings, rtree);
-            best_coverage[bid] = best_coverage[bid].max(cov);
-            if best_coverage[bid] >= tau {
-                serviced[bid] = true;
-            }
-        }
+        // Update coverage state incrementally (union)
+        state.place_antenna(best_candidate.position, tau);
+
+        info!(
+            "  Service score after round {}: {}",
+            round + 1,
+            state.service_score()
+        );
 
         if best_gain == 0 {
             info!("  No further gain possible, stopping early at {} antennas", round + 1);
@@ -178,19 +159,12 @@ pub fn greedy_placement(
         }
     }
 
-    let serviced_buildings: Vec<usize> = serviced
-        .iter()
-        .enumerate()
-        .filter(|(_, &s)| s)
-        .map(|(i, _)| i)
-        .collect();
-    let service_score = serviced_buildings.len();
-
+    let service_score = state.service_score();
     info!("Greedy placement complete: service score = {}", service_score);
 
     Solution {
         antennas: placed_antennas,
-        serviced_buildings,
+        serviced_buildings: state.serviced_ids(),
         service_score,
     }
 }
@@ -278,46 +252,32 @@ pub fn simulated_annealing(
     best
 }
 
-/// Evaluate the service score for a set of antennas.
+/// Evaluate the service score for a set of antennas using proper union coverage.
 pub fn evaluate_service_score(
     antennas: &[Point],
     tau: f64,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
 ) -> usize {
-    buildings
-        .par_iter()
-        .filter(|building| {
-            let cov = antennas
-                .iter()
-                .map(|&ant| compute_coverage(ant, building, buildings, rtree))
-                .fold(0.0_f64, f64::max);
-            cov >= tau
-        })
-        .count()
+    let mut state = CoverageState::new(buildings, rtree, 2.0);
+    for &ant in antennas {
+        state.place_antenna(ant, tau);
+    }
+    state.service_score()
 }
 
-/// Compute the list of building IDs that are serviced.
+/// Compute the list of building IDs that are serviced using proper union coverage.
 pub fn compute_serviced_buildings(
     antennas: &[Point],
     tau: f64,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
 ) -> Vec<usize> {
-    buildings
-        .par_iter()
-        .filter_map(|building| {
-            let cov = antennas
-                .iter()
-                .map(|&ant| compute_coverage(ant, building, buildings, rtree))
-                .fold(0.0_f64, f64::max);
-            if cov >= tau {
-                Some(building.id)
-            } else {
-                None
-            }
-        })
-        .collect()
+    let mut state = CoverageState::new(buildings, rtree, 2.0);
+    for &ant in antennas {
+        state.place_antenna(ant, tau);
+    }
+    state.serviced_ids()
 }
 
 // ---------------------------------------------------------------------------

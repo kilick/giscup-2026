@@ -4,6 +4,7 @@
 //! to maximize the number of buildings with sufficient coverage (≥ τ fraction
 //! of perimeter visible from at least one antenna).
 
+mod coverage;
 mod geometry;
 mod io;
 mod optimizer;
@@ -145,6 +146,6 @@ fn main() {
     println!("Done! Submission written to {:?}", args.output);
     println!("Total service scores:");
     for r in &results {
-        println!("  τ={}, k={}: score = {}", r.tau, r.k, r.antennas.len());
+        println!("  τ={}, k={}: score = {}", r.tau, r.k, r.serviced_building_ids.len());
     }
 }

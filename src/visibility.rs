@@ -96,20 +96,44 @@ pub fn is_visible(
 
     let query_aabb = rstar::AABB::from_corners([min_x, min_y], [max_x, max_y]);
 
-    // Check only buildings whose bounding boxes overlap the query segment's bbox
+    // Phase 1: edge-crossing check.
+    // A sight line is blocked if it crosses any building edge strictly in the
+    // interior of BOTH the edge (0 < u < 1) and the sight line (0 < t < 1).
+    // Tangent touches (vertex or collinear edge) are NOT blocked per the spec.
     for envelope in rtree.locate_in_envelope_intersecting(&query_aabb) {
-        let bid = envelope.polygon_id;
-        let building = &buildings[bid];
-
-        // The line is allowed to touch the boundary of the target building
-        // (the antenna is on a building boundary, and we're checking visibility
-        // to another building's boundary). We skip the target building itself
-        // for interior-crossing checks since we're looking at its own boundary.
-        // However, we DO need to check if buildings between them block the view.
-
-        // For each edge of this building, check if our sight line crosses its interior
+        let building = &buildings[envelope.polygon_id];
         for edge in building.edges() {
             if segment_crosses_interior(antenna, target, edge.a, edge.b) {
+                return false;
+            }
+        }
+    }
+
+    // Phase 2: midpoint interior check.
+    //
+    // The edge-crossing check misses the case where BOTH endpoints of the
+    // sight line lie on the boundary of the same CONVEX building:
+    //   - the entry crossing is at t ≈ 0 (excluded by the strict t > EPS test)
+    //   - the exit crossing is at t ≈ 1 (excluded by t < 1 - EPS)
+    //   - the interior of the segment still passes through the building body.
+    //
+    // Fix: check if the midpoint of the sight line is strictly inside the
+    // target building.
+    //
+    // Guard: skip this check when the segment lies along one of the building's
+    // edges (collinear with it).  In that case the entire segment is on the
+    // boundary — no interior crossing — and `contains` is unreliable for
+    // boundary points.
+    let dist = antenna.dist(target);
+    if dist > EPS && target_building_id < buildings.len() {
+        let target_bld = &buildings[target_building_id];
+        let on_edge = target_bld.edges().any(|e| {
+            // Both points lie on the LINE containing this edge?
+            e.a.cross(e.b, antenna).abs() < 1e-6 && e.a.cross(e.b, target).abs() < 1e-6
+        });
+        if !on_edge {
+            let mid = antenna.lerp(target, 0.5);
+            if target_bld.contains(mid) {
                 return false;
             }
         }
