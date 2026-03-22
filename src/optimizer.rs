@@ -224,7 +224,21 @@ pub fn greedy_placement_with_snapshots(
     rtree: &RTree<PolygonEnvelope>,
     snapshot_ks: &[usize],
 ) -> Vec<Solution> {
-    let mut state = CoverageState::new(buildings, rtree, 2.0);
+    greedy_placement_with_snapshots_spu(k, tau, buildings, candidates, rtree, snapshot_ks, 2.0)
+}
+
+/// Like `greedy_placement_with_snapshots` but with configurable `samples_per_unit`.
+/// Lower values (e.g. 0.5) run ~4x faster with slightly less accurate candidate ranking.
+pub fn greedy_placement_with_snapshots_spu(
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    snapshot_ks: &[usize],
+    samples_per_unit: f64,
+) -> Vec<Solution> {
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
     let mut solutions: Vec<Solution> = Vec::new();
 
