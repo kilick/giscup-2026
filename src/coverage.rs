@@ -111,27 +111,60 @@ impl<'a> CoverageState<'a> {
     }
 
     /// How many new buildings would cross τ if `antenna` were added?
-    /// Also returns, per unserviced building, the new coverage fraction.
+    ///
+    /// Uses tau-aware early termination: once enough visible weight is accumulated
+    /// to guarantee crossing τ, stop scanning samples (early success). If the
+    /// remaining unchecked weight can't possibly reach τ, also stop (early failure).
     pub fn marginal_gain(&self, antenna: Point, tau: f64) -> usize {
         let mut gain = 0;
         for (bid, sb) in self.sampled.iter().enumerate() {
             if self.serviced[bid] {
                 continue;
             }
-            // Compute new coverage: existing visible + newly illuminated samples
-            let mut new_vis_len = 0.0_f64;
+            let threshold = tau * sb.perimeter;
+
+            // Precompute existing visible weight and remaining (unseen) weight
             let mut existing_vis_len = 0.0_f64;
-            for (si, &(pt, weight)) in sb.samples.iter().enumerate() {
+            let mut remaining_weight = 0.0_f64;
+            for (si, &(_, weight)) in sb.samples.iter().enumerate() {
                 if self.visible[bid][si] {
                     existing_vis_len += weight;
-                    new_vis_len += weight;
-                } else if is_visible(antenna, pt, sb.id, self.buildings, self.rtree) {
-                    new_vis_len += weight;
+                } else {
+                    remaining_weight += weight;
                 }
             }
-            let _ = existing_vis_len; // suppress warning
-            let new_cov = (new_vis_len / sb.perimeter).min(1.0);
-            if new_cov >= tau {
+
+            let mut new_vis_len = existing_vis_len;
+
+            // If even adding ALL unseen samples can't reach threshold, skip this building
+            if new_vis_len + remaining_weight < threshold {
+                continue;
+            }
+
+            let mut crossed = false;
+            for (si, &(pt, weight)) in sb.samples.iter().enumerate() {
+                if self.visible[bid][si] {
+                    continue; // already counted in existing_vis_len
+                }
+
+                remaining_weight -= weight;
+
+                if is_visible(antenna, pt, sb.id, self.buildings, self.rtree) {
+                    new_vis_len += weight;
+
+                    // Early success: already crossed τ
+                    if new_vis_len >= threshold {
+                        crossed = true;
+                        break;
+                    }
+                }
+
+                // Early failure: even if all remaining unseen samples are visible, can't reach τ
+                if new_vis_len + remaining_weight < threshold {
+                    break;
+                }
+            }
+            if crossed {
                 gain += 1;
             }
         }
