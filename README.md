@@ -1,0 +1,174 @@
+# GIS Cup 2026 — Antenna Placement Optimization
+
+Solution for the [ACM SIGSPATIAL 2026 GIS Cup](https://sigspatial2026.sigspatial.org/giscup/).
+
+## The Problem
+
+Given a set of 2D building footprints (polygons), place **k antennas** on building perimeters to maximize the number of buildings that are "serviced." A building is serviced when at least **τ fraction** of its perimeter is visible (line-of-sight) from at least one antenna.
+
+The competition defines **9 sub-problems**: all combinations of τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
+
+### Visibility Rule
+
+A point P on a building boundary is visible from antenna A if and only if the **open** line segment (A, P) does not pass through the **interior** of any building. This means:
+
+- Lines that graze a building corner or travel along a shared boundary are **not blocked**
+- Only lines passing through the interior of a building are blocked
+- An antenna placed on building X can see portions of building X's own boundary (where the sight line doesn't reenter the building)
+
+## Solution Approach
+
+### 1. Geometry Engine (`src/geometry.rs`)
+
+Core types: `Point`, `Segment`, `Polygon`. All arithmetic uses IEEE 754 `f64`.
+
+Key operation: `segment_crosses_interior(a, b, c, d)` — returns true only when segments strictly cross (both at interior parameter values t ∈ (EPS, 1-EPS)), so boundary grazes return false.
+
+### 2. Visibility Computation (`src/visibility.rs`)
+
+`is_visible(antenna, target, target_building_id, buildings, rtree)` runs in two phases:
+
+**Phase 1 — Edge crossing:** Use the R-tree to find candidate buildings whose bounding boxes intersect the sight line, then test each edge of those buildings for a strict interior crossing.
+
+**Phase 2 — Midpoint interior check:** Catches a subtle case: when both endpoints of a sight line lie on the boundary of the same convex building, both edge crossings occur at t ≈ 0 and t ≈ 1 (excluded by the strict test), yet the segment's interior passes through the building. Fixed by checking whether the midpoint of the sight line lies inside the target building. A collinearity guard skips this check when the segment lies along one of the building's own edges (the midpoint would be on the boundary, making `contains` unreliable).
+
+### 3. Coverage Tracking (`src/coverage.rs`)
+
+`CoverageState` precomputes a fixed grid of sample points on every building's perimeter. Each sample carries a perimeter weight equal to the arc length it represents.
+
+As antennas are placed:
+- `marginal_gain(antenna, τ)` — reads the current visibility bitmask and computes how many new buildings would cross the τ threshold if this antenna were added. Read-only; safe to evaluate in parallel.
+- `place_antenna(antenna, τ)` — marks newly-visible samples and updates per-building coverage fractions.
+
+This correctly implements **union coverage**: a sample is visible once it can be seen from *any* placed antenna.
+
+### 4. Greedy Placement (`src/optimizer.rs`)
+
+Classic greedy maximization of a submodular function:
+
+1. Generate candidate positions: every vertex, edge midpoint, and additional samples at `--spacing` intervals. Edges immediately adjacent to other buildings get half-density sampling (lower coverage potential). Near-duplicate candidates are deduplicated.
+2. Each round: evaluate all candidates in parallel (Rayon), pick the one with the highest marginal gain, place it, update state.
+3. For a fixed τ, run greedy once up to `k_max` and snapshot intermediate solutions at smaller k values — so k=50 and k=100 solutions come for free from a single k=200 run.
+
+**Approximation guarantee:** Greedy on a monotone submodular function achieves at least (1 − 1/e) ≈ 63% of optimal.
+
+### 5. Simulated Annealing Refinement (`src/optimizer.rs`)
+
+Optional local search starting from the greedy solution. Each iteration randomly moves one antenna to a new candidate position. Improvements are always accepted; worsenings are accepted with probability e^(Δ/T) where T decays geometrically.
+
+## Project Structure
+
+```
+src/
+  main.rs         CLI, orchestration, solves all 9 sub-problems
+  geometry.rs     Point, Segment, Polygon, intersection tests, R-tree wrappers
+  visibility.rs   Line-of-sight computation with convex-building fix
+  coverage.rs     Incremental union coverage tracking (CoverageState)
+  optimizer.rs    Candidate generation, greedy placement, simulated annealing
+  io.rs           Input parsing (JSON/CSV), submission output formatting
+  tests.rs        38 edge-case tests covering geometry, visibility, and coverage
+  bin/
+    gen_dataset.rs  Synthetic dataset generator (reproducible, SAT collision detection)
+    visualize.rs    SVG renderer for buildings and solver results
+```
+
+## Building and Running
+
+**Prerequisites:** Rust 1.70+, MSYS2/MinGW64 on Windows (for the GNU toolchain linker).
+
+```bash
+# Build (release)
+cargo build --release
+
+# Generate a synthetic test dataset
+cargo run --release --bin gen_dataset -- \
+  --num-buildings 200 --area 1000 --output data/test.json
+
+# Solve all 9 sub-problems
+RUST_LOG=info ./target/release/giscup-2026 \
+  --input data/test.json \
+  --output submission.txt \
+  --tau 0.3,0.5,0.7 \
+  --k 50,100,200 \
+  --spacing 5.0
+
+# With simulated annealing refinement
+RUST_LOG=info ./target/release/giscup-2026 \
+  --input data/test.json \
+  --output submission.txt \
+  --tau 0.3,0.5,0.7 \
+  --k 50,100,200 \
+  --spacing 5.0 \
+  --anneal \
+  --sa-iters 50000 \
+  --sa-temp 5.0 \
+  --sa-cooling 0.9995
+
+# Visualize dataset and results
+cargo run --release --bin visualize -- \
+  --input data/test.json \
+  --output data/test.svg
+
+cargo run --release --bin visualize -- \
+  --input data/test.json \
+  --submission submission.txt \
+  --tau 0.3 --k 50 \
+  --output data/result_tau0.3_k50.svg
+
+# Run tests
+cargo test
+```
+
+## CLI Reference
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-i, --input` | *(required)* | Path to building footprints (JSON or CSV) |
+| `-o, --output` | `submission.txt` | Path for submission output |
+| `-t, --tau` | *(required)* | Visibility threshold(s), comma-separated (e.g. `0.3,0.5,0.7`) |
+| `-k, --k` | *(required)* | Number of antennas, comma-separated (e.g. `50,100,200`) |
+| `--spacing` | `5.0` | Candidate sampling interval (meters). Smaller = more candidates, slower, better |
+| `--anneal` | off | Enable simulated annealing refinement |
+| `--sa-iters` | `10000` | SA iteration count |
+| `--sa-temp` | `5.0` | SA initial temperature |
+| `--sa-cooling` | `0.9995` | SA cooling rate per iteration |
+
+## Input Format
+
+JSON array of building records:
+
+```json
+[
+  { "id": 0, "coordinates": [[x0, y0], [x1, y1], [x2, y2], ...] },
+  { "id": 1, "coordinates": [[x0, y0], ...] }
+]
+```
+
+The `id` field is optional (0-indexed if omitted). Coordinates are in a planar projected system (meters).
+
+## Output Format
+
+For each of the 9 sub-problems, three lines:
+
+```
+(τ, k)
+(x1,y1),(x2,y2),...,(xk,yk)
+id0,id1,id2,...
+```
+
+## Competition Timeline
+
+| Date | Event |
+|------|-------|
+| March 31, 2026 | Sample dataset released |
+| August 15–16, 2026 | Competition — 24-hour window to submit |
+
+## Key Technical Decisions
+
+**Sampling vs exact intervals.** Coverage is computed by sampling building edges rather than computing exact visibility intervals analytically. Sampling is simpler to implement correctly and fast enough for competition scale. The `--spacing` parameter trades accuracy for speed.
+
+**Strict interior crossing.** The `segment_crosses_interior` function uses `t ∈ (EPS, 1-EPS)` for both the sight line and the building edge. This correctly handles boundary grazes (which do not block per the spec) without special-casing vertices.
+
+**Convex building self-occlusion fix.** Without Phase 2 of `is_visible`, an antenna on one face of a convex building incorrectly "sees" the opposite face. The midpoint check catches this case; the collinearity guard prevents false positives when the antenna and target are on the same edge.
+
+**Union coverage, not max.** The old approach took `max(coverage_from_antenna_1, coverage_from_antenna_2, ...)`. The correct formulation tracks which individual perimeter samples are visible from *any* antenna and sums only those. This matters significantly when k is large and antennas collectively cover different parts of the same building.
