@@ -5,6 +5,7 @@
 //! results.
 
 use crate::geometry::{Point, Polygon};
+use crate::visibility::EdgeVisibility;
 use std::fmt::Write as FmtWrite;
 
 // ---------------------------------------------------------------------------
@@ -206,6 +207,122 @@ pub fn render_svg(
         )
         .unwrap();
     }
+
+    s.push_str("</svg>\n");
+    s
+}
+
+/// Render buildings with illuminated edge highlights showing which portions
+/// of each building's perimeter are visible from the placed antennas.
+///
+/// * `edge_vis` — per-building edge visibility (indexed same as `buildings`)
+pub fn render_svg_with_coverage(
+    buildings: &[Polygon],
+    antennas: &[Point],
+    serviced_ids: &[usize],
+    edge_vis: &[EdgeVisibility],
+    canvas_size: usize,
+    padding: f64,
+    colors: &SvgColors,
+    title: &str,
+) -> String {
+    let t = SvgTransform::new(buildings, canvas_size, padding);
+    let c = canvas_size;
+
+    let serviced_set: std::collections::HashSet<usize> =
+        serviced_ids.iter().cloned().collect();
+
+    let mut s = String::with_capacity(128 * 1024);
+
+    // SVG header
+    write!(
+        s,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{c}\" height=\"{c}\" viewBox=\"0 0 {c} {c}\">\n"
+    ).unwrap();
+
+    // Background
+    write!(s, "  <rect width=\"{c}\" height=\"{c}\" fill=\"{bg}\"/>\n", bg = colors.background).unwrap();
+
+    // Buildings (filled polygons)
+    for poly in buildings {
+        let path = t.poly_path(poly);
+        let (fill, stroke) = if serviced_set.contains(&poly.id) {
+            (colors.building_serviced, colors.building_stroke_serviced)
+        } else {
+            (colors.building_default, colors.building_stroke_default)
+        };
+        write!(
+            s,
+            "  <path d=\"{path}\" fill=\"{fill}\" fill-opacity=\"0.85\" stroke=\"{stroke}\" stroke-width=\"0.5\"/>\n"
+        ).unwrap();
+    }
+
+    // Edge illumination highlights
+    let vis_color_serviced = "#7dff7d";   // bright green for illuminated edges on serviced buildings
+    let vis_color_partial = "#ffcc44";    // amber for illuminated edges on unserviced buildings
+    let vis_width = (canvas_size as f64 * 3.0 / 900.0).max(1.5);
+
+    for (bi, poly) in buildings.iter().enumerate() {
+        if bi >= edge_vis.len() {
+            break;
+        }
+        let ev = &edge_vis[bi];
+        let vis_color = if serviced_set.contains(&poly.id) {
+            vis_color_serviced
+        } else {
+            vis_color_partial
+        };
+        for (ei, edge) in poly.edges().enumerate() {
+            if ei >= ev.edges.len() {
+                break;
+            }
+            for seg in &ev.edges[ei] {
+                let p1 = edge.at(seg.t_start);
+                let p2 = edge.at(seg.t_end);
+                let (x1, y1) = t.point_to_svg(p1);
+                let (x2, y2) = t.point_to_svg(p2);
+                write!(
+                    s,
+                    "  <line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{vis_color}\" stroke-width=\"{vis_width:.1}\" stroke-opacity=\"0.9\" stroke-linecap=\"round\"/>\n"
+                ).unwrap();
+            }
+        }
+    }
+
+    // Antenna dots
+    let antenna_r = (canvas_size as f64 * 4.0 / 900.0).max(2.0);
+    let glow_r = antenna_r * 2.0;
+    for ant in antennas {
+        let (ax, ay) = t.point_to_svg(*ant);
+        write!(
+            s,
+            "  <circle cx=\"{ax:.2}\" cy=\"{ay:.2}\" r=\"{glow_r:.1}\" fill=\"{ac}\" fill-opacity=\"0.3\"/>\n",
+            ac = colors.antenna
+        ).unwrap();
+        write!(
+            s,
+            "  <circle cx=\"{ax:.2}\" cy=\"{ay:.2}\" r=\"{antenna_r:.1}\" fill=\"{ac}\" stroke=\"{as_}\" stroke-width=\"1.2\"/>\n",
+            ac = colors.antenna,
+            as_ = colors.antenna_stroke
+        ).unwrap();
+    }
+
+    // Title + legend
+    if !title.is_empty() {
+        let safe_title = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        write!(
+            s,
+            "  <text x=\"14\" y=\"20\" fill=\"#cccccc\" font-size=\"13\" font-family=\"monospace\" dominant-baseline=\"middle\">{safe_title}</text>\n"
+        ).unwrap();
+    }
+
+    // Legend for edge colors
+    let ly = canvas_size as f64 - 14.0;
+    write!(s, "  <line x1=\"10\" y1=\"{ly:.0}\" x2=\"22\" y2=\"{ly:.0}\" stroke=\"{vis_color_serviced}\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n").unwrap();
+    write!(s, "  <text x=\"28\" y=\"{ly:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible edge (serviced)</text>\n").unwrap();
+    let ly2 = ly - 16.0;
+    write!(s, "  <line x1=\"10\" y1=\"{ly2:.0}\" x2=\"22\" y2=\"{ly2:.0}\" stroke=\"{vis_color_partial}\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n").unwrap();
+    write!(s, "  <text x=\"28\" y=\"{ly2:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible edge (not serviced)</text>\n").unwrap();
 
     s.push_str("</svg>\n");
     s

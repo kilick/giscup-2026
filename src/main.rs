@@ -16,7 +16,7 @@ mod tests;
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
 use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, simulated_annealing};
-use crate::svg::{render_svg, SvgColors};
+use crate::svg::{render_svg, render_svg_with_coverage, SvgColors};
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
@@ -294,15 +294,24 @@ fn main() {
                 serviced_building_ids: serviced_orig_ids,
             };
 
-            // ── Optional: write per-subproblem SVG ───────────────────────────
+            // ── Optional: write per-subproblem SVG with edge visibility ──────
             if let Some(ref vis_dir) = args.visualize_dir {
+                use crate::visibility::compute_edge_visibility;
+
                 let colors = SvgColors::default();
                 let tau_str = format!("{}", tau).replace('.', "p");
                 let title = format!("τ={tau} k={k}  serviced={}/{}", verified_ids.len(), n);
-                let svg = render_svg(
+
+                // Compute per-building edge visibility for the illumination overlay
+                let edge_vis: Vec<_> = buildings.iter()
+                    .map(|b| compute_edge_visibility(&result.antennas, b, &buildings, &rtree))
+                    .collect();
+
+                let svg = render_svg_with_coverage(
                     &buildings,
                     &result.antennas,
                     &verified_ids,
+                    &edge_vis,
                     900,
                     30.0,
                     &colors,

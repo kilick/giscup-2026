@@ -321,6 +321,110 @@ fn visible_length_of_edge_from_set(
     visible_len
 }
 
+/// Visible segment on a building edge, parameterized by t ∈ [0, 1].
+#[derive(Clone, Debug)]
+pub struct VisibleSegment {
+    pub t_start: f64,
+    pub t_end: f64,
+}
+
+/// Per-edge visibility data for a building: which portions of each edge are
+/// visible from the given set of antennas.
+#[derive(Clone, Debug)]
+pub struct EdgeVisibility {
+    /// For each edge (by index), the visible segments as (t_start, t_end) ranges.
+    pub edges: Vec<Vec<VisibleSegment>>,
+}
+
+/// Compute per-edge visibility segments for a building from a set of antennas.
+/// Returns the visible t-ranges on each edge for SVG visualization.
+pub fn compute_edge_visibility(
+    antennas: &[Point],
+    target: &Polygon,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+) -> EdgeVisibility {
+    let mut edges = Vec::new();
+    for edge in target.edges() {
+        let segs = visible_segments_of_edge(antennas, edge, target.id, buildings, rtree, DEFAULT_MIN_ARC);
+        edges.push(segs);
+    }
+    EdgeVisibility { edges }
+}
+
+/// Compute the visible t-parameter ranges on a single edge.
+fn visible_segments_of_edge(
+    antennas: &[Point],
+    edge: Segment,
+    target_id: usize,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    min_arc: f64,
+) -> Vec<VisibleSegment> {
+    let edge_len = edge.length();
+    if edge_len < EPS || antennas.is_empty() {
+        return Vec::new();
+    }
+
+    let any_visible = |t: f64| -> bool {
+        let pt = edge.at(t.min(1.0 - 1e-12));
+        antennas.iter().any(|&ant| is_visible(ant, pt, target_id, buildings, rtree))
+    };
+
+    let min_dt = (min_arc / edge_len).max(EPS);
+    let initial_n = ((edge_len / (10.0 * min_arc)).ceil() as usize).clamp(4, 32);
+    let ts: Vec<f64> = (0..=initial_n).map(|i| i as f64 / initial_n as f64).collect();
+    let vis: Vec<bool> = ts.iter().map(|&t| any_visible(t)).collect();
+
+    let mut events: Vec<(f64, bool)> = Vec::with_capacity(initial_n * 2);
+    events.push((ts[0], vis[0]));
+    for i in 0..initial_n {
+        let (t_lo, t_hi) = (ts[i], ts[i + 1]);
+        let (v_lo, v_hi) = (vis[i], vis[i + 1]);
+        if v_lo != v_hi {
+            let mut lo = t_lo;
+            let mut hi = t_hi;
+            while hi - lo > min_dt {
+                let mid = (lo + hi) * 0.5;
+                if any_visible(mid) == v_lo { lo = mid; } else { hi = mid; }
+            }
+            events.push(((lo + hi) * 0.5, v_hi));
+        }
+        events.push((t_hi, v_hi));
+    }
+
+    // Extract contiguous visible ranges.
+    let mut segments = Vec::new();
+    let mut seg_start: Option<f64> = None;
+    for w in events.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, _) = w[1];
+        if v0 {
+            if seg_start.is_none() {
+                seg_start = Some(t0);
+            }
+        } else if let Some(start) = seg_start.take() {
+            segments.push(VisibleSegment { t_start: start, t_end: t0 });
+        }
+        // Handle last segment
+        if w[1].0 >= 1.0 - 1e-12 && w[1].1 {
+            // visible at the very end
+        }
+        let _ = t1; // suppress unused warning
+    }
+    // Close any open segment at the end
+    if let Some(start) = seg_start {
+        if let Some(&(t_last, v_last)) = events.last() {
+            let end = if v_last { t_last } else { events[events.len() - 2].0 };
+            if end > start {
+                segments.push(VisibleSegment { t_start: start, t_end: end });
+            }
+        }
+    }
+
+    segments
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
