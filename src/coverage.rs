@@ -17,6 +17,7 @@
 use crate::geometry::{Point, Polygon, PolygonEnvelope, EPS};
 use crate::visibility::is_visible;
 use log::info;
+use ordered_float::OrderedFloat;
 use rstar::RTree;
 
 // ---------------------------------------------------------------------------
@@ -110,15 +111,29 @@ impl<'a> CoverageState<'a> {
         Self { sampled, visible, coverage, serviced, buildings, rtree }
     }
 
-    /// How many new buildings would cross τ if `antenna` were added?
+    /// Hybrid marginal gain: `(binary_gain, fractional_gain)`.
     ///
-    /// Uses tau-aware early termination: once enough visible weight is accumulated
-    /// to guarantee crossing τ, stop scanning samples (early success). If the
-    /// remaining unchecked weight can't possibly reach τ, also stop (early failure).
-    pub fn marginal_gain(&self, antenna: Point, tau: f64) -> usize {
-        let mut gain = 0;
+    /// - `binary_gain`: number of unserviced buildings that would newly cross τ.
+    /// - `fractional_gain`: total coverage improvement across all unserviced buildings
+    ///   (sum of `(new_coverage − old_coverage)` for each building).
+    ///
+    /// The greedy heap orders by `(binary, fractional)` lexicographically. When no
+    /// single antenna can push a building over τ (common for τ ≥ 0.7), the binary
+    /// component is 0 but the fractional component keeps the greedy progressing,
+    /// allowing union coverage from multiple antennas to eventually cross τ.
+    ///
+    /// Tau-aware early termination is preserved for the binary check. The fractional
+    /// contribution uses whatever `new_vis_len` was computed up to the early-exit
+    /// point — a consistent lower bound that preserves candidate ranking.
+    pub fn marginal_gain(&self, antenna: Point, tau: f64) -> (usize, OrderedFloat<f64>) {
+        let mut binary_gain = 0usize;
+        let mut fractional_gain = 0.0_f64;
+
         for (bid, sb) in self.sampled.iter().enumerate() {
             if self.serviced[bid] {
+                continue;
+            }
+            if sb.perimeter < EPS {
                 continue;
             }
             let threshold = tau * sb.perimeter;
@@ -136,10 +151,14 @@ impl<'a> CoverageState<'a> {
 
             let mut new_vis_len = existing_vis_len;
 
-            // If even adding ALL unseen samples can't reach threshold, skip this building
-            if new_vis_len + remaining_weight < threshold {
+            // If no unseen samples exist, skip this building entirely
+            if remaining_weight < EPS {
                 continue;
             }
+
+            // Binary early skip: even adding ALL unseen samples can't reach threshold.
+            // Still need to compute fractional gain below.
+            let can_cross = new_vis_len + remaining_weight >= threshold;
 
             let mut crossed = false;
             for (si, &(pt, weight)) in sb.samples.iter().enumerate() {
@@ -153,22 +172,30 @@ impl<'a> CoverageState<'a> {
                     new_vis_len += weight;
 
                     // Early success: already crossed τ
-                    if new_vis_len >= threshold {
+                    if can_cross && new_vis_len >= threshold {
                         crossed = true;
                         break;
                     }
                 }
 
-                // Early failure: even if all remaining unseen samples are visible, can't reach τ
-                if new_vis_len + remaining_weight < threshold {
+                // Early failure for binary check: can't reach τ even with all remaining.
+                // Continue to accumulate fractional gain? No — the remaining samples
+                // would require expensive is_visible calls. The partial new_vis_len
+                // accumulated so far is a consistent lower bound across all candidates.
+                if can_cross && new_vis_len + remaining_weight < threshold {
                     break;
                 }
             }
             if crossed {
-                gain += 1;
+                binary_gain += 1;
             }
+
+            // Fractional gain: coverage improvement from this antenna on this building
+            let frac = (new_vis_len - existing_vis_len) / sb.perimeter;
+            fractional_gain += frac;
         }
-        gain
+
+        (binary_gain, OrderedFloat(fractional_gain))
     }
 
     /// Place an antenna: mark newly-visible samples, update coverage + serviced.

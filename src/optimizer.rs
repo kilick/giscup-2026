@@ -10,6 +10,7 @@ use crate::coverage::{CoverageState, SampledBuilding};
 use crate::geometry::*;
 use crate::visibility::is_visible;
 use log::info;
+use ordered_float::OrderedFloat;
 use rand::prelude::*;
 use rayon::prelude::*;
 use rstar::RTree;
@@ -252,14 +253,14 @@ pub fn greedy_placement_with_snapshots_spu(
         buildings.len() - state.service_score()
     );
 
-    // Heap entries: (gain, candidate_index, round_evaluated)
-    // BinaryHeap is a max-heap, which is what we want.
-    let mut heap: BinaryHeap<(usize, usize)> = candidates
+    // Heap entries: (binary_gain, fractional_gain, candidate_index)
+    // BinaryHeap is a max-heap with lexicographic ordering on tuples.
+    let mut heap: BinaryHeap<(usize, OrderedFloat<f64>, usize)> = candidates
         .par_iter()
         .enumerate()
         .map(|(cand_idx, cand)| {
-            let gain = state.marginal_gain(cand.position, tau);
-            (gain, cand_idx)
+            let (bg, fg) = state.marginal_gain(cand.position, tau);
+            (bg, fg, cand_idx)
         })
         .collect();
 
@@ -274,29 +275,32 @@ pub fn greedy_placement_with_snapshots_spu(
 
         // --- Lazy greedy: pop-and-reeval until the top is fresh ---
         let mut reeval_count = 0usize;
-        let (best_gain, best_idx) = loop {
-            let (stale_gain, cand_idx) = match heap.pop() {
+        let (best_bg, best_fg, best_idx) = loop {
+            let (stale_bg, stale_fg, cand_idx) = match heap.pop() {
                 Some(entry) => entry,
-                None => (0, 0), // shouldn't happen
+                None => (0, OrderedFloat(0.0), 0), // shouldn't happen
             };
 
             if round == 0 {
                 // First round: all gains are fresh from the parallel eval
-                break (stale_gain, cand_idx);
+                break (stale_bg, stale_fg, cand_idx);
             }
 
             // Re-evaluate this candidate's gain with current state
-            let fresh_gain = state.marginal_gain(candidates[cand_idx].position, tau);
+            let (fresh_bg, fresh_fg) = state.marginal_gain(candidates[cand_idx].position, tau);
             reeval_count += 1;
 
             // If fresh gain is still >= the next best stale gain, it's the true best
-            let next_best = heap.peek().map_or(0, |&(g, _)| g);
-            if fresh_gain >= next_best {
-                break (fresh_gain, cand_idx);
+            let next_best = heap.peek().map_or(
+                (0usize, OrderedFloat(0.0)),
+                |&(bg, fg, _)| (bg, fg),
+            );
+            if (fresh_bg, fresh_fg) >= next_best {
+                break (fresh_bg, fresh_fg, cand_idx);
             }
 
             // Push back with updated gain
-            heap.push((fresh_gain, cand_idx));
+            heap.push((fresh_bg, fresh_fg, cand_idx));
         };
 
         if round > 0 {
@@ -307,11 +311,12 @@ pub fn greedy_placement_with_snapshots_spu(
         placed_antennas.push(best_candidate.position);
 
         info!(
-            "  Placed antenna {} at {} (building {}), marginal gain = {}",
+            "  Placed antenna {} at {} (building {}), marginal gain = {} (fractional = {:.4})",
             round + 1,
             best_candidate.position,
             best_candidate.building_id,
-            best_gain,
+            best_bg,
+            best_fg.into_inner(),
         );
 
         state.place_antenna(best_candidate.position, tau);
@@ -333,7 +338,7 @@ pub fn greedy_placement_with_snapshots_spu(
             });
         }
 
-        if best_gain == 0 {
+        if best_bg == 0 && best_fg.into_inner() < 1e-9 {
             info!("  No further gain possible, stopping early at {} antennas", antennas_placed);
             break;
         }

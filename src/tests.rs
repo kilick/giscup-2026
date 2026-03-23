@@ -518,11 +518,12 @@ mod edge_cases {
         let state = CoverageState::new(&buildings, &rtree, 2.0);
 
         let ant_near = Point::new(4.0, 2.0); // right edge of b0, mid-height
-        let gain = state.marginal_gain(ant_near, 0.20);
+        let (binary_gain, fractional_gain) = state.marginal_gain(ant_near, 0.20);
         // b0: right edge visible (collinear guard, not blocked) → 25% ≥ 20% → serviced.
         // blocker: left face ≈ 14% < 20% → not serviced.
         // b1: all sight lines cross blocker interior → 0% → not serviced.
-        assert_eq!(gain, 1, "Antenna near b0 should gain exactly 1 building (b1 is blocked)");
+        assert_eq!(binary_gain, 1, "Antenna near b0 should gain exactly 1 building (b1 is blocked)");
+        assert!(fractional_gain.into_inner() > 0.0, "Fractional gain should be positive");
     }
 
     #[test]
@@ -536,9 +537,73 @@ mod edge_cases {
         state.place_antenna(Point::new(2.0, 0.0), 0.20);
         assert!(state.serviced[0]);
 
-        // marginal_gain for a second antenna should be 0 (already serviced)
-        let gain = state.marginal_gain(Point::new(2.0, 4.0), 0.20);
-        assert_eq!(gain, 0, "Already-serviced building should not be counted again");
+        // marginal_gain for a second antenna should be (0, 0.0) (already serviced)
+        let (bg, fg) = state.marginal_gain(Point::new(2.0, 4.0), 0.20);
+        assert_eq!(bg, 0, "Already-serviced building should not be counted again");
+        assert!(fg.into_inner().abs() < 1e-9, "Fractional gain should be ~0 for serviced building");
+    }
+
+    #[test]
+    fn tau_0_7_greedy_does_not_stop_early() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
+
+        // Two small isolated buildings far apart. With tau=0.7, a single antenna
+        // can't see 70% of either building, but the greedy should NOT stop after
+        // 1 round — fractional gain keeps it placing more antennas.
+        let b0 = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let b1 = make_rect(1, 200.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b0, b1];
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        let solutions = greedy_placement_with_snapshots_spu(
+            10, 0.7, &buildings, &candidates, &rtree, &[], 2.0,
+        );
+        let final_sol = &solutions[0];
+
+        // The greedy should place more than 1 antenna (fractional gain drives it)
+        assert!(
+            final_sol.antennas.len() > 1,
+            "With hybrid gain, greedy should place multiple antennas for tau=0.7, got {}",
+            final_sol.antennas.len()
+        );
+    }
+
+    #[test]
+    fn fractional_gain_tiebreaks_correctly() {
+        use crate::coverage::CoverageState;
+
+        // One building. Two candidate antennas: one sees more of it than the other.
+        // Both have binary_gain=0 at tau=0.9 (can't reach 90% alone).
+        // Fractional gain should rank the better-seeing antenna higher.
+        let b = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![b];
+        let rtree = build_rtree(&buildings);
+        let state = CoverageState::new(&buildings, &rtree, 4.0);
+
+        // Antenna on middle of bottom edge — sees a good chunk
+        let ant_good = Point::new(5.0, 0.0);
+        // Antenna on a corner — sees less
+        let ant_corner = Point::new(0.0, 0.0);
+
+        let (bg1, fg1) = state.marginal_gain(ant_good, 0.9);
+        let (bg2, fg2) = state.marginal_gain(ant_corner, 0.9);
+
+        // Both should have binary gain 0 at tau=0.9
+        assert_eq!(bg1, 0, "Neither should cross tau=0.9 alone");
+        assert_eq!(bg2, 0, "Neither should cross tau=0.9 alone");
+
+        // Both should have positive fractional gain
+        assert!(fg1.into_inner() > 0.0, "Good antenna should have positive fractional gain");
+        assert!(fg2.into_inner() > 0.0, "Corner antenna should have positive fractional gain");
+
+        // The mid-edge antenna should have >= fractional gain compared to corner
+        // (it has better line-of-sight to more of the perimeter)
+        assert!(
+            fg1 >= fg2,
+            "Mid-edge antenna should have >= fractional gain ({} vs {})",
+            fg1, fg2
+        );
     }
 }
 
