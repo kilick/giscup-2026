@@ -85,6 +85,8 @@ pub struct CoverageState<'a> {
     pub coverage: Vec<f64>,
     /// Whether each building is already serviced (coverage ≥ τ).
     pub serviced: Vec<bool>,
+    /// Precomputed centroid per building for range-limited evaluation.
+    centroids: Vec<Point>,
     buildings: &'a [Polygon],
     rtree: &'a RTree<PolygonEnvelope>,
 }
@@ -108,7 +110,15 @@ impl<'a> CoverageState<'a> {
         let coverage = vec![0.0; buildings.len()];
         let serviced = vec![false; buildings.len()];
 
-        Self { sampled, visible, coverage, serviced, buildings, rtree }
+        // Precompute centroids (average of vertices) for range-limited evaluation.
+        let centroids: Vec<Point> = buildings.iter().map(|b| {
+            let n = b.vertices.len() as f64;
+            let sx: f64 = b.vertices.iter().map(|v| v.x).sum();
+            let sy: f64 = b.vertices.iter().map(|v| v.y).sum();
+            Point::new(sx / n, sy / n)
+        }).collect();
+
+        Self { sampled, visible, coverage, serviced, centroids, buildings, rtree }
     }
 
     /// Hybrid marginal gain: `(binary_gain, fractional_gain)`.
@@ -126,6 +136,18 @@ impl<'a> CoverageState<'a> {
     /// contribution uses whatever `new_vis_len` was computed up to the early-exit
     /// point — a consistent lower bound that preserves candidate ranking.
     pub fn marginal_gain(&self, antenna: Point, tau: f64) -> (usize, OrderedFloat<f64>) {
+        self.marginal_gain_ranged(antenna, tau, None)
+    }
+
+    /// Like `marginal_gain` but skip buildings whose centroid is farther than
+    /// `max_range` from the antenna. Pass `None` to evaluate all buildings.
+    pub fn marginal_gain_ranged(
+        &self,
+        antenna: Point,
+        tau: f64,
+        max_range: Option<f64>,
+    ) -> (usize, OrderedFloat<f64>) {
+        let max_range_sq = max_range.map(|r| r * r);
         let mut binary_gain = 0usize;
         let mut fractional_gain = 0.0_f64;
 
@@ -135,6 +157,15 @@ impl<'a> CoverageState<'a> {
             }
             if sb.perimeter < EPS {
                 continue;
+            }
+            // Range check: skip buildings whose centroid is too far away.
+            if let Some(r2) = max_range_sq {
+                let c = self.centroids[bid];
+                let dx = antenna.x - c.x;
+                let dy = antenna.y - c.y;
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
             }
             let threshold = tau * sb.perimeter;
 
@@ -200,9 +231,23 @@ impl<'a> CoverageState<'a> {
 
     /// Place an antenna: mark newly-visible samples, update coverage + serviced.
     pub fn place_antenna(&mut self, antenna: Point, tau: f64) {
+        self.place_antenna_ranged(antenna, tau, None);
+    }
+
+    /// Like `place_antenna` but only update buildings within `max_range`.
+    pub fn place_antenna_ranged(&mut self, antenna: Point, tau: f64, max_range: Option<f64>) {
+        let max_range_sq = max_range.map(|r| r * r);
         for (bid, sb) in self.sampled.iter().enumerate() {
             if self.serviced[bid] {
                 continue;
+            }
+            if let Some(r2) = max_range_sq {
+                let c = self.centroids[bid];
+                let dx = antenna.x - c.x;
+                let dy = antenna.y - c.y;
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
             }
             let mut newly_visible = false;
             for (si, &(pt, _)) in sb.samples.iter().enumerate() {
