@@ -458,11 +458,45 @@ pub fn simulated_annealing(
     let mut best_score = score;
     let mut temp = initial_temp;
 
+    // Track which building each antenna sits on (for slide moves).
+    // Match initial antenna positions to the nearest candidate's building_id.
+    let mut antenna_building: Vec<usize> = current_antennas.iter().map(|ant| {
+        candidates.iter()
+            .min_by(|a, b| {
+                let da = (a.position.x - ant.x).powi(2) + (a.position.y - ant.y).powi(2);
+                let db = (b.position.x - ant.x).powi(2) + (b.position.y - ant.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |c| c.building_id)
+    }).collect();
+
+    // Pre-index candidates by building for efficient slide moves.
+    let mut cands_by_building: Vec<Vec<usize>> = vec![Vec::new(); buildings.len()];
+    for (ci, cand) in candidates.iter().enumerate() {
+        cands_by_building[cand.building_id].push(ci);
+    }
+
     info!("SA starting: initial score = {} (greedy warm start)", score);
 
     for iter in 0..max_iterations {
         let ant_idx = rng.gen_range(0..k);
-        let new_pos = candidates[rng.gen_range(0..candidates.len())].position;
+
+        // 30% slide moves: pick a new position on the same building.
+        // 70% global moves: pick any candidate position.
+        let (new_pos, new_building) = if rng.gen::<f64>() < 0.3 {
+            let bld = antenna_building[ant_idx];
+            let bld_cands = &cands_by_building[bld];
+            if bld_cands.is_empty() {
+                let ci = rng.gen_range(0..candidates.len());
+                (candidates[ci].position, candidates[ci].building_id)
+            } else {
+                let ci = bld_cands[rng.gen_range(0..bld_cands.len())];
+                (candidates[ci].position, candidates[ci].building_id)
+            }
+        } else {
+            let ci = rng.gen_range(0..candidates.len());
+            (candidates[ci].position, candidates[ci].building_id)
+        };
 
         // Skip no-op moves.
         let old_pos = current_antennas[ant_idx];
@@ -555,6 +589,7 @@ pub fn simulated_annealing(
             }
             antenna_sees[ant_idx] = new_sees;
             current_antennas[ant_idx] = new_pos;
+            antenna_building[ant_idx] = new_building;
 
             if score > best_score {
                 best_score = score;
