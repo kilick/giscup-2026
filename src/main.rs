@@ -54,8 +54,9 @@ struct Args {
     spacing: f64,
 
     /// Coverage samples per unit length for greedy (lower = faster, less accurate ranking).
-    /// Default 2.0. Use 0.5 for ~4x faster greedy with minimal quality loss.
-    #[arg(long, default_value = "2.0")]
+    /// Default 3.0 balances accuracy with speed. Use 0.5 for ~6x faster greedy with
+    /// coarser ranking, or higher values to reduce verification losses.
+    #[arg(long, default_value = "3.0")]
     greedy_spu: f64,
 
     /// Enable simulated annealing refinement.
