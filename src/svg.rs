@@ -215,12 +215,16 @@ pub fn render_svg(
 /// Render buildings with illuminated edge highlights showing which portions
 /// of each building's perimeter are visible from the placed antennas.
 ///
-/// * `edge_vis` — per-building edge visibility (indexed same as `buildings`)
+/// * `edge_vis`   — per-building edge visibility (indexed same as `buildings`)
+/// * `coverages`  — per-building coverage fraction (0.0–1.0)
+/// * `tau`        — threshold for "serviced" status
 pub fn render_svg_with_coverage(
     buildings: &[Polygon],
     antennas: &[Point],
     serviced_ids: &[usize],
     edge_vis: &[EdgeVisibility],
+    coverages: &[f64],
+    tau: f64,
     canvas_size: usize,
     padding: f64,
     colors: &SvgColors,
@@ -257,10 +261,13 @@ pub fn render_svg_with_coverage(
         ).unwrap();
     }
 
-    // Edge illumination highlights
-    let vis_color_serviced = "#7dff7d";   // bright green for illuminated edges on serviced buildings
-    let vis_color_partial = "#ffcc44";    // amber for illuminated edges on unserviced buildings
+    // Edge illumination highlights + collect visible segment endpoints for sight lines
+    let vis_color_serviced = "#7dff7d";
+    let vis_color_partial = "#ffcc44";
     let vis_width = (canvas_size as f64 * 3.0 / 900.0).max(1.5);
+
+    // Collect all visible segment endpoints per building (in world coords)
+    let mut building_vis_endpoints: Vec<Vec<Point>> = vec![Vec::new(); buildings.len()];
 
     for (bi, poly) in buildings.iter().enumerate() {
         if bi >= edge_vis.len() {
@@ -279,11 +286,44 @@ pub fn render_svg_with_coverage(
             for seg in &ev.edges[ei] {
                 let p1 = edge.at(seg.t_start);
                 let p2 = edge.at(seg.t_end);
+                building_vis_endpoints[bi].push(p1);
+                building_vis_endpoints[bi].push(p2);
                 let (x1, y1) = t.point_to_svg(p1);
                 let (x2, y2) = t.point_to_svg(p2);
                 write!(
                     s,
                     "  <line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{vis_color}\" stroke-width=\"{vis_width:.1}\" stroke-opacity=\"0.9\" stroke-linecap=\"round\"/>\n"
+                ).unwrap();
+            }
+        }
+    }
+
+    // Sight lines: thin lines from each antenna to the endpoints of visible
+    // segments on nearby buildings. Only draw for the closest antenna to each
+    // endpoint to avoid visual clutter.
+    let sight_line_color = "#ffffff";
+    let sight_line_opacity = "0.07";
+    let sight_line_width = "0.3";
+    for endpoints in &building_vis_endpoints {
+        for &ep in endpoints {
+            // Find nearest antenna
+            let mut best_ant = None;
+            let mut best_dist_sq = f64::MAX;
+            for &ant in antennas {
+                let dx = ant.x - ep.x;
+                let dy = ant.y - ep.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_dist_sq {
+                    best_dist_sq = d2;
+                    best_ant = Some(ant);
+                }
+            }
+            if let Some(ant) = best_ant {
+                let (ax, ay) = t.point_to_svg(ant);
+                let (ex, ey) = t.point_to_svg(ep);
+                write!(
+                    s,
+                    "  <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"{sight_line_color}\" stroke-width=\"{sight_line_width}\" stroke-opacity=\"{sight_line_opacity}\"/>\n"
                 ).unwrap();
             }
         }
@@ -307,7 +347,25 @@ pub fn render_svg_with_coverage(
         ).unwrap();
     }
 
-    // Title + legend
+    // Coverage labels: show coverage % at each building's centroid.
+    // Bold if the building meets the tau threshold.
+    let label_size = (canvas_size as f64 * 7.0 / 900.0).max(5.0).min(10.0);
+    for (bi, poly) in buildings.iter().enumerate() {
+        let cov = if bi < coverages.len() { coverages[bi] } else { 0.0 };
+        let cx = poly.vertices.iter().map(|v| v.x).sum::<f64>() / poly.vertices.len() as f64;
+        let cy = poly.vertices.iter().map(|v| v.y).sum::<f64>() / poly.vertices.len() as f64;
+        let (px, py) = t.point_to_svg(Point::new(cx, cy));
+        let pct = (cov * 100.0).min(100.0);
+        let is_serviced = serviced_set.contains(&poly.id);
+        let font_weight = if is_serviced { "bold" } else { "normal" };
+        let fill_color = if is_serviced { "#ffffff" } else { "#cccccc" };
+        write!(
+            s,
+            "  <text x=\"{px:.1}\" y=\"{py:.1}\" fill=\"{fill_color}\" font-size=\"{label_size:.0}\" font-family=\"monospace\" font-weight=\"{font_weight}\" text-anchor=\"middle\" dominant-baseline=\"middle\" stroke=\"#000000\" stroke-width=\"0.3\" paint-order=\"stroke\">{pct:.0}%</text>\n"
+        ).unwrap();
+    }
+
+    // Title
     if !title.is_empty() {
         let safe_title = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         write!(
@@ -316,13 +374,13 @@ pub fn render_svg_with_coverage(
         ).unwrap();
     }
 
-    // Legend for edge colors
+    // Legend
     let ly = canvas_size as f64 - 14.0;
     write!(s, "  <line x1=\"10\" y1=\"{ly:.0}\" x2=\"22\" y2=\"{ly:.0}\" stroke=\"{vis_color_serviced}\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n").unwrap();
-    write!(s, "  <text x=\"28\" y=\"{ly:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible edge (serviced)</text>\n").unwrap();
+    write!(s, "  <text x=\"28\" y=\"{ly:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible (serviced)  τ={tau}</text>\n").unwrap();
     let ly2 = ly - 16.0;
     write!(s, "  <line x1=\"10\" y1=\"{ly2:.0}\" x2=\"22\" y2=\"{ly2:.0}\" stroke=\"{vis_color_partial}\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n").unwrap();
-    write!(s, "  <text x=\"28\" y=\"{ly2:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible edge (not serviced)</text>\n").unwrap();
+    write!(s, "  <text x=\"28\" y=\"{ly2:.0}\" fill=\"#ccc\" font-size=\"11\" font-family=\"sans-serif\" dominant-baseline=\"middle\">visible (not serviced)</text>\n").unwrap();
 
     s.push_str("</svg>\n");
     s

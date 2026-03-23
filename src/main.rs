@@ -249,10 +249,12 @@ fn main() {
             let solver_serviced: std::collections::HashSet<usize> =
                 solution.serviced_buildings.iter().copied().collect();
 
+            let mut verified_coverages: Vec<f64> = Vec::with_capacity(buildings.len());
             for (bid, building) in buildings.iter().enumerate() {
                 let cov = compute_coverage_from_set(
                     &solution.antennas, building, &buildings, &rtree,
                 );
+                verified_coverages.push(cov);
                 let passes = cov >= tau;
                 let solver_said = solver_serviced.contains(&bid);
                 if passes {
@@ -312,6 +314,8 @@ fn main() {
                     &result.antennas,
                     &verified_ids,
                     &edge_vis,
+                    &verified_coverages,
+                    tau,
                     900,
                     30.0,
                     &colors,
