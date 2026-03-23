@@ -207,9 +207,10 @@ fn main() {
             let greedy_score = solution.service_score;
             let sa_elapsed;
 
-            if args.anneal {
+            if args.anneal && greedy_score < buildings.len() {
                 // ── Simulated annealing ───────────────────────────────────────
-                // Scale iterations and temperature for high tau (harder landscape)
+                // Skip SA when greedy already services all buildings — nothing to improve.
+                // Scale iterations and temperature for high tau (harder landscape).
                 let eff_iters = if tau >= 0.6 { args.sa_iters * 2 } else { args.sa_iters };
                 let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
 
@@ -229,6 +230,9 @@ fn main() {
                 sa_elapsed = sa_start.elapsed();
                 info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());
             } else {
+                if args.anneal && greedy_score >= buildings.len() {
+                    info!("  Skipping SA — greedy already services all {} buildings", buildings.len());
+                }
                 sa_elapsed = Duration::ZERO;
             }
 
