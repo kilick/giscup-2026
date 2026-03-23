@@ -60,14 +60,14 @@ struct Args {
     greedy_spu: f64,
 
     /// Enable simulated annealing refinement.
-    #[arg(long, default_value = "false")]
+    #[arg(long, default_value = "true")]
     anneal: bool,
 
-    /// SA iterations.
-    #[arg(long, default_value = "10000")]
+    /// SA iterations (scaled 2x for tau >= 0.6).
+    #[arg(long, default_value = "20000")]
     sa_iters: usize,
 
-    /// SA initial temperature.
+    /// SA initial temperature (scaled 2x for tau >= 0.6).
     #[arg(long, default_value = "5.0")]
     sa_temp: f64,
 
@@ -209,17 +209,21 @@ fn main() {
 
             if args.anneal {
                 // ── Simulated annealing ───────────────────────────────────────
+                // Scale iterations and temperature for high tau (harder landscape)
+                let eff_iters = if tau >= 0.6 { args.sa_iters * 2 } else { args.sa_iters };
+                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+
                 timer.start(format!("SA τ={tau} k={k}"));
                 let sa_start = Instant::now();
-                info!("Running simulated annealing for τ={tau}, k={k}...");
+                info!("Running simulated annealing for τ={tau}, k={k} (iters={eff_iters}, temp={eff_temp:.1})...");
                 solution = simulated_annealing(
                     solution,
                     tau,
                     &buildings,
                     &candidates,
                     &rtree,
-                    args.sa_iters,
-                    args.sa_temp,
+                    eff_iters,
+                    eff_temp,
                     args.sa_cooling,
                 );
                 sa_elapsed = sa_start.elapsed();
