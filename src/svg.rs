@@ -298,37 +298,27 @@ pub fn render_svg_with_coverage(
         }
     }
 
-    // Sight lines: thin lines from the nearest antenna to the start/end
-    // of each visible segment on each building.
-    let sight_line_opacity = "0.15";
-    let sight_line_width = "0.4";
-    for (bi, endpoints) in building_vis_endpoints.iter().enumerate() {
-        let sl_color = if bi < buildings.len() && serviced_set.contains(&buildings[bi].id) {
-            vis_color_serviced
-        } else {
-            vis_color_partial
-        };
-        for &ep in endpoints {
-            // Find nearest antenna
-            let mut best_ant = None;
-            let mut best_dist_sq = f64::MAX;
-            for &ant in antennas {
-                let dx = ant.x - ep.x;
-                let dy = ant.y - ep.y;
-                let d2 = dx * dx + dy * dy;
-                if d2 < best_dist_sq {
-                    best_dist_sq = d2;
-                    best_ant = Some(ant);
-                }
+    // Sight lines: from each antenna to the centroid of every building that
+    // has any visible edge segments. This shows which antennas contribute to
+    // which buildings' coverage.
+    for ant in antennas {
+        let (ax, ay) = t.point_to_svg(*ant);
+        for (bi, poly) in buildings.iter().enumerate() {
+            if building_vis_endpoints[bi].is_empty() {
+                continue; // no visible segments on this building
             }
-            if let Some(ant) = best_ant {
-                let (ax, ay) = t.point_to_svg(ant);
-                let (ex, ey) = t.point_to_svg(ep);
-                write!(
-                    s,
-                    "  <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"{sl_color}\" stroke-width=\"{sight_line_width}\" stroke-opacity=\"{sight_line_opacity}\"/>\n"
-                ).unwrap();
-            }
+            let cx = poly.vertices.iter().map(|v| v.x).sum::<f64>() / poly.vertices.len() as f64;
+            let cy = poly.vertices.iter().map(|v| v.y).sum::<f64>() / poly.vertices.len() as f64;
+            let (bx, by) = t.point_to_svg(Point::new(cx, cy));
+            let sl_color = if serviced_set.contains(&poly.id) {
+                vis_color_serviced
+            } else {
+                vis_color_partial
+            };
+            write!(
+                s,
+                "  <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{bx:.2}\" y2=\"{by:.2}\" stroke=\"{sl_color}\" stroke-width=\"0.3\" stroke-opacity=\"0.12\"/>\n"
+            ).unwrap();
         }
     }
 
