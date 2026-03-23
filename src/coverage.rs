@@ -121,11 +121,13 @@ impl<'a> CoverageState<'a> {
         Self { sampled, visible, coverage, serviced, centroids, buildings, rtree }
     }
 
-    /// Hybrid marginal gain: `(binary_gain, fractional_gain)`.
+    /// Hybrid marginal gain: `(binary_gain, weighted_fractional_gain)`.
     ///
     /// - `binary_gain`: number of unserviced buildings that would newly cross τ.
-    /// - `fractional_gain`: total coverage improvement across all unserviced buildings
-    ///   (sum of `(new_coverage − old_coverage)` for each building).
+    /// - `weighted_fractional_gain`: total coverage improvement across all unserviced
+    ///   buildings, weighted by proximity to τ. Buildings closer to the threshold
+    ///   get up to 4× higher weight, focusing the greedy on pushing near-threshold
+    ///   buildings over the line rather than spreading coverage thinly.
     ///
     /// The greedy heap orders by `(binary, fractional)` lexicographically. When no
     /// single antenna can push a building over τ (common for τ ≥ 0.7), the binary
@@ -221,9 +223,14 @@ impl<'a> CoverageState<'a> {
                 binary_gain += 1;
             }
 
-            // Fractional gain: coverage improvement from this antenna on this building
-            let frac = (new_vis_len - existing_vis_len) / sb.perimeter;
-            fractional_gain += frac;
+            // Weighted fractional gain: coverage improvement weighted by proximity
+            // to τ. Buildings closer to the threshold get higher weight, focusing
+            // the greedy on pushing near-threshold buildings over the line.
+            // Weight ramps from 1.0 (at 0% coverage) to 4.0 (at τ).
+            let raw_frac = (new_vis_len - existing_vis_len) / sb.perimeter;
+            let progress = if threshold > EPS { existing_vis_len / threshold } else { 0.0 };
+            let weight = 1.0 + 3.0 * progress.min(1.0);
+            fractional_gain += raw_frac * weight;
         }
 
         (binary_gain, OrderedFloat(fractional_gain))
