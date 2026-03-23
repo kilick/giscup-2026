@@ -393,31 +393,35 @@ fn visible_segments_of_edge(
         events.push((t_hi, v_hi));
     }
 
-    // Extract contiguous visible ranges.
+    // Extract contiguous visible ranges from the event list.
+    // events[i] = (t, visible): from t_i to t_{i+1}, visibility state is v_i.
     let mut segments = Vec::new();
     let mut seg_start: Option<f64> = None;
-    for w in events.windows(2) {
-        let (t0, v0) = w[0];
-        let (t1, _) = w[1];
-        if v0 {
+
+    for i in 0..events.len().saturating_sub(1) {
+        let (t_i, v_i) = events[i];
+        let (t_next, _) = events[i + 1];
+        if v_i {
+            // This interval is visible — start or extend a segment.
             if seg_start.is_none() {
-                seg_start = Some(t0);
+                seg_start = Some(t_i);
             }
-        } else if let Some(start) = seg_start.take() {
-            segments.push(VisibleSegment { t_start: start, t_end: t0 });
+            // The visible range extends to t_next.
+        } else {
+            // This interval is not visible — close any open segment at t_i.
+            if let Some(start) = seg_start.take() {
+                if t_i > start + EPS {
+                    segments.push(VisibleSegment { t_start: start, t_end: t_i });
+                }
+            }
         }
-        // Handle last segment
-        if w[1].0 >= 1.0 - 1e-12 && w[1].1 {
-            // visible at the very end
-        }
-        let _ = t1; // suppress unused warning
+        let _ = t_next;
     }
-    // Close any open segment at the end
+    // Close any open segment at the last event's t value.
     if let Some(start) = seg_start {
-        if let Some(&(t_last, v_last)) = events.last() {
-            let end = if v_last { t_last } else { events[events.len() - 2].0 };
-            if end > start {
-                segments.push(VisibleSegment { t_start: start, t_end: end });
+        if let Some(&(t_last, _)) = events.last() {
+            if t_last > start + EPS {
+                segments.push(VisibleSegment { t_start: start, t_end: t_last });
             }
         }
     }

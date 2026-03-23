@@ -298,13 +298,16 @@ pub fn render_svg_with_coverage(
         }
     }
 
-    // Sight lines: thin lines from each antenna to the endpoints of visible
-    // segments on nearby buildings. Only draw for the closest antenna to each
-    // endpoint to avoid visual clutter.
-    let sight_line_color = "#ffffff";
-    let sight_line_opacity = "0.07";
-    let sight_line_width = "0.3";
-    for endpoints in &building_vis_endpoints {
+    // Sight lines: thin lines from the nearest antenna to the start/end
+    // of each visible segment on each building.
+    let sight_line_opacity = "0.15";
+    let sight_line_width = "0.4";
+    for (bi, endpoints) in building_vis_endpoints.iter().enumerate() {
+        let sl_color = if bi < buildings.len() && serviced_set.contains(&buildings[bi].id) {
+            vis_color_serviced
+        } else {
+            vis_color_partial
+        };
         for &ep in endpoints {
             // Find nearest antenna
             let mut best_ant = None;
@@ -323,7 +326,7 @@ pub fn render_svg_with_coverage(
                 let (ex, ey) = t.point_to_svg(ep);
                 write!(
                     s,
-                    "  <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"{sight_line_color}\" stroke-width=\"{sight_line_width}\" stroke-opacity=\"{sight_line_opacity}\"/>\n"
+                    "  <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"{sl_color}\" stroke-width=\"{sight_line_width}\" stroke-opacity=\"{sight_line_opacity}\"/>\n"
                 ).unwrap();
             }
         }
