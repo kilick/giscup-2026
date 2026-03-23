@@ -243,6 +243,28 @@ pub fn greedy_placement_with_snapshots_spu(
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
     let mut solutions: Vec<Solution> = Vec::new();
 
+    // Compute max_range from the bounding box diagonal / 3.
+    // Buildings farther than this from a candidate antenna are very unlikely
+    // to have any visible samples (too many occluders in between).
+    let max_range: Option<f64> = if buildings.len() >= 50 {
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for b in buildings {
+            for v in &b.vertices {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+        }
+        let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+        let range = diag / 3.0;
+        info!("  Range-limited eval: max_range = {:.1} (bbox diagonal = {:.1})", range, diag);
+        Some(range)
+    } else {
+        None // small datasets: evaluate all buildings
+    };
+
     // snapshot_ks sorted ascending; track which we've emitted
     let mut snap_iter = snapshot_ks.iter().peekable();
 
@@ -259,7 +281,7 @@ pub fn greedy_placement_with_snapshots_spu(
         .par_iter()
         .enumerate()
         .map(|(cand_idx, cand)| {
-            let (bg, fg) = state.marginal_gain(cand.position, tau);
+            let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
             (bg, fg, cand_idx)
         })
         .collect();
@@ -287,7 +309,7 @@ pub fn greedy_placement_with_snapshots_spu(
             }
 
             // Re-evaluate this candidate's gain with current state
-            let (fresh_bg, fresh_fg) = state.marginal_gain(candidates[cand_idx].position, tau);
+            let (fresh_bg, fresh_fg) = state.marginal_gain_ranged(candidates[cand_idx].position, tau, max_range);
             reeval_count += 1;
 
             // If fresh gain is still >= the next best stale gain, it's the true best
@@ -319,7 +341,7 @@ pub fn greedy_placement_with_snapshots_spu(
             best_fg.into_inner(),
         );
 
-        state.place_antenna(best_candidate.position, tau);
+        state.place_antenna_ranged(best_candidate.position, tau, max_range);
 
         info!(
             "  Service score after round {}: {}",
