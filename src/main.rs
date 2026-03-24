@@ -259,12 +259,13 @@ fn main() {
                     let mut candidate_sol = grasp_construction(
                         k, tau, &buildings, &candidates, &rtree,
                         args.greedy_spu, alpha, &mut rng,
+                        vis_table.as_ref(),
                     );
 
                     // Backtracking refinement
                     backtracking_refinement(
                         &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        args.greedy_spu,
+                        args.greedy_spu, vis_table.as_ref(),
                     );
 
                     if candidate_sol.service_score > solution.service_score {
