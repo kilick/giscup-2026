@@ -9,7 +9,8 @@
 //!   2. Comma-separated list of k coordinates: (x1,y1),(x2,y2),...
 //!   3. Comma-separated list of serviced building IDs
 
-use crate::geometry::{Point, Polygon};
+use crate::geometry::{Point, Polygon, EPS};
+use log::info;
 use serde::Deserialize;
 use std::fs;
 use std::io::{self, Write};
@@ -37,6 +38,24 @@ pub struct Dataset {
     pub original_ids: Vec<String>,
 }
 
+/// Clean up polygon vertices:
+/// 1. Strip duplicate closing vertex (GeoJSON repeats first vertex at end).
+/// 2. Enforce CCW winding order (reverse if CW).
+fn normalize_polygon(poly: &mut Polygon) {
+    // Strip closing duplicate vertex
+    if poly.vertices.len() > 3 {
+        let first = poly.vertices[0];
+        let last = poly.vertices[poly.vertices.len() - 1];
+        if (first.x - last.x).abs() < EPS && (first.y - last.y).abs() < EPS {
+            poly.vertices.pop();
+        }
+    }
+    // Enforce CCW winding (positive signed area)
+    if poly.signed_area() < 0.0 {
+        poly.vertices.reverse();
+    }
+}
+
 /// Parse buildings from a JSON file containing an array of building records.
 pub fn parse_json(path: &Path) -> io::Result<Dataset> {
     let content = fs::read_to_string(path)?;
@@ -59,9 +78,13 @@ pub fn parse_json(path: &Path) -> io::Result<Dataset> {
             .into_iter()
             .map(|[x, y]| Point::new(x, y))
             .collect();
-        buildings.push(Polygon::new(idx, vertices));
+        let mut poly = Polygon::new(idx, vertices);
+        normalize_polygon(&mut poly);
+        buildings.push(poly);
     }
 
+    let n_total = buildings.len();
+    info!("Parsed {n_total} buildings from JSON");
     Ok(Dataset { buildings, original_ids })
 }
 
@@ -100,7 +123,9 @@ pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
 
         if vertices.len() >= 3 {
             original_ids.push(orig_id);
-            buildings.push(Polygon::new(seq_idx, vertices));
+            let mut poly = Polygon::new(seq_idx, vertices);
+            normalize_polygon(&mut poly);
+            buildings.push(poly);
             seq_idx += 1;
         }
     }

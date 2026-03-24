@@ -608,6 +608,162 @@ mod edge_cases {
 }
 
 // ======================================================================
+// Concave polygon robustness tests
+// ======================================================================
+
+#[cfg(test)]
+mod concave_tests {
+    use crate::geometry::*;
+    use crate::visibility::*;
+
+    fn build_rtree(buildings: &[Polygon]) -> rstar::RTree<PolygonEnvelope> {
+        rstar::RTree::bulk_load(
+            buildings.iter().map(PolygonEnvelope::from_polygon).collect(),
+        )
+    }
+
+    /// L-shaped concave building (CCW winding):
+    ///
+    ///   (0,20)----(10,20)
+    ///     |           |
+    ///     |       (10,10)---(20,10)
+    ///     |                    |
+    ///   (0,0)-------------(20,0)
+    fn make_l_shape(id: usize) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(0.0, 0.0),
+            Point::new(20.0, 0.0),
+            Point::new(20.0, 10.0),
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 20.0),
+            Point::new(0.0, 20.0),
+        ])
+    }
+
+    #[test]
+    fn concave_l_shape_winding_is_ccw() {
+        let l = make_l_shape(0);
+        assert!(l.signed_area() > 0.0, "L-shape should have positive (CCW) signed area");
+    }
+
+    #[test]
+    fn concave_l_shape_contains_works() {
+        let l = make_l_shape(0);
+        // Inside the bottom arm
+        assert!(l.contains(Point::new(15.0, 5.0)));
+        // Inside the left arm
+        assert!(l.contains(Point::new(5.0, 15.0)));
+        // In the concave "notch" — outside the polygon
+        assert!(!l.contains(Point::new(15.0, 15.0)));
+        // Outside entirely
+        assert!(!l.contains(Point::new(25.0, 5.0)));
+    }
+
+    #[test]
+    fn visibility_through_concave_notch() {
+        // An antenna on the bottom-right arm of the L should NOT see a point
+        // on the top-left arm if the sight line passes through the notch
+        // (empty space). But it should NOT be blocked since the notch is
+        // NOT interior to the building.
+        let l = make_l_shape(0);
+        let buildings = vec![l];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna on bottom edge, far right
+        let antenna = Point::new(19.0, 0.0);
+        // Target on left edge, high up
+        let target = Point::new(0.0, 19.0);
+
+        // The line from (19,0) to (0,19) passes through the notch area (15,15)
+        // which is OUTSIDE the building. The line may or may not cross building
+        // edges — let's check: it goes from bottom-right to top-left diagonally.
+        // It crosses the inner edges (10,10)→(20,10) and (10,10)→(10,20).
+        // Those crossings are at interior points of the edges, so Phase 1
+        // should detect them and block visibility.
+        let vis = is_visible(antenna, target, 0, &buildings, &rtree);
+        // The sight line crosses two interior edges of the L-shape building,
+        // so it passes through the building's interior — should NOT be visible.
+        assert!(!vis, "Sight line through L-shape interior should be blocked");
+    }
+
+    #[test]
+    fn visibility_along_concave_edge() {
+        // An antenna on the inner notch edge should see points on the same edge.
+        let l = make_l_shape(0);
+        let buildings = vec![l];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna on the inner horizontal edge (10,10)→(20,10), at (15,10)
+        let antenna = Point::new(15.0, 10.0);
+        // Target on the same edge at (18,10) — should be visible (collinear, on boundary)
+        let target = Point::new(18.0, 10.0);
+
+        assert!(
+            is_visible(antenna, target, 0, &buildings, &rtree),
+            "Points on the same edge should be visible to each other"
+        );
+    }
+
+    #[test]
+    fn concave_building_coverage_from_outside() {
+        // An antenna on a separate building should be able to see parts of
+        // the L-shape's perimeter that face outward.
+        let l = make_l_shape(0);
+        let observer = Polygon::new(1, vec![
+            Point::new(25.0, 0.0),
+            Point::new(30.0, 0.0),
+            Point::new(30.0, 5.0),
+            Point::new(25.0, 5.0),
+        ]);
+        let buildings = vec![l, observer];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna on the left edge of the observer building
+        let antenna = Point::new(25.0, 2.5);
+
+        // Should see the right edge of the L-shape bottom arm (x=20, y=0..10)
+        let target_right = Point::new(20.0, 5.0);
+        assert!(
+            is_visible(antenna, target_right, 0, &buildings, &rtree),
+            "Should see the right edge of L-shape from nearby building"
+        );
+
+        // Should NOT see the top-left of the L (behind the building body)
+        let target_far = Point::new(0.0, 15.0);
+        assert!(
+            !is_visible(antenna, target_far, 0, &buildings, &rtree),
+            "Should not see far side of L-shape (occluded by building body)"
+        );
+    }
+
+    #[test]
+    fn cw_polygon_normalized_by_io() {
+        // Verify that normalize_polygon fixes CW winding
+        use crate::io::parse_json;
+        use std::io::Write;
+
+        // Create a temporary JSON with CW winding (vertices in clockwise order)
+        let json = r#"[{"id": 0, "coordinates": [[0,0], [0,10], [10,10], [10,0]]}]"#;
+        let dir = std::env::temp_dir().join("giscup_test_cw");
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("cw_test.json");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(json.as_bytes()).unwrap();
+
+        let dataset = parse_json(&path).unwrap();
+        assert_eq!(dataset.buildings.len(), 1);
+        // After normalization, signed area should be positive (CCW)
+        assert!(
+            dataset.buildings[0].signed_area() > 0.0,
+            "Polygon should be normalized to CCW, got signed_area = {}",
+            dataset.buildings[0].signed_area()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+// ======================================================================
 // Brute-force optimality checker
 // ======================================================================
 

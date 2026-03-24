@@ -222,7 +222,6 @@ impl Polygon {
     }
 
     /// Signed area (positive if CCW, negative if CW).
-    #[allow(dead_code)]
     pub fn signed_area(&self) -> f64 {
         let n = self.vertices.len();
         let mut area = 0.0;
