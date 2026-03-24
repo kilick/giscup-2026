@@ -15,6 +15,7 @@
 //!   how many currently-dark samples it would illuminate.
 
 use crate::geometry::{Point, Polygon, PolygonEnvelope, EPS};
+use crate::precompute::VisibilityTable;
 use crate::visibility::is_visible;
 use log::info;
 use ordered_float::OrderedFloat;
@@ -274,6 +275,80 @@ impl<'a> CoverageState<'a> {
                         bid,
                         self.coverage[bid] * 100.0
                     );
+                }
+            }
+        }
+    }
+
+    /// Like `marginal_gain_ranged` but reads visibility from the precomputed table
+    /// instead of calling `is_visible`. Much faster for GRASP multi-start.
+    pub fn marginal_gain_from_table(
+        &self,
+        candidate_idx: usize,
+        tau: f64,
+        vis_table: &VisibilityTable,
+    ) -> (usize, OrderedFloat<f64>) {
+        let mut binary_gain = 0usize;
+        let mut fractional_gain = 0.0_f64;
+
+        for bv in vis_table.reachable(candidate_idx) {
+            let bid = bv.building_idx;
+            if self.serviced[bid] {
+                continue;
+            }
+            let sb = &self.sampled[bid];
+            if sb.perimeter < EPS {
+                continue;
+            }
+            let threshold = tau * sb.perimeter;
+
+            let mut existing_vis_len = 0.0_f64;
+            let mut new_vis_len = 0.0_f64;
+            for (si, &(_, weight)) in sb.samples.iter().enumerate() {
+                if self.visible[bid][si] {
+                    existing_vis_len += weight;
+                    new_vis_len += weight;
+                } else if bv.sees(si) {
+                    new_vis_len += weight;
+                }
+            }
+
+            if new_vis_len >= threshold && existing_vis_len < threshold {
+                binary_gain += 1;
+            }
+
+            let raw_frac = (new_vis_len - existing_vis_len) / sb.perimeter;
+            let progress = if threshold > EPS { existing_vis_len / threshold } else { 0.0 };
+            let weight = 1.0 + 3.0 * progress.min(1.0);
+            fractional_gain += raw_frac * weight;
+        }
+
+        (binary_gain, OrderedFloat(fractional_gain))
+    }
+
+    /// Like `place_antenna_ranged` but reads visibility from the precomputed table.
+    pub fn place_antenna_from_table(
+        &mut self,
+        candidate_idx: usize,
+        tau: f64,
+        vis_table: &VisibilityTable,
+    ) {
+        for bv in vis_table.reachable(candidate_idx) {
+            let bid = bv.building_idx;
+            if self.serviced[bid] {
+                continue;
+            }
+            let mut newly_visible = false;
+            for (si, &(_, _)) in self.sampled[bid].samples.iter().enumerate() {
+                if !self.visible[bid][si] && bv.sees(si) {
+                    self.visible[bid][si] = true;
+                    newly_visible = true;
+                }
+            }
+            if newly_visible {
+                self.coverage[bid] = self.sampled[bid].coverage(&self.visible[bid]);
+                if self.coverage[bid] >= tau {
+                    self.serviced[bid] = true;
                 }
             }
         }

@@ -398,12 +398,13 @@ pub fn grasp_construction(
     samples_per_unit: f64,
     alpha: f64,
     rng: &mut impl Rng,
+    vis_table: Option<&VisibilityTable>,
 ) -> Solution {
     let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
 
-    // Compute max_range (same logic as greedy)
-    let max_range: Option<f64> = if buildings.len() >= 50 {
+    // Compute max_range (fallback when no vis_table)
+    let max_range: Option<f64> = if vis_table.is_none() && buildings.len() >= 50 {
         let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
         let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
         for b in buildings {
@@ -421,15 +422,22 @@ pub fn grasp_construction(
     };
 
     for _round in 0..k {
-        // Evaluate all candidates
-        let gains: Vec<(usize, OrderedFloat<f64>, usize)> = candidates
-            .par_iter()
-            .enumerate()
-            .map(|(ci, cand)| {
-                let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
-                (bg, fg, ci)
-            })
-            .collect();
+        // Evaluate all candidates — use vis_table if available
+        let gains: Vec<(usize, OrderedFloat<f64>, usize)> = if let Some(vt) = vis_table {
+            candidates.par_iter().enumerate()
+                .map(|(ci, _)| {
+                    let (bg, fg) = state.marginal_gain_from_table(ci, tau, vt);
+                    (bg, fg, ci)
+                })
+                .collect()
+        } else {
+            candidates.par_iter().enumerate()
+                .map(|(ci, cand)| {
+                    let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
+                    (bg, fg, ci)
+                })
+                .collect()
+        };
 
         // Find the best gain
         let best = gains.iter().max().copied();
@@ -460,7 +468,11 @@ pub fn grasp_construction(
 
         let chosen = candidates[chosen_ci];
         placed_antennas.push(chosen.position);
-        state.place_antenna_ranged(chosen.position, tau, max_range);
+        if let Some(vt) = vis_table {
+            state.place_antenna_from_table(chosen_ci, tau, vt);
+        } else {
+            state.place_antenna_ranged(chosen.position, tau, max_range);
+        }
     }
 
     Solution {
@@ -483,13 +495,14 @@ pub fn backtracking_refinement(
     candidates: &[Candidate],
     rtree: &RTree<PolygonEnvelope>,
     samples_per_unit: f64,
+    vis_table: Option<&VisibilityTable>,
 ) {
     let k = solution.antennas.len();
     if k == 0 || candidates.is_empty() {
         return;
     }
 
-    let max_range: Option<f64> = if buildings.len() >= 50 {
+    let max_range: Option<f64> = if vis_table.is_none() && buildings.len() >= 50 {
         let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
         let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
         for b in buildings {
@@ -506,6 +519,17 @@ pub fn backtracking_refinement(
         None
     };
 
+    // Build antenna→candidate index map for table-based placement
+    let find_cand = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
     let mut improved = true;
     let mut pass = 0;
     while improved {
@@ -516,47 +540,57 @@ pub fn backtracking_refinement(
             let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
             for (j, &ant) in solution.antennas.iter().enumerate() {
                 if j != i {
-                    state.place_antenna_ranged(ant, tau, max_range);
+                    if let Some(vt) = vis_table {
+                        state.place_antenna_from_table(find_cand(&ant), tau, vt);
+                    } else {
+                        state.place_antenna_ranged(ant, tau, max_range);
+                    }
                 }
             }
-            let score_without = state.service_score();
 
             // Find the best candidate for this freed slot
-            let best = candidates.par_iter().enumerate()
-                .map(|(ci, cand)| {
-                    let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
-                    (bg, fg, ci)
-                })
-                .max();
+            let best = if let Some(vt) = vis_table {
+                candidates.par_iter().enumerate()
+                    .map(|(ci, _)| {
+                        let (bg, fg) = state.marginal_gain_from_table(ci, tau, vt);
+                        (bg, fg, ci)
+                    })
+                    .max()
+            } else {
+                candidates.par_iter().enumerate()
+                    .map(|(ci, cand)| {
+                        let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
+                        (bg, fg, ci)
+                    })
+                    .max()
+            };
 
-            if let Some((bg, fg, best_ci)) = best {
-                // Place the best candidate
-                state.place_antenna_ranged(candidates[best_ci].position, tau, max_range);
-                let new_score = state.service_score();
+            if let Some((_bg, _fg, best_ci)) = best {
+                let old_pos = solution.antennas[i];
+                let new_pos = candidates[best_ci].position;
+                if (new_pos.x - old_pos.x).abs() < EPS && (new_pos.y - old_pos.y).abs() < EPS {
+                    continue; // same position, skip
+                }
 
-                // Check if this is better than the original
-                if new_score > solution.service_score
-                    || (new_score == solution.service_score
-                        && solution.antennas[i] != candidates[best_ci].position)
-                {
-                    let old_pos = solution.antennas[i];
-                    solution.antennas[i] = candidates[best_ci].position;
-                    // Recompute full solution state
-                    let mut full_state = CoverageState::new(buildings, rtree, samples_per_unit);
-                    for &ant in &solution.antennas {
+                // Test full score with the swap
+                solution.antennas[i] = new_pos;
+                let mut full_state = CoverageState::new(buildings, rtree, samples_per_unit);
+                for (j, &ant) in solution.antennas.iter().enumerate() {
+                    if let Some(vt) = vis_table {
+                        full_state.place_antenna_from_table(find_cand(&ant), tau, vt);
+                    } else {
                         full_state.place_antenna_ranged(ant, tau, max_range);
                     }
-                    let full_score = full_state.service_score();
-                    if full_score > solution.service_score {
-                        solution.service_score = full_score;
-                        solution.serviced_buildings = full_state.serviced_ids();
-                        improved = true;
-                        info!("  Backtrack pass {pass}: swapped antenna {i} ({old_pos} → {}), score {} → {full_score}",
-                            candidates[best_ci].position, solution.service_score);
-                    } else {
-                        // Revert — the marginal gain was misleading
-                        solution.antennas[i] = old_pos;
-                    }
+                }
+                let full_score = full_state.service_score();
+
+                if full_score > solution.service_score {
+                    solution.service_score = full_score;
+                    solution.serviced_buildings = full_state.serviced_ids();
+                    improved = true;
+                    info!("  Backtrack pass {pass}: swapped antenna {i}, score → {full_score}");
+                } else {
+                    solution.antennas[i] = old_pos; // revert
                 }
             }
         }
