@@ -67,7 +67,7 @@ struct Args {
     anneal: bool,
 
     /// SA iterations (scaled 2x for tau >= 0.6).
-    #[arg(long, default_value = "20000")]
+    #[arg(long, default_value = "100000")]
     sa_iters: usize,
 
     /// SA initial temperature (scaled 2x for tau >= 0.6).
