@@ -9,5 +9,6 @@ pub mod geometry;
 pub mod io;
 pub mod optimizer;
 pub mod precompute;
+pub mod shadowmap;
 pub mod svg;
 pub mod visibility;

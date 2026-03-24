@@ -9,6 +9,7 @@ mod geometry;
 mod io;
 mod optimizer;
 mod precompute;
+mod shadowmap;
 mod svg;
 mod visibility;
 #[cfg(test)]
