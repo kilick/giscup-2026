@@ -753,11 +753,11 @@ pub fn simulated_annealing(
         let ant_idx = rng.gen_range(0..k);
 
         // Move type selection:
-        //   20% slide moves: reposition on the same building
-        //   40% targeted moves: move to a near-threshold building's perimeter
+        //   10% slide moves: reposition on the same building
+        //   50% targeted moves: move to a near-threshold building's perimeter
         //   40% global moves: pick any candidate
         let roll = rng.gen::<f64>();
-        let new_cand_idx = if roll < 0.2 {
+        let new_cand_idx = if roll < 0.1 {
             // Slide move
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
