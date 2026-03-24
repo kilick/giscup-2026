@@ -79,7 +79,7 @@ struct Args {
     sa_temp: f64,
 
     /// SA cooling rate.
-    #[arg(long, default_value = "0.9995")]
+    #[arg(long, default_value = "0.99985")]
     sa_cooling: f64,
 
     /// Print a detailed phase timing breakdown at the end.
