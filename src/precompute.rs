@@ -12,6 +12,7 @@
 
 use crate::coverage::SampledBuilding;
 use crate::geometry::{Point, Polygon, PolygonEnvelope};
+use crate::shadowmap::ShadowMap;
 use crate::visibility::is_visible;
 use log::info;
 use rayon::prelude::*;
@@ -87,6 +88,9 @@ impl VisibilityTable {
         let entries: Vec<Vec<BuildingVis>> = candidates
             .par_iter()
             .map(|cand| {
+                // Build shadow map for this candidate — O(E) construction
+                let sm = ShadowMap::build(cand.position, buildings, cand.building_id);
+
                 let mut bvs = Vec::new();
                 for bid in 0..n_buildings {
                     // Range check
@@ -106,6 +110,12 @@ impl VisibilityTable {
                     let mut any_visible = false;
 
                     for (si, &(pt, weight)) in sb.samples.iter().enumerate() {
+                        // Shadow map pre-filter: if blocked, skip the expensive exact check.
+                        // If the shadow map says visible, verify with exact geometry
+                        // (shadow map can have false positives from discretization).
+                        if !sm.is_visible_safe(pt) {
+                            continue; // definitely blocked
+                        }
                         if is_visible(cand.position, pt, sb.id, buildings, rtree) {
                             bits[si / 64] |= 1u64 << (si % 64);
                             vis_weight += weight;
