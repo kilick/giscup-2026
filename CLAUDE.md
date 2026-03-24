@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Rust solution for ACM SIGSPATIAL GIS Cup 2026: place k antennas on building perimeters to maximize buildings with ≥ τ fraction of perimeter visible from at least one antenna. Nine sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
+Rust solution for ACM SIGSPATIAL GIS Cup 2026: place k antennas on building perimeters to maximize buildings with ≥ τ fraction of perimeter visible from at least one antenna. Nine sub-problems: 3 threshold values × 3 antenna counts.
 
 ## Build & Test
 
@@ -14,7 +14,7 @@ cargo build --release
 cargo test
 
 # Run with logging
-RUST_LOG=info cargo run --release -- --input data/test.json --output out.txt --tau 0.3,0.5,0.7 --k 50,100,200 --spacing 5.0
+RUST_LOG=info cargo run --release -- --input data/test.json --output out.txt --tau 0.3,0.5,0.7 --k 5,10,25 --spacing 5.0
 ```
 
 **Windows note:** requires MSYS2 MinGW64 on PATH for the GNU linker.
@@ -27,91 +27,97 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | File | Responsibility |
 |------|---------------|
 | `src/geometry.rs` | `Point`, `Segment`, `Polygon`, `PolygonEnvelope`; `segment_crosses_interior` |
-| `src/visibility.rs` | `is_visible` (two-phase: edge-crossing + midpoint interior check); `compute_coverage` |
-| `src/coverage.rs` | `SampledBuilding`, `CoverageState` — incremental union coverage tracking |
-| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots`, `simulated_annealing` |
-| `src/io.rs` | JSON/CSV input parsing; submission output formatting |
+| `src/visibility.rs` | `is_visible` (two-phase: edge-crossing + midpoint interior check); `compute_coverage`; `compute_edge_visibility` for SVG |
+| `src/coverage.rs` | `SampledBuilding`, `CoverageState` — incremental union coverage tracking; `marginal_gain_from_table` |
+| `src/precompute.rs` | `VisibilityTable` — precomputed visibility bitsets for all candidate-building pairs (shadow map accelerated) |
+| `src/shadowmap.rs` | `ShadowMap` — 1D depth buffer for fast approximate visibility pre-filtering |
+| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing` |
+| `src/io.rs` | JSON/CSV input parsing (with CCW normalization); submission output formatting |
+| `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
 | `src/main.rs` | CLI (`clap`), orchestration of all 9 sub-problems |
-| `src/tests.rs` | 38 edge-case tests — run these before committing anything |
+| `src/tests.rs` | 70 edge-case tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
-| `src/bin/visualize.rs` | SVG renderer for buildings and results (`cargo run --bin visualize`) |
+| `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |
 
 ## Critical Correctness Invariants
 
 These are easy to break and hard to detect without targeted tests:
 
 ### 1. Visibility: strict interior crossing only
-`segment_crosses_interior` returns true only when both `t` and `u` are in `(EPS, 1-EPS)`. Boundary grazes (vertex touches, collinear overlaps) return false per the competition spec. Do not relax these bounds.
+`segment_crosses_interior` returns true only when both `t` and `u` are in `(EPS, 1-EPS)`. Boundary grazes (vertex touches, collinear overlaps) return false per the competition spec (Definition 1). Do not relax these bounds.
 
-### 2. Convex building self-occlusion
+### 2. Building self-occlusion
 `is_visible` runs a two-phase check:
 - Phase 1: edge crossing against all buildings in the R-tree AABB query
 - Phase 2: midpoint interior check against the **target building only**
 
-Phase 2 catches the case where both endpoints are on opposite faces of the same convex building (both crossings fall at t≈0/t≈1, excluded by Phase 1). The collinearity guard (`e.a.cross(e.b, antenna).abs() < 1e-6`) skips Phase 2 when the segment lies along one of the building's edges — otherwise `contains` is unreliable for boundary points.
+Phase 2 catches the case where both endpoints are on opposite faces of the same building (both crossings fall at t≈0/t≈1, excluded by Phase 1). The collinearity guard skips Phase 2 when the segment lies along one of the building's edges.
 
 **Do not remove Phase 2.** Tests `coverage_state_incremental_update_is_union` and `two_antennas_covering_opposite_sides` will catch regressions.
 
 ### 3. Union coverage (not max-single-antenna)
-`CoverageState` in `coverage.rs` tracks per-sample visibility bitmasks. A sample is visible once it's seen from *any* placed antenna. The old approach (`best = best.max(cov)`) is wrong when different antennas cover different parts of the same building.
+`CoverageState` tracks per-sample visibility. A sample is visible once it's seen from *any* placed antenna. `marginal_gain` is read-only (safe for Rayon parallelism); `place_antenna` mutates state.
 
-- `marginal_gain` is read-only — safe to call from multiple threads via Rayon
-- `place_antenna` mutates state — call only from the greedy main loop, after selecting the best candidate
-
-### 4. Solution reuse across k values
-`greedy_placement_with_snapshots` runs greedy once up to `k_max` and captures sub-solutions at specified `snapshot_ks`. The first k antennas of a k_max run are exactly the greedy k-antenna solution. Do not call the old `greedy_placement` separately for each k — it discards the free intermediate solutions.
+### 4. CCW winding order
+All input polygons are normalized to CCW in `io.rs` (via `signed_area` check). The outward normal computation, cross products, and candidate generation all depend on this. Do not bypass normalization.
 
 ## Key Data Flow
 
 ```
-parse_input() → buildings: Vec<Polygon>
+parse_input() → buildings: Vec<Polygon>  (CCW normalized)
                    ↓
 RTree::bulk_load(PolygonEnvelope) → rtree
                    ↓
 generate_candidates(&buildings, spacing, &rtree) → candidates: Vec<Candidate>
                    ↓
-greedy_placement_with_snapshots(k_max, tau, ..., &[k1, k2]) → Vec<Solution>
+VisibilityTable::build(candidates, buildings, ...) → vis_table  (shadow map + exact)
                    ↓
-[optional] simulated_annealing(solution, tau, ...) → Solution
+For each τ:
+  greedy_placement_with_snapshots(k_max, tau, ...) → Vec<Solution>
+                   ↓
+  For each k:
+    [if k ≤ 25] grasp_construction × N starts + backtracking → best Solution
+    [if score < 100%] simulated_annealing(solution, ..., &vis_table) → Solution
+    verification pass → verified coverage
                    ↓
 write_submission_file(path, &results)
 ```
 
 ## Geometry Conventions
 
-- Polygons are CCW (counter-clockwise) by convention; `contains` uses ray-casting
+- Polygons are CCW (counter-clockwise), enforced at parse time
 - `cross(self, a, b)` = signed area: `(a-self) × (b-self)`. Positive = CCW
 - Outward normal for a CCW polygon edge (dx, dy): rotate right → `(dy, -dx)` normalized
 - `EPS = 1e-9` for floating-point comparisons; `1e-6` for collinearity in the midpoint guard
 
-## Plan Tracking
+## Documentation
 
-- Always keep `plan.md` in the project root up to date with current status, priorities, and next steps.
-- When completing work, update `plan.md` to reflect what was done and what remains.
-- When starting new work, check `plan.md` first for context and priorities.
+- **`PLAN.md`** — current status, completed work, remaining items, competition timeline.
+- **`SOLUTION.md`** — analysis of solution quality and latency. **Must be kept up to date** when algorithms, optimizations, or benchmark results change. Covers: architecture, theoretical bounds, quality results tables, latency breakdown, optimization impact, correctness guarantees.
+- When completing work that affects performance or solution quality, update both `PLAN.md` and `SOLUTION.md`.
 
 ## Branch / PR Workflow
 
 - Any new significant component must be on its own branch, pushed to remote, and merged to master via PR.
 - Branch from the latest merged state (`master` or latest feature branch if PRs are pending)
-- After squash-merge, rebase dependent branches: `git rebase origin/master` (git will skip already-applied commits)
+- After squash-merge, rebase dependent branches: `git rebase origin/master`
 - All tests must pass before creating a PR: `cargo test`
 - Use `gh pr create` and `gh pr merge --squash --delete-branch` via `"/c/Program Files/GitHub CLI/gh.exe"`
 
-## Pending Work (in priority order)
+## Benchmarks
 
-1. **Test with sample dataset** (available March 31, 2026) — verify I/O format, calibrate spacing
-2. **Adaptive sampling** — binary search for visibility transition points on edges where coverage changes rapidly
-3. **Performance profiling** — target: all 9 sub-problems within the 24h competition window
-4. **SA warm-start from greedy** — SA currently restarts cold; seeding from greedy snapshot should help
+Fixed benchmark datasets in `data/benchmarks/` (10 seeded datasets, 20-750 buildings).
+- Generate: `bash scripts/generate_benchmarks.sh`
+- Run: `bash scripts/run_benchmarks.sh`
+- Visualize: add `--visualize-dir <dir>` to solver invocation
 
 ## Competition Day Checklist (August 15–16, 2026)
 
 1. Download dataset → `data/`
 2. `cargo test` — all green
 3. `cargo build --release`
-4. Run greedy on all 9 sub-problems (`RUST_LOG=info`)
-5. Run SA refinement if time permits
-6. Visually spot-check one result with `cargo run --bin visualize`
+4. Quick test run on small subset to verify I/O format
+5. Run all 9 sub-problems (`RUST_LOG=info`)
+6. Visually spot-check results with `--visualize-dir`
 7. Verify output format: 3 lines per sub-problem, antenna coords on building boundaries
 8. Zip source + instructions + `submission.txt` → submit
