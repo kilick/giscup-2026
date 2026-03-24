@@ -513,14 +513,34 @@ pub fn simulated_annealing(
         cands_by_building[cand.building_id].push(ci);
     }
 
+    // Near-threshold buildings: coverage in [tau-0.2, tau). These are the
+    // buildings most likely to be pushed over the threshold by repositioning
+    // an antenna. Refreshed every 500 iterations.
+    let mut near_threshold: Vec<usize> = Vec::new();
+    let refresh_interval = 500;
+
     info!("SA starting: initial score = {} (greedy warm start)", score);
 
     for iter in 0..max_iterations {
+        // Refresh near-threshold building list periodically
+        if iter % refresh_interval == 0 {
+            near_threshold.clear();
+            for b in 0..n_buildings {
+                if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
+                    near_threshold.push(b);
+                }
+            }
+        }
+
         let ant_idx = rng.gen_range(0..k);
 
-        // 30% slide moves: pick a new position on the same building.
-        // 70% global moves: pick any candidate position.
-        let new_cand_idx = if rng.gen::<f64>() < 0.3 {
+        // Move type selection:
+        //   20% slide moves: reposition on the same building
+        //   20% targeted moves: move to a near-threshold building's perimeter
+        //   60% global moves: pick any candidate
+        let roll = rng.gen::<f64>();
+        let new_cand_idx = if roll < 0.2 {
+            // Slide move
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
             if bld_cands.is_empty() {
@@ -528,7 +548,17 @@ pub fn simulated_annealing(
             } else {
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
+        } else if roll < 0.4 && !near_threshold.is_empty() {
+            // Targeted move: pick a near-threshold building, move to its perimeter
+            let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+            let bld_cands = &cands_by_building[target_bld];
+            if bld_cands.is_empty() {
+                rng.gen_range(0..candidates.len())
+            } else {
+                bld_cands[rng.gen_range(0..bld_cands.len())]
+            }
         } else {
+            // Global move
             rng.gen_range(0..candidates.len())
         };
 
