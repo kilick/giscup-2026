@@ -8,14 +8,17 @@ mod coverage;
 mod geometry;
 mod io;
 mod optimizer;
+mod precompute;
 mod svg;
 mod visibility;
 #[cfg(test)]
 mod tests;
 
+use crate::coverage::SampledBuilding;
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
 use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, simulated_annealing};
+use crate::precompute::VisibilityTable;
 use crate::svg::{render_svg, render_svg_with_coverage, SvgColors};
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
@@ -172,6 +175,37 @@ fn main() {
     info!("Generating candidate antenna positions (spacing = {})...", args.spacing);
     let candidates = generate_candidates(&buildings, args.spacing, &rtree);
 
+    // ── Precompute visibility table (tau-independent) ─────────────────────
+    let vis_table: Option<VisibilityTable> = if args.anneal {
+        timer.start("Precompute visibility table");
+        // Compute bounding box diagonal for max_range
+        let max_range: Option<f64> = if buildings.len() >= 50 {
+            let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+            let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+            for b in &buildings {
+                for v in &b.vertices {
+                    min_x = min_x.min(v.x);
+                    min_y = min_y.min(v.y);
+                    max_x = max_x.max(v.x);
+                    max_y = max_y.max(v.y);
+                }
+            }
+            let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+            Some(diag / 3.0)
+        } else {
+            None
+        };
+
+        let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, 2.0))
+            .collect();
+        Some(VisibilityTable::build(
+            &candidates, &buildings, &sampled_for_table, &rtree, max_range,
+        ))
+    } else {
+        None
+    };
+
     // ── Solve sub-problems ───────────────────────────────────────────────────
     let mut results: Vec<SubProblemResult> = Vec::new();
     let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> = Vec::new();
@@ -226,6 +260,7 @@ fn main() {
                     eff_iters,
                     eff_temp,
                     args.sa_cooling,
+                    vis_table.as_ref(),
                 );
                 sa_elapsed = sa_start.elapsed();
                 info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());

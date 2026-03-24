@@ -8,6 +8,7 @@
 
 use crate::coverage::{CoverageState, SampledBuilding};
 use crate::geometry::*;
+use crate::precompute::VisibilityTable;
 use crate::visibility::is_visible;
 use log::info;
 use ordered_float::OrderedFloat;
@@ -412,6 +413,7 @@ pub fn simulated_annealing(
     max_iterations: usize,
     initial_temp: f64,
     cooling_rate: f64,
+    vis_table: Option<&VisibilityTable>,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -426,29 +428,49 @@ pub fn simulated_annealing(
         .map(|b| SampledBuilding::from_polygon(b, 2.0))
         .collect();
 
-    // --- Warm start: precompute per-antenna visibility from greedy solution ---
+    // --- Map antenna positions to candidate indices ---
     let k = initial.antennas.len();
-    info!(
-        "SA warm start: building per-antenna visibility for {} antennas × {} buildings",
-        k, n_buildings
-    );
-    // antenna_sees[a] is a flat bool matrix over (b, s) stored as Vec<Vec<bool>>.
-    let mut antenna_sees: Vec<Vec<Vec<bool>>> = initial
-        .antennas
-        .iter()
-        .map(|&ant_pos| {
-            sampled
-                .iter()
-                .zip(buildings.iter())
-                .map(|(sb, bld)| {
-                    sb.samples
-                        .iter()
-                        .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
-                        .collect()
-                })
-                .collect()
-        })
+
+    // Build position→candidate_idx lookup for warm start.
+    let find_cand_idx = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    let mut antenna_cand_idx: Vec<usize> = initial.antennas.iter()
+        .map(|ant| find_cand_idx(ant))
         .collect();
+
+    // --- Warm start: build per-antenna visibility ---
+    info!(
+        "SA warm start: {} antennas × {} buildings (precomputed={})",
+        k, n_buildings, vis_table.is_some()
+    );
+
+    let mut antenna_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+        // Use precomputed table — instant lookup
+        antenna_cand_idx.iter()
+            .map(|&ci| vt.expand(ci, n_buildings))
+            .collect()
+    } else {
+        // Fallback: compute visibility at runtime
+        initial.antennas.iter()
+            .map(|&ant_pos| {
+                sampled.iter().zip(buildings.iter())
+                    .map(|(sb, bld)| {
+                        sb.samples.iter()
+                            .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
 
     // vis_count[b][s] = number of antennas currently illuminating sample s.
     let mut vis_count: Vec<Vec<u8>> = sampled
@@ -481,16 +503,9 @@ pub fn simulated_annealing(
     let mut temp = initial_temp;
 
     // Track which building each antenna sits on (for slide moves).
-    // Match initial antenna positions to the nearest candidate's building_id.
-    let mut antenna_building: Vec<usize> = current_antennas.iter().map(|ant| {
-        candidates.iter()
-            .min_by(|a, b| {
-                let da = (a.position.x - ant.x).powi(2) + (a.position.y - ant.y).powi(2);
-                let db = (b.position.x - ant.x).powi(2) + (b.position.y - ant.y).powi(2);
-                da.partial_cmp(&db).unwrap()
-            })
-            .map_or(0, |c| c.building_id)
-    }).collect();
+    let mut antenna_building: Vec<usize> = antenna_cand_idx.iter()
+        .map(|&ci| candidates[ci].building_id)
+        .collect();
 
     // Pre-index candidates by building for efficient slide moves.
     let mut cands_by_building: Vec<Vec<usize>> = vec![Vec::new(); buildings.len()];
@@ -505,20 +520,19 @@ pub fn simulated_annealing(
 
         // 30% slide moves: pick a new position on the same building.
         // 70% global moves: pick any candidate position.
-        let (new_pos, new_building) = if rng.gen::<f64>() < 0.3 {
+        let new_cand_idx = if rng.gen::<f64>() < 0.3 {
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
             if bld_cands.is_empty() {
-                let ci = rng.gen_range(0..candidates.len());
-                (candidates[ci].position, candidates[ci].building_id)
+                rng.gen_range(0..candidates.len())
             } else {
-                let ci = bld_cands[rng.gen_range(0..bld_cands.len())];
-                (candidates[ci].position, candidates[ci].building_id)
+                bld_cands[rng.gen_range(0..bld_cands.len())]
             }
         } else {
-            let ci = rng.gen_range(0..candidates.len());
-            (candidates[ci].position, candidates[ci].building_id)
+            rng.gen_range(0..candidates.len())
         };
+
+        let new_pos = candidates[new_cand_idx].position;
 
         // Skip no-op moves.
         let old_pos = current_antennas[ant_idx];
@@ -528,16 +542,17 @@ pub fn simulated_annealing(
         }
 
         // --- Evaluate: compute visibility of new position (read-only) ---
-        let new_sees: Vec<Vec<bool>> = sampled
-            .iter()
-            .zip(buildings.iter())
-            .map(|(sb, bld)| {
-                sb.samples
-                    .iter()
-                    .map(|&(pt, _)| is_visible(new_pos, pt, bld.id, buildings, rtree))
-                    .collect()
-            })
-            .collect();
+        let new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+            vt.expand(new_cand_idx, n_buildings)
+        } else {
+            sampled.iter().zip(buildings.iter())
+                .map(|(sb, bld)| {
+                    sb.samples.iter()
+                        .map(|&(pt, _)| is_visible(new_pos, pt, bld.id, buildings, rtree))
+                        .collect()
+                })
+                .collect()
+        };
 
         // Compute score delta without modifying state.
         let old_sees = &antenna_sees[ant_idx];
@@ -611,7 +626,8 @@ pub fn simulated_annealing(
             }
             antenna_sees[ant_idx] = new_sees;
             current_antennas[ant_idx] = new_pos;
-            antenna_building[ant_idx] = new_building;
+            antenna_cand_idx[ant_idx] = new_cand_idx;
+            antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
 
             if score > best_score {
                 best_score = score;
@@ -758,6 +774,7 @@ mod tests {
             500,   // small iteration count for a fast test
             10.0,
             0.99,
+            None,  // no precomputed table in test
         );
 
         assert!(
