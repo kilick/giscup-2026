@@ -754,8 +754,8 @@ pub fn simulated_annealing(
 
         // Move type selection:
         //   20% slide moves: reposition on the same building
-        //   20% targeted moves: move to a near-threshold building's perimeter
-        //   60% global moves: pick any candidate
+        //   40% targeted moves: move to a near-threshold building's perimeter
+        //   40% global moves: pick any candidate
         let roll = rng.gen::<f64>();
         let new_cand_idx = if roll < 0.2 {
             // Slide move
@@ -766,7 +766,7 @@ pub fn simulated_annealing(
             } else {
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
-        } else if roll < 0.4 && !near_threshold.is_empty() {
+        } else if roll < 0.6 && !near_threshold.is_empty() {
             // Targeted move: pick a near-threshold building, move to its perimeter
             let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let bld_cands = &cands_by_building[target_bld];
