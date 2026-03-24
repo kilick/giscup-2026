@@ -17,7 +17,10 @@ mod tests;
 use crate::coverage::SampledBuilding;
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
-use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, simulated_annealing};
+use crate::optimizer::{
+    generate_candidates, grasp_construction, backtracking_refinement,
+    greedy_placement_with_snapshots_spu, simulated_annealing,
+};
 use crate::precompute::VisibilityTable;
 use crate::svg::{render_svg, render_svg_with_coverage, SvgColors};
 use crate::visibility::compute_coverage_from_set;
@@ -241,7 +244,43 @@ fn main() {
             let greedy_score = solution.service_score;
             let sa_elapsed;
 
-            if args.anneal && greedy_score < buildings.len() {
+            // ── GRASP multi-start for low k ────────────────────────────────
+            // When k is small, every antenna matters. Run multiple randomized
+            // greedy constructions + backtracking and keep the best.
+            if k <= 25 && greedy_score < buildings.len() {
+                timer.start(format!("GRASP τ={tau} k={k}"));
+                let grasp_start = Instant::now();
+                let n_starts = if k <= 10 { 20 } else { 10 };
+                let mut rng = rand::thread_rng();
+
+                info!("  GRASP: {n_starts} randomized starts for τ={tau}, k={k}");
+                for s in 0..n_starts {
+                    let alpha = 0.3; // admit candidates within 30% of best
+                    let mut candidate_sol = grasp_construction(
+                        k, tau, &buildings, &candidates, &rtree,
+                        args.greedy_spu, alpha, &mut rng,
+                    );
+
+                    // Backtracking refinement
+                    backtracking_refinement(
+                        &mut candidate_sol, tau, &buildings, &candidates, &rtree,
+                        args.greedy_spu,
+                    );
+
+                    if candidate_sol.service_score > solution.service_score {
+                        info!("    GRASP start {}: score {} → {} (improved)",
+                            s + 1, solution.service_score, candidate_sol.service_score);
+                        solution = candidate_sol;
+                    }
+                }
+                let grasp_elapsed = grasp_start.elapsed();
+                info!("  GRASP done in {:.1}s, best score = {}",
+                    grasp_elapsed.as_secs_f64(), solution.service_score);
+            }
+
+            let post_grasp_score = solution.service_score;
+
+            if args.anneal && solution.service_score < buildings.len() {
                 // ── Simulated annealing ───────────────────────────────────────
                 // Skip SA when greedy already services all buildings — nothing to improve.
                 // Scale iterations and temperature for high tau (harder landscape).
@@ -272,7 +311,7 @@ fn main() {
             }
 
             info!(
-                "  Sub-problem (τ={tau}, k={k}): greedy={greedy_score}  final={}",
+                "  Sub-problem (τ={tau}, k={k}): greedy={greedy_score}  grasp={post_grasp_score}  final={}",
                 solution.service_score
             );
 

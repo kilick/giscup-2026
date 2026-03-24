@@ -380,6 +380,190 @@ pub fn greedy_placement_with_snapshots_spu(
 }
 
 // ---------------------------------------------------------------------------
+// GRASP construction (randomized greedy)
+// ---------------------------------------------------------------------------
+
+/// Build one solution using GRASP: at each step, pick randomly from a
+/// Restricted Candidate List (RCL) of near-best candidates instead of
+/// always choosing the absolute best.
+///
+/// `alpha = 0.0` is pure greedy (deterministic). `alpha = 1.0` is fully random.
+/// Typical: `alpha = 0.3` admits candidates within 30% of the best gain.
+pub fn grasp_construction(
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
+    alpha: f64,
+    rng: &mut impl Rng,
+) -> Solution {
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+    let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
+
+    // Compute max_range (same logic as greedy)
+    let max_range: Option<f64> = if buildings.len() >= 50 {
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for b in buildings {
+            for v in &b.vertices {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+        }
+        let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+        Some(diag / 3.0)
+    } else {
+        None
+    };
+
+    for _round in 0..k {
+        // Evaluate all candidates
+        let gains: Vec<(usize, OrderedFloat<f64>, usize)> = candidates
+            .par_iter()
+            .enumerate()
+            .map(|(ci, cand)| {
+                let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
+                (bg, fg, ci)
+            })
+            .collect();
+
+        // Find the best gain
+        let best = gains.iter().max().copied();
+        let (best_bg, best_fg, _) = match best {
+            Some(b) => b,
+            None => break,
+        };
+
+        if best_bg == 0 && best_fg.into_inner() < 1e-9 {
+            break; // no improvement possible
+        }
+
+        // Build RCL: candidates with gain >= (1 - alpha) * best_gain
+        let threshold_bg = ((1.0 - alpha) * best_bg as f64) as usize;
+        let threshold_fg = OrderedFloat(best_fg.into_inner() * (1.0 - alpha));
+
+        let rcl: Vec<usize> = gains.iter()
+            .filter(|&&(bg, fg, _)| (bg, fg) >= (threshold_bg, threshold_fg))
+            .map(|&(_, _, ci)| ci)
+            .collect();
+
+        // Pick randomly from RCL
+        let chosen_ci = if rcl.is_empty() {
+            break;
+        } else {
+            rcl[rng.gen_range(0..rcl.len())]
+        };
+
+        let chosen = candidates[chosen_ci];
+        placed_antennas.push(chosen.position);
+        state.place_antenna_ranged(chosen.position, tau, max_range);
+    }
+
+    Solution {
+        antennas: placed_antennas,
+        serviced_buildings: state.serviced_ids(),
+        service_score: state.service_score(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backtracking refinement
+// ---------------------------------------------------------------------------
+
+/// Try removing each antenna and re-placing it optimally.
+/// Repeats until no swap improves the score.
+pub fn backtracking_refinement(
+    solution: &mut Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
+) {
+    let k = solution.antennas.len();
+    if k == 0 || candidates.is_empty() {
+        return;
+    }
+
+    let max_range: Option<f64> = if buildings.len() >= 50 {
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for b in buildings {
+            for v in &b.vertices {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+        }
+        let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+        Some(diag / 3.0)
+    } else {
+        None
+    };
+
+    let mut improved = true;
+    let mut pass = 0;
+    while improved {
+        improved = false;
+        pass += 1;
+        for i in 0..k {
+            // Rebuild state WITHOUT antenna i
+            let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+            for (j, &ant) in solution.antennas.iter().enumerate() {
+                if j != i {
+                    state.place_antenna_ranged(ant, tau, max_range);
+                }
+            }
+            let score_without = state.service_score();
+
+            // Find the best candidate for this freed slot
+            let best = candidates.par_iter().enumerate()
+                .map(|(ci, cand)| {
+                    let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
+                    (bg, fg, ci)
+                })
+                .max();
+
+            if let Some((bg, fg, best_ci)) = best {
+                // Place the best candidate
+                state.place_antenna_ranged(candidates[best_ci].position, tau, max_range);
+                let new_score = state.service_score();
+
+                // Check if this is better than the original
+                if new_score > solution.service_score
+                    || (new_score == solution.service_score
+                        && solution.antennas[i] != candidates[best_ci].position)
+                {
+                    let old_pos = solution.antennas[i];
+                    solution.antennas[i] = candidates[best_ci].position;
+                    // Recompute full solution state
+                    let mut full_state = CoverageState::new(buildings, rtree, samples_per_unit);
+                    for &ant in &solution.antennas {
+                        full_state.place_antenna_ranged(ant, tau, max_range);
+                    }
+                    let full_score = full_state.service_score();
+                    if full_score > solution.service_score {
+                        solution.service_score = full_score;
+                        solution.serviced_buildings = full_state.serviced_ids();
+                        improved = true;
+                        info!("  Backtrack pass {pass}: swapped antenna {i} ({old_pos} → {}), score {} → {full_score}",
+                            candidates[best_ci].position, solution.service_score);
+                    } else {
+                        // Revert — the marginal gain was misleading
+                        solution.antennas[i] = old_pos;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Local search refinement (simulated annealing)
 // ---------------------------------------------------------------------------
 
