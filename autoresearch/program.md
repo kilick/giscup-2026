@@ -101,9 +101,9 @@ LOOP FOREVER:
 5. Run: `bash autoresearch/benchmark.sh > run.log 2>&1`
 6. Read results: `grep "^total_score:\|^avg_score:" run.log`
 7. If empty, the run crashed. Run `tail -n 50 run.log` to diagnose
-8. Record results in the tsv (do NOT commit results.tsv — leave it untracked)
+8. Record results in results.tsv — it is **gitignored** so it survives `git reset`. NEVER commit it. ALWAYS append, never overwrite.
 9. If total_score improved → keep the commit ("advance branch")
-10. If total_score is equal or worse → `git reset --hard HEAD~1` (revert)
+10. If total_score is equal or worse → `git reset --hard HEAD~1` (revert). results.tsv is safe — it's untracked.
 
 **Timeout**: Each experiment should take ~5 minutes. If a build+run exceeds 10 minutes, kill it and treat as failure.
 
