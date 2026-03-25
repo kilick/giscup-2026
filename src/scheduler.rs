@@ -152,6 +152,19 @@ impl Scheduler {
         results
     }
 
+    /// Find sub-problems with the same tau and smaller k that could benefit
+    /// from a cross-pollinated subset. Returns Vec<(sub_idx, target_k, current_best_score)>.
+    pub fn cross_pollinate_targets(&self, tau: f64, k: usize) -> Vec<(usize, usize, usize)> {
+        let states = self.states.lock().unwrap();
+        let mut targets = Vec::new();
+        for (i, s) in states.iter().enumerate() {
+            if (s.tau - tau).abs() < 1e-9 && s.k < k && s.best_score < s.n_buildings {
+                targets.push((i, s.k, s.best_score));
+            }
+        }
+        targets
+    }
+
     /// Print a progress summary table.
     pub fn print_progress(&self) {
         let states = self.states.lock().unwrap();

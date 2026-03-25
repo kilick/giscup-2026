@@ -22,7 +22,7 @@ use crate::io::SubProblemResult;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
-    simulated_annealing_timed, perturb_solution,
+    simulated_annealing_timed, perturb_solution, extract_subset,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -507,6 +507,36 @@ fn main() {
                 });
             }
 
+            // Initial cross-pollination: extract subsets from larger-k solutions
+            // to seed smaller-k sub-problems before workers start.
+            {
+                let states = sched.states.lock().unwrap();
+                // Collect (tau, k, solution, score) for all sub-problems
+                let snapshots: Vec<(f64, usize, crate::optimizer::Solution, usize)> = states
+                    .iter()
+                    .map(|s| (s.tau, s.k, s.best_solution.clone(), s.best_score))
+                    .collect();
+                drop(states);
+
+                // For each larger-k sub-problem, try to seed smaller-k ones
+                for &(tau, k_large, ref sol, _score) in &snapshots {
+                    let targets = sched.cross_pollinate_targets(tau, k_large);
+                    for (target_idx, target_k, current_score) in targets {
+                        let subset = extract_subset(
+                            sol, target_k, tau, &buildings, &candidates, &rtree,
+                            vis_table.as_deref(),
+                        );
+                        if subset.service_score > current_score {
+                            info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
+                                tau, k_large, target_k, current_score, subset.service_score,
+                                subset.service_score - current_score);
+                            sched.report(target_idx, subset);
+                        }
+                    }
+                }
+            }
+            sched.print_progress();
+
             // Wrap shared data in Arc for thread-safe access
             let buildings_arc = Arc::new(buildings.clone());
             let candidates_arc = Arc::new(candidates.clone());
@@ -581,8 +611,25 @@ fn main() {
                             vt.as_deref(),
                         );
 
-                        sched.report(idx, result);
+                        let improved = sched.report(idx, result.clone());
                         phases_run += 1;
+
+                        // Cross-pollination: if this solution improved, extract
+                        // subsets for same-tau, smaller-k sub-problems.
+                        if improved {
+                            let targets = sched.cross_pollinate_targets(tau, k);
+                            for (target_idx, target_k, current_score) in targets {
+                                let subset = extract_subset(
+                                    &result, target_k, tau, &bldgs, &cands, &rt, vt.as_deref(),
+                                );
+                                if subset.service_score > current_score {
+                                    info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
+                                        tau, k, target_k, current_score, subset.service_score,
+                                        subset.service_score - current_score);
+                                    sched.report(target_idx, subset);
+                                }
+                            }
+                        }
 
                         // Periodic file write (only worker 0 to avoid contention)
                         if worker_id == 0 && phases_run % 2 == 0 {

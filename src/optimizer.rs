@@ -1452,6 +1452,168 @@ pub fn sa_restart_loop(
     global_best
 }
 
+// ---------------------------------------------------------------------------
+// Cross-pollination: extract subset from larger-k solution
+// ---------------------------------------------------------------------------
+
+/// Greedy-drop: from a larger solution with k antennas, repeatedly remove the
+/// antenna whose removal causes the least score decrease, until target_k
+/// antennas remain.
+///
+/// Used for cross-pollination: a good k=200 solution contains a good k=100
+/// subset. This extracts that subset efficiently.
+pub fn extract_subset(
+    solution: &Solution,
+    target_k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    vis_table: Option<&VisibilityTable>,
+) -> Solution {
+    let k = solution.antennas.len();
+    if target_k >= k {
+        return solution.clone();
+    }
+
+    let n_buildings = buildings.len();
+    let sampled: Vec<SampledBuilding> = buildings
+        .iter()
+        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .collect();
+
+    // Find candidate indices for each antenna
+    let find_cand_idx = |pos: &Point| -> usize {
+        candidates
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    let antenna_cand_idx: Vec<usize> = solution
+        .antennas
+        .iter()
+        .map(|ant| find_cand_idx(ant))
+        .collect();
+
+    // Build per-antenna visibility: antenna_sees[ant][building][sample]
+    let antenna_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+        antenna_cand_idx
+            .iter()
+            .map(|&ci| vt.expand(ci, n_buildings))
+            .collect()
+    } else {
+        solution
+            .antennas
+            .iter()
+            .map(|&ant_pos| {
+                sampled
+                    .iter()
+                    .zip(buildings.iter())
+                    .map(|(sb, bld)| {
+                        sb.samples
+                            .iter()
+                            .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    // Build vis_count[building][sample] = number of active antennas seeing it
+    let mut vis_count: Vec<Vec<u8>> = sampled
+        .iter()
+        .map(|sb| vec![0u8; sb.samples.len()])
+        .collect();
+    let mut active: Vec<bool> = vec![true; k];
+
+    for (ant_idx, sees) in antenna_sees.iter().enumerate() {
+        if !active[ant_idx] {
+            continue;
+        }
+        for (b, b_sees) in sees.iter().enumerate() {
+            for (s, &v) in b_sees.iter().enumerate() {
+                if v {
+                    vis_count[b][s] = vis_count[b][s].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let n_to_remove = k - target_k;
+
+    for _round in 0..n_to_remove {
+        // Find the active antenna whose removal causes the least score loss
+        let mut best_remove: Option<usize> = None;
+        let mut best_score_after = 0usize;
+
+        for ant_idx in 0..k {
+            if !active[ant_idx] {
+                continue;
+            }
+
+            // Compute score if we remove this antenna
+            let mut score_after = 0usize;
+            for b in 0..n_buildings {
+                if sampled[b].perimeter < EPS {
+                    score_after += 1; // degenerate buildings always count
+                    continue;
+                }
+                let sees = &antenna_sees[ant_idx][b];
+                let mut vis_len = 0.0f64;
+                for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                    let count = vis_count[b][s];
+                    let loses = sees[s] as u8;
+                    if count > loses {
+                        vis_len += w;
+                    }
+                }
+                let cov = (vis_len / sampled[b].perimeter).min(1.0);
+                if cov >= tau {
+                    score_after += 1;
+                }
+            }
+
+            if best_remove.is_none() || score_after > best_score_after {
+                best_remove = Some(ant_idx);
+                best_score_after = score_after;
+            }
+        }
+
+        // Remove the chosen antenna
+        let remove_idx = best_remove.unwrap();
+        active[remove_idx] = false;
+        for b in 0..n_buildings {
+            for (s, &v) in antenna_sees[remove_idx][b].iter().enumerate() {
+                if v {
+                    vis_count[b][s] -= 1;
+                }
+            }
+        }
+    }
+
+    // Build the final solution from remaining active antennas
+    let remaining_antennas: Vec<Point> = (0..k)
+        .filter(|&i| active[i])
+        .map(|i| solution.antennas[i])
+        .collect();
+
+    let serviced = compute_serviced_buildings(&remaining_antennas, tau, buildings, rtree);
+    let score = serviced.len();
+
+    Solution {
+        antennas: remaining_antennas,
+        serviced_buildings: serviced,
+        service_score: score,
+    }
+}
+
 /// Evaluate the service score for a set of antennas using proper union coverage.
 /// Kept for use in tests and external callers; SA uses its own incremental state.
 #[allow(dead_code)]
