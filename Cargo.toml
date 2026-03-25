@@ -3,6 +3,7 @@ name = "giscup-2026"
 version = "0.1.0"
 edition = "2021"
 description = "ACM SIGSPATIAL 2026 GIS Cup - Antenna Placement Optimization"
+default-run = "giscup-2026"
 
 [dependencies]
 # Spatial indexing

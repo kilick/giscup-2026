@@ -8,6 +8,7 @@
 
 use crate::coverage::{CoverageState, SampledBuilding};
 use crate::geometry::*;
+use crate::live_viz::{VizSender, VizSnapshot, VizPhase};
 use crate::precompute::VisibilityTable;
 use crate::visibility::is_visible;
 use log::info;
@@ -644,6 +645,7 @@ pub fn simulated_annealing(
     cooling_rate: f64,
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
+    viz: Option<&VizSender>,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -751,6 +753,12 @@ pub fn simulated_annealing(
 
     info!("SA starting: initial score = {} (greedy warm start)", score);
 
+    let sa_start = Instant::now();
+    let mut moves_total: u64 = 0;
+    let mut moves_accepted: u64 = 0;
+    let mut moves_by_type: [u64; 3] = [0, 0, 0]; // slide, targeted, global
+    let mut accepted_by_type: [u64; 3] = [0, 0, 0];
+
     for iter in 0..max_iterations {
         // Refresh near-threshold building list periodically
         if iter % refresh_interval == 0 {
@@ -769,8 +777,10 @@ pub fn simulated_annealing(
         //   50% targeted moves: move to a near-threshold building's perimeter
         //   40% global moves: pick any candidate
         let roll = rng.gen::<f64>();
+        let move_type_idx: usize; // 0=slide, 1=targeted, 2=global
         let new_cand_idx = if roll < 0.1 {
             // Slide move
+            move_type_idx = 0;
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
             if bld_cands.is_empty() {
@@ -780,6 +790,7 @@ pub fn simulated_annealing(
             }
         } else if roll < 0.6 && !near_threshold.is_empty() {
             // Targeted move: pick a near-threshold building, move to its perimeter
+            move_type_idx = 1;
             let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let bld_cands = &cands_by_building[target_bld];
             if bld_cands.is_empty() {
@@ -789,8 +800,11 @@ pub fn simulated_annealing(
             }
         } else {
             // Global move
+            move_type_idx = 2;
             rng.gen_range(0..candidates.len())
         };
+        moves_total += 1;
+        moves_by_type[move_type_idx] += 1;
 
         let new_pos = candidates[new_cand_idx].position;
 
@@ -862,6 +876,9 @@ pub fn simulated_annealing(
         };
 
         if accept {
+            moves_accepted += 1;
+            accepted_by_type[move_type_idx] += 1;
+
             // Apply the move: update vis_count, coverage, serviced, score.
             for b in 0..n_buildings {
                 if sampled[b].perimeter < EPS {
@@ -915,6 +932,21 @@ pub fn simulated_annealing(
                 iter, score, best_score, temp
             );
         }
+
+        // Live visualization snapshot
+        if let Some(viz) = viz {
+            viz.try_send(VizSnapshot {
+                tau, k,
+                phase: VizPhase::SA,
+                iteration: iter as u64,
+                temperature: temp,
+                score, best_score, n_buildings,
+                antennas: current_antennas.iter().map(|p| [p.x, p.y]).collect(),
+                coverage: coverage.clone(),
+                moves_total, moves_accepted, moves_by_type, accepted_by_type,
+                elapsed_secs: sa_start.elapsed().as_secs_f64(),
+            });
+        }
     }
 
     // Recompute serviced building IDs for the best antenna set.
@@ -947,6 +979,7 @@ pub fn simulated_annealing_timed(
     initial_temp: f64,
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
+    viz: Option<&VizSender>,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -1038,6 +1071,12 @@ pub fn simulated_annealing_timed(
     info!("SA-timed starting: initial score = {}, deadline in {:.1}s",
         score, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
 
+    let sa_start = Instant::now();
+    let mut moves_total: u64 = 0;
+    let mut moves_accepted: u64 = 0;
+    let mut moves_by_type: [u64; 3] = [0, 0, 0];
+    let mut accepted_by_type: [u64; 3] = [0, 0, 0];
+
     // Auto-calibrate cooling rate after first 1000 iterations.
     let t_min = 0.001;
     let mut cooling_rate = 0.9999_f64; // initial guess, refined after calibration
@@ -1083,7 +1122,9 @@ pub fn simulated_annealing_timed(
 
         // Move type selection (same as original SA)
         let roll = rng.gen::<f64>();
+        let move_type_idx: usize;
         let new_cand_idx = if roll < 0.1 {
+            move_type_idx = 0;
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
             if bld_cands.is_empty() {
@@ -1092,6 +1133,7 @@ pub fn simulated_annealing_timed(
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
         } else if roll < 0.6 && !near_threshold.is_empty() {
+            move_type_idx = 1;
             let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let bld_cands = &cands_by_building[target_bld];
             if bld_cands.is_empty() {
@@ -1100,8 +1142,11 @@ pub fn simulated_annealing_timed(
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
         } else {
+            move_type_idx = 2;
             rng.gen_range(0..candidates.len())
         };
+        moves_total += 1;
+        moves_by_type[move_type_idx] += 1;
 
         let new_pos = candidates[new_cand_idx].position;
         let old_pos = current_antennas[ant_idx];
@@ -1167,6 +1212,9 @@ pub fn simulated_annealing_timed(
         };
 
         if accept {
+            moves_accepted += 1;
+            accepted_by_type[move_type_idx] += 1;
+
             for b in 0..n_buildings {
                 if sampled[b].perimeter < EPS {
                     continue;
@@ -1220,6 +1268,21 @@ pub fn simulated_annealing_timed(
                 "  SA-timed iter {}: current = {}, best = {}, temp = {:.4}, remaining = {:.1}s",
                 iter, score, best_score, temp, remaining
             );
+        }
+
+        // Live visualization snapshot
+        if let Some(viz) = viz {
+            viz.try_send(VizSnapshot {
+                tau, k,
+                phase: VizPhase::SATimed,
+                iteration: iter,
+                temperature: temp,
+                score, best_score, n_buildings,
+                antennas: current_antennas.iter().map(|p| [p.x, p.y]).collect(),
+                coverage: coverage.clone(),
+                moves_total, moves_accepted, moves_by_type, accepted_by_type,
+                elapsed_secs: sa_start.elapsed().as_secs_f64(),
+            });
         }
     }
 
@@ -1360,6 +1423,7 @@ pub fn sa_restart_loop(
     initial_temp: f64,
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
+    viz: Option<&VizSender>,
 ) -> Solution {
     let mut rng = thread_rng();
     let mut global_best = initial.clone();
@@ -1429,6 +1493,7 @@ pub fn sa_restart_loop(
             eff_temp,
             vis_table,
             samples_per_unit,
+            viz,
         );
 
         if phase_result.service_score > global_best.service_score {
@@ -1739,6 +1804,7 @@ mod tests {
             0.99,
             None,  // no precomputed table in test
             2.0,   // samples_per_unit (default for tests)
+            None,  // no live viz
         );
 
         assert!(
