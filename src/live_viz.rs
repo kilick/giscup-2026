@@ -141,6 +141,7 @@ pub struct VizSender {
 }
 
 /// Receiver side, owned by the HTTP server thread.
+#[derive(Clone)]
 pub struct VizReceiver {
     slot: Arc<Mutex<Option<VizSnapshot>>>,
 }
@@ -263,6 +264,9 @@ impl LiveVizServer {
     }
 
     /// Run the server (blocking — call from a spawned thread).
+    ///
+    /// SSE connections are handled on their own thread so the accept loop
+    /// stays free to serve HTML pages and handle browser reconnections.
     pub fn run(self) {
         let listener = match TcpListener::bind(format!("127.0.0.1:{}", self.port)) {
             Ok(l) => l,
@@ -273,26 +277,34 @@ impl LiveVizServer {
         };
         eprintln!("[live-viz] Dashboard: http://127.0.0.1:{}/", self.port);
 
+        let receiver = self.receiver;
+        let dashboard_html = self.dashboard_html;
+
         for stream in listener.incoming() {
             match stream {
                 Ok(mut s) => {
-                    // Read request (just the first line is enough)
+                    // Set a read timeout so we don't block forever on
+                    // keep-alive connections that never send a request.
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 2048];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let first_line = request.lines().next().unwrap_or("");
 
                     if first_line.starts_with("GET /events") {
-                        self.handle_sse(s);
+                        // Spawn a thread for the SSE stream so the accept
+                        // loop can keep serving other requests.
+                        let rx = receiver.clone();
+                        std::thread::spawn(move || {
+                            Self::handle_sse_static(rx, s);
+                        });
                     } else if first_line.starts_with("GET / ")
                         || first_line.starts_with("GET / HTTP")
                         || first_line == "GET /"
                     {
-                        self.serve_html(&mut s);
-                    } else if first_line.starts_with("GET /favicon") {
-                        self.serve_404(&mut s);
+                        Self::serve_html_static(&dashboard_html, &mut s);
                     } else {
-                        self.serve_404(&mut s);
+                        Self::serve_404_static(&mut s);
                     }
                 }
                 Err(_) => continue,
@@ -300,21 +312,22 @@ impl LiveVizServer {
         }
     }
 
-    fn serve_html(&self, stream: &mut TcpStream) {
-        let body = &self.dashboard_html;
+    fn serve_html_static(dashboard_html: &str, stream: &mut TcpStream) {
         let response = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/html; charset=utf-8\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\
              \r\n",
-            body.len()
+            dashboard_html.len()
         );
         let _ = stream.write_all(response.as_bytes());
-        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.write_all(dashboard_html.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn handle_sse(&self, mut stream: TcpStream) {
+    fn handle_sse_static(receiver: VizReceiver, mut stream: TcpStream) {
         let headers = "HTTP/1.1 200 OK\r\n\
                        Content-Type: text/event-stream\r\n\
                        Cache-Control: no-cache\r\n\
@@ -328,7 +341,7 @@ impl LiveVizServer {
 
         // Stream snapshots until the connection breaks
         loop {
-            if let Some(snapshot) = self.receiver.take() {
+            if let Some(snapshot) = receiver.take() {
                 let json = snapshot.to_json();
                 let msg = format!("data: {}\n\n", json);
                 if stream.write_all(msg.as_bytes()).is_err() {
@@ -342,7 +355,7 @@ impl LiveVizServer {
         }
     }
 
-    fn serve_404(&self, stream: &mut TcpStream) {
+    fn serve_404_static(stream: &mut TcpStream) {
         let response = "HTTP/1.1 404 Not Found\r\n\
                         Content-Length: 0\r\n\
                         Connection: close\r\n\

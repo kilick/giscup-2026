@@ -6,52 +6,66 @@
 <title>GIS Cup 2026 — Live SA Dashboard</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0f0f1a; color: #ccc; font-family: 'Menlo', 'Consolas', monospace; font-size: 12px; padding: 8px; }
-  h1 { font-size: 14px; color: #8af; text-align: center; margin-bottom: 6px; }
-  #grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto auto; gap: 6px; max-width: 1400px; margin: 0 auto; }
-  .panel { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 6px; }
-  .panel-title { font-size: 11px; color: #6a8; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 1px; }
-  canvas { display: block; width: 100%; border-radius: 3px; }
-  #status { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 8px 12px; margin-top: 6px;
-            text-align: center; font-size: 13px; color: #adf; max-width: 1400px; margin-left: auto; margin-right: auto; }
+  html, body { height: 100%; overflow: hidden; }
+  body { background: #0f0f1a; color: #ccc; font-family: 'Menlo', 'Consolas', monospace; font-size: 12px;
+         padding: 4px; display: flex; flex-direction: column; }
+  h1 { font-size: 13px; color: #8af; text-align: center; margin-bottom: 4px; flex-shrink: 0; }
+  #grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; gap: 4px;
+          flex: 1; min-height: 0; }
+  /* Left column: map fills full height */
+  #map-panel { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px;
+               display: flex; flex-direction: column; min-height: 0; }
+  /* Right column: stacked charts */
+  #right-col { display: flex; flex-direction: column; gap: 4px; min-height: 0; }
+  .panel { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px;
+           display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .panel-title { font-size: 10px; color: #6a8; margin-bottom: 2px; text-transform: uppercase; letter-spacing: 1px; flex-shrink: 0; }
+  canvas { display: block; width: 100%; flex: 1; min-height: 0; border-radius: 3px; }
+  #status { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px 12px;
+            margin-top: 4px; text-align: center; font-size: 12px; color: #adf; flex-shrink: 0; }
   #status .label { color: #668; }
-  #conn { position: fixed; top: 4px; right: 8px; font-size: 10px; padding: 2px 6px; border-radius: 3px; }
+  #conn { position: fixed; top: 4px; right: 8px; font-size: 10px; padding: 2px 6px; border-radius: 3px; z-index: 10; }
   .conn-open { background: #1a3a1a; color: #5a5; }
   .conn-closed { background: #3a1a1a; color: #a55; }
-  /* Move stats bars */
-  .bar-row { display: flex; align-items: center; margin: 3px 0; }
-  .bar-label { width: 70px; color: #889; font-size: 11px; }
-  .bar-track { flex: 1; height: 16px; background: #1a1a2e; border-radius: 3px; overflow: hidden; position: relative; }
+  .bar-row { display: flex; align-items: center; margin: 2px 0; }
+  .bar-label { width: 60px; color: #889; font-size: 10px; }
+  .bar-track { flex: 1; height: 14px; background: #1a1a2e; border-radius: 3px; overflow: hidden; position: relative; }
   .bar-fill { height: 100%; border-radius: 3px; transition: width 0.15s; }
-  .bar-text { position: absolute; right: 4px; top: 1px; font-size: 10px; color: #ccc; }
-  .bar-count { width: 70px; text-align: right; color: #668; font-size: 10px; padding-left: 4px; }
+  .bar-text { position: absolute; right: 4px; top: 0px; font-size: 10px; color: #ccc; }
+  .bar-count { width: 55px; text-align: right; color: #668; font-size: 10px; padding-left: 4px; }
+  /* Right panels get weighted flex: convergence biggest, others smaller */
+  #chart-panel { flex: 3; }
+  #stats-panel { flex: 2; }
+  #heatmap-panel { flex: 2; }
 </style>
 </head>
 <body>
 <h1>GIS Cup 2026 — Live SA Dashboard</h1>
 <div id="grid">
-  <div class="panel">
+  <div id="map-panel">
     <div class="panel-title">Antenna Map</div>
-    <canvas id="map" width="/*CANVAS_PX*/" height="/*CANVAS_PX*/"></canvas>
+    <canvas id="map"></canvas>
   </div>
-  <div class="panel">
-    <div class="panel-title">Convergence</div>
-    <canvas id="chart" width="660" height="400"></canvas>
-  </div>
-  <div class="panel">
-    <div class="panel-title">Move Acceptance</div>
-    <div id="move-stats">
-      <div class="bar-row"><span class="bar-label">Slide</span><div class="bar-track"><div class="bar-fill" id="bar-slide" style="width:0;background:#4a9"></div><span class="bar-text" id="pct-slide">-</span></div><span class="bar-count" id="cnt-slide"></span></div>
-      <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:#49a"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
-      <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:#94a"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
-      <div class="bar-row" style="margin-top:8px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:#48f"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
+  <div id="right-col">
+    <div class="panel" id="chart-panel">
+      <div class="panel-title">Convergence</div>
+      <canvas id="chart"></canvas>
     </div>
-    <div class="panel-title" style="margin-top:12px">Coverage Distribution</div>
-    <canvas id="covdist" width="660" height="180"></canvas>
-  </div>
-  <div class="panel" style="grid-column: 2; display: flex; flex-direction: column;">
-    <div class="panel-title">Per-Building Coverage Heatmap</div>
-    <canvas id="heatmap" width="660" height="300"></canvas>
+    <div class="panel" id="stats-panel">
+      <div class="panel-title">Move Acceptance</div>
+      <div id="move-stats" style="flex-shrink:0">
+        <div class="bar-row"><span class="bar-label">Slide</span><div class="bar-track"><div class="bar-fill" id="bar-slide" style="width:0;background:#4a9"></div><span class="bar-text" id="pct-slide">-</span></div><span class="bar-count" id="cnt-slide"></span></div>
+        <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:#49a"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
+        <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:#94a"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
+        <div class="bar-row" style="margin-top:4px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:#48f"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
+      </div>
+      <div class="panel-title" style="margin-top:6px">Coverage Distribution</div>
+      <canvas id="covdist"></canvas>
+    </div>
+    <div class="panel" id="heatmap-panel">
+      <div class="panel-title">Per-Building Coverage Heatmap</div>
+      <canvas id="heatmap"></canvas>
+    </div>
   </div>
 </div>
 <div id="status">Waiting for solver data...</div>
@@ -61,25 +75,31 @@
 "use strict";
 
 // ─── Embedded data (baked in by Rust server) ─────────────────────────────────
-const BUILDINGS = /*BUILDINGS_JSON*/[];
-const TX = /*TRANSFORM_JSON*/{"min_x":0,"min_y":0,"scale":1,"pad":30,"draw_h":600};
-const CANVAS_PX = /*CANVAS_PX*/660;
+const BUILDINGS = /*BUILDINGS_JSON*/;
+const TX_BASE = /*TRANSFORM_JSON*/;
 
-// ─── World→canvas coordinate transform ───────────────────────────────────────
-function wx(x) { return TX.pad + (x - TX.min_x) * TX.scale; }
-function wy(y) { return TX.pad + TX.draw_h - (y - TX.min_y) * TX.scale; }
+// ─── Dynamic world→canvas coordinate transform ──────────────────────────────
+let mapScale = 1;
+function wx(x) { return (TX_BASE.pad + (x - TX_BASE.min_x) * TX_BASE.scale) * mapScale; }
+function wy(y) { return (TX_BASE.pad + TX_BASE.draw_h - (y - TX_BASE.min_y) * TX_BASE.scale) * mapScale; }
 
-// ─── Pre-transform building vertices to canvas space ─────────────────────────
-const BLDG_PTS = BUILDINGS.map(b => ({
-  id: b.id,
-  pts: b.pts.map(p => [wx(p[0]), wy(p[1])])
-}));
+let BLDG_PTS = [];
+function rebuildBldgPts() {
+  BLDG_PTS = BUILDINGS.map(b => ({
+    id: b.id,
+    pts: b.pts.map(p => [wx(p[0]), wy(p[1])])
+  }));
+}
 
 // ─── State ───────────────────────────────────────────────────────────────────
 let latest = null;
-const history = [];       // {iter, score, best, temp, elapsed}
-const MAX_HISTORY = 3000;
-let prevTauK = "";        // detect sub-problem changes
+const history = [];
+const events = [];         // {idx, label, color} — markers on convergence chart
+const MAX_HISTORY = 5000;
+let prevTauK = "";
+let prevPhase = "";
+let prevRestartNum = -1;
+let prevBest = 0;
 
 // ─── SSE connection ──────────────────────────────────────────────────────────
 const connEl = document.getElementById("conn");
@@ -93,13 +113,18 @@ function connect() {
     const d = JSON.parse(e.data);
     latest = d;
 
-    // Detect sub-problem change → reset history
+    // Detect sub-problem change → full reset
     const key = d.tau + "," + d.k;
     if (key !== prevTauK) {
       history.length = 0;
+      events.length = 0;
+      prevPhase = "";
+      prevRestartNum = -1;
+      prevBest = 0;
       prevTauK = key;
     }
 
+    const idx = history.length;
     history.push({
       iter: d.iter,
       score: d.score,
@@ -107,7 +132,44 @@ function connect() {
       temp: d.temp,
       elapsed: d.elapsed,
     });
-    if (history.length > MAX_HISTORY) history.shift();
+
+    // ─── Detect interesting events for convergence markers ───────────
+    // Phase change
+    if (d.phase !== prevPhase) {
+      const label = d.phase === "sa_restart" ? `restart #${d.restart_num || 0}`
+                  : d.phase === "sa_timed" ? "SA start"
+                  : d.phase === "sa" ? "SA start"
+                  : d.phase;
+      events.push({ idx, label, color: "#f8a" });
+      prevPhase = d.phase;
+    }
+    // SA restart number change (within sa_restart/sa_timed phases)
+    if (d.restart_num !== undefined && d.restart_num !== prevRestartNum && prevRestartNum >= 0) {
+      events.push({ idx, label: `restart #${d.restart_num}`, color: "#f8a" });
+    }
+    if (d.restart_num !== undefined) prevRestartNum = d.restart_num;
+
+    // New best score
+    if (d.best > prevBest && prevBest > 0) {
+      events.push({ idx, label: `+${d.best - prevBest}`, color: "#5aba80" });
+    }
+    prevBest = d.best;
+
+    // Temperature reset (indicates restart — temp jumps back up)
+    if (history.length > 2) {
+      const prev = history[history.length - 2];
+      if (d.temp > prev.temp * 5 && prev.temp > 0.001) {
+        events.push({ idx, label: "T reset", color: "#fa5" });
+      }
+    }
+
+    if (history.length > MAX_HISTORY) {
+      // Shift history and adjust event indices
+      history.shift();
+      for (const ev of events) ev.idx--;
+      // Remove events that scrolled off
+      while (events.length > 0 && events[0].idx < 0) events.shift();
+    }
   };
 }
 connect();
@@ -122,11 +184,26 @@ const covCtx = covCv.getContext("2d");
 const hmCv = document.getElementById("heatmap");
 const hmCtx = hmCv.getContext("2d");
 
+// ─── Resize canvases to fill their panels ────────────────────────────────────
+const REF_SIZE = TX_BASE.pad * 2 + TX_BASE.draw_h;
+function resizeCanvases() {
+  [mapCv, chartCv, covCv, hmCv].forEach(cv => {
+    const rect = cv.getBoundingClientRect();
+    cv.width = Math.round(rect.width);
+    cv.height = Math.round(rect.height);
+  });
+  const mapDim = Math.min(mapCv.width, mapCv.height);
+  mapScale = mapDim / REF_SIZE;
+  rebuildBldgPts();
+}
+resizeCanvases();
+window.addEventListener("resize", resizeCanvases);
+
 // ─── Colors ──────────────────────────────────────────────────────────────────
 function covColor(cov, tau) {
-  if (cov >= tau) return "rgba(45, 160, 90, 0.85)";            // green — serviced
-  if (cov >= tau - 0.2 && cov > 0) return "rgba(200, 160, 40, 0.80)"; // orange — near
-  return "rgba(74, 111, 165, 0.70)";                            // blue — below
+  if (cov >= tau) return "rgba(45, 160, 90, 0.85)";
+  if (cov >= tau - 0.2 && cov > 0) return "rgba(200, 160, 40, 0.80)";
+  return "rgba(74, 111, 165, 0.70)";
 }
 function covStroke(cov, tau) {
   if (cov >= tau) return "#5aba80";
@@ -134,7 +211,7 @@ function covStroke(cov, tau) {
   return "#7ba3d4";
 }
 
-// ─── Draw: Antenna Map ────────���──────────────────────────────────────────────
+// ─── Draw: Antenna Map ───────────────────────────────────────────────────────
 function drawMap(d) {
   const W = mapCv.width, H = mapCv.height;
   mapCtx.fillStyle = "#1a1a2e";
@@ -143,7 +220,6 @@ function drawMap(d) {
   const tau = d.tau;
   const cov = d.coverage || [];
 
-  // Buildings
   for (const b of BLDG_PTS) {
     const pts = b.pts;
     if (pts.length < 2) continue;
@@ -159,18 +235,15 @@ function drawMap(d) {
     mapCtx.stroke();
   }
 
-  // Antennas
   if (d.antennas) {
     for (const [ax, ay] of d.antennas) {
       const cx = wx(ax), cy = wy(ay);
-      // Glow
       mapCtx.beginPath();
-      mapCtx.arc(cx, cy, 8, 0, 2 * Math.PI);
+      mapCtx.arc(cx, cy, 8 * mapScale, 0, 2 * Math.PI);
       mapCtx.fillStyle = "rgba(255, 68, 68, 0.2)";
       mapCtx.fill();
-      // Dot
       mapCtx.beginPath();
-      mapCtx.arc(cx, cy, 3.5, 0, 2 * Math.PI);
+      mapCtx.arc(cx, cy, 3.5 * mapScale, 0, 2 * Math.PI);
       mapCtx.fillStyle = "#ff4444";
       mapCtx.strokeStyle = "#fff";
       mapCtx.lineWidth = 0.8;
@@ -179,7 +252,6 @@ function drawMap(d) {
     }
   }
 
-  // Overlay
   mapCtx.fillStyle = "rgba(15, 15, 26, 0.6)";
   mapCtx.fillRect(4, 4, 240, 20);
   mapCtx.fillStyle = "#adf";
@@ -188,10 +260,10 @@ function drawMap(d) {
   mapCtx.fillText(`Antennas: ${nAnt}/${d.k}  Score: ${d.score}/${d.n}`, 8, 18);
 }
 
-// ─── Draw: Convergence Chart ─────────────────────────────────────────────────
+// ─── Draw: Convergence Chart with Event Markers ──────────────────────────────
 function drawChart(hist) {
   const W = chartCv.width, H = chartCv.height;
-  const pad = { l: 50, r: 55, t: 10, b: 30 };
+  const pad = { l: 45, r: 50, t: 10, b: 25 };
   const pw = W - pad.l - pad.r;
   const ph = H - pad.t - pad.b;
 
@@ -215,6 +287,29 @@ function drawChart(hist) {
   for (let i = 0; i <= 4; i++) {
     const y = pad.t + ph * (1 - i / 4);
     chartCtx.beginPath(); chartCtx.moveTo(pad.l, y); chartCtx.lineTo(pad.l + pw, y); chartCtx.stroke();
+  }
+
+  // ─── Event markers (vertical lines + labels) ────────────────────────
+  chartCtx.font = "9px monospace";
+  for (const ev of events) {
+    if (ev.idx < 0 || ev.idx >= hist.length) continue;
+    const x = pad.l + (ev.idx / (hist.length - 1)) * pw;
+    chartCtx.strokeStyle = ev.color;
+    chartCtx.globalAlpha = 0.5;
+    chartCtx.lineWidth = 1;
+    chartCtx.setLineDash([3, 3]);
+    chartCtx.beginPath();
+    chartCtx.moveTo(x, pad.t);
+    chartCtx.lineTo(x, pad.t + ph);
+    chartCtx.stroke();
+    chartCtx.setLineDash([]);
+    chartCtx.globalAlpha = 0.8;
+    chartCtx.fillStyle = ev.color;
+    chartCtx.textAlign = "left";
+    // Stagger labels to avoid overlap
+    const labelY = pad.t + 10 + (events.indexOf(ev) % 3) * 10;
+    chartCtx.fillText(ev.label, x + 2, labelY);
+    chartCtx.globalAlpha = 1;
   }
 
   // Score lines
@@ -247,7 +342,7 @@ function drawChart(hist) {
   }
   chartCtx.stroke();
 
-  // Labels
+  // Axis labels
   chartCtx.fillStyle = "#668";
   chartCtx.font = "10px monospace";
   chartCtx.textAlign = "right";
@@ -263,17 +358,18 @@ function drawChart(hist) {
   // Legend
   chartCtx.textAlign = "left";
   chartCtx.fillStyle = "#5aba80";
-  chartCtx.fillText("best", pad.l + 4, pad.t + 12);
+  chartCtx.fillText("\u2501 best", pad.l + 4, pad.t + 12);
   chartCtx.fillStyle = "rgba(100,160,255,0.8)";
-  chartCtx.fillText("current", pad.l + 40, pad.t + 12);
+  chartCtx.fillText("\u2501 current", pad.l + 60, pad.t + 12);
+  chartCtx.fillStyle = "rgba(255,100,80,0.6)";
+  chartCtx.fillText("\u2501 temp", pad.l + 130, pad.t + 12);
 
-  // X-axis: iteration or elapsed
+  // X-axis
   chartCtx.fillStyle = "#668";
   chartCtx.textAlign = "center";
   const lastH = hist[hist.length - 1];
   const firstH = hist[0];
-  chartCtx.fillText(`iter ${fmtK(firstH.iter)}`, pad.l, H - 6);
-  chartCtx.fillText(`iter ${fmtK(lastH.iter)}`, pad.l + pw, H - 6);
+  chartCtx.fillText(`${lastH.elapsed.toFixed(0)}s / iter ${fmtK(lastH.iter)}`, pad.l + pw / 2, H - 4);
 }
 
 function fmtK(n) {
@@ -284,7 +380,6 @@ function fmtK(n) {
 
 // ─── Draw: Move Stats Bars ───────────────────────────────────────────────────
 function drawMoveStats(d) {
-  const types = ["slide", "targeted", "global"];
   const bars = ["bar-slide", "bar-targeted", "bar-global"];
   const pcts = ["pct-slide", "pct-targeted", "pct-global"];
   const cnts = ["cnt-slide", "cnt-targeted", "cnt-global"];
@@ -298,7 +393,6 @@ function drawMoveStats(d) {
     document.getElementById(cnts[i]).textContent = fmtK(total);
   }
 
-  // Overall
   const rate = d.moves_total > 0 ? d.moves_accepted / d.moves_total : 0;
   document.getElementById("bar-overall").style.width = (rate * 100) + "%";
   document.getElementById("pct-overall").textContent = d.moves_total > 0 ? (rate * 100).toFixed(1) + "%" : "-";
@@ -308,7 +402,7 @@ function drawMoveStats(d) {
 // ─── Draw: Coverage Distribution ─────────────────────────────────────────────
 function drawCovDist(d) {
   const W = covCv.width, H = covCv.height;
-  const pad = { l: 35, r: 10, t: 5, b: 18 };
+  const pad = { l: 30, r: 10, t: 5, b: 16 };
   const pw = W - pad.l - pad.r;
   const ph = H - pad.t - pad.b;
 
@@ -318,7 +412,6 @@ function drawCovDist(d) {
   const cov = d.coverage || [];
   if (cov.length === 0) return;
 
-  // Histogram: 20 bins from 0 to 1
   const nBins = 20;
   const bins = new Array(nBins).fill(0);
   for (const c of cov) {
@@ -336,7 +429,6 @@ function drawCovDist(d) {
     covCtx.fillRect(x, pad.t + ph - h, barW - 1, h);
   }
 
-  // Tau threshold line
   const tauX = pad.l + d.tau * pw;
   covCtx.strokeStyle = "#f44";
   covCtx.lineWidth = 1.5;
@@ -347,23 +439,16 @@ function drawCovDist(d) {
   covCtx.stroke();
   covCtx.setLineDash([]);
 
-  // Labels
   covCtx.fillStyle = "#f66";
   covCtx.font = "10px monospace";
   covCtx.textAlign = "center";
-  covCtx.fillText("τ=" + d.tau.toFixed(1), tauX, pad.t + ph + 14);
-
-  covCtx.fillStyle = "#668";
-  covCtx.textAlign = "left";
-  covCtx.fillText("0", pad.l, pad.t + ph + 14);
-  covCtx.textAlign = "right";
-  covCtx.fillText("1.0", pad.l + pw, pad.t + ph + 14);
+  covCtx.fillText("\u03C4=" + d.tau.toFixed(1), tauX, pad.t + ph + 12);
 }
 
 // ─── Draw: Heatmap ───────────────────────────────────────────────────────────
 function drawHeatmap(d) {
   const W = hmCv.width, H = hmCv.height;
-  const pad = { l: 10, r: 10, t: 5, b: 18 };
+  const pad = { l: 10, r: 10, t: 5, b: 16 };
   const pw = W - pad.l - pad.r;
   const ph = H - pad.t - pad.b;
 
@@ -373,7 +458,6 @@ function drawHeatmap(d) {
   const cov = d.coverage || [];
   if (cov.length === 0) return;
 
-  // Sort by coverage descending for visual clarity
   const sorted = cov.map((c, i) => [c, i]).sort((a, b) => b[0] - a[0]);
   const n = sorted.length;
   const cellW = Math.max(1, pw / n);
@@ -381,7 +465,6 @@ function drawHeatmap(d) {
   for (let i = 0; i < n; i++) {
     const x = pad.l + i * cellW;
     const c = sorted[i][0];
-    // Color gradient: blue(0) → yellow(0.5) → green(1.0)
     let r, g, b;
     if (c >= d.tau) {
       r = 30; g = 140 + c * 60; b = 60;
@@ -396,7 +479,6 @@ function drawHeatmap(d) {
     hmCtx.fillRect(x, pad.t + ph - barH, Math.max(1, cellW - 0.5), barH);
   }
 
-  // Tau threshold line (horizontal)
   const tauY = pad.t + ph * (1 - d.tau);
   hmCtx.strokeStyle = "rgba(255,68,68,0.7)";
   hmCtx.lineWidth = 1;
@@ -407,24 +489,23 @@ function drawHeatmap(d) {
   hmCtx.stroke();
   hmCtx.setLineDash([]);
 
-  // Label
   hmCtx.fillStyle = "#f66";
   hmCtx.font = "10px monospace";
   hmCtx.textAlign = "right";
-  hmCtx.fillText("τ", pad.l - 2, tauY + 3);
+  hmCtx.fillText("\u03C4", pad.l - 2, tauY + 3);
 
   hmCtx.fillStyle = "#668";
   hmCtx.textAlign = "center";
-  hmCtx.fillText(`${n} buildings sorted by coverage`, pad.l + pw / 2, H - 3);
+  hmCtx.fillText(`${n} buildings sorted by coverage`, pad.l + pw / 2, H - 2);
 }
 
-// ─── Status bar ─────────���────────────────────────────────────────────────────
+// ─── Status bar ──────────────────────────────────────────────────────────────
 function updateStatus(d) {
   const pct = d.n > 0 ? (d.score / d.n * 100).toFixed(1) : "0.0";
   const phase = d.phase === "sa_restart" ? `SA restart #${d.restart_num || 0}` : d.phase.toUpperCase();
   document.getElementById("status").innerHTML =
     `<span class="label">Phase:</span> ${phase} &nbsp;|&nbsp; ` +
-    `<span class="label">τ=</span>${d.tau} <span class="label">k=</span>${d.k} &nbsp;|&nbsp; ` +
+    `<span class="label">\u03C4=</span>${d.tau} <span class="label">k=</span>${d.k} &nbsp;|&nbsp; ` +
     `<span class="label">Iter:</span> ${fmtK(d.iter)} &nbsp;|&nbsp; ` +
     `<span class="label">Score:</span> ${d.score}/${d.n} (${pct}%) &nbsp;|&nbsp; ` +
     `<span class="label">Best:</span> ${d.best} &nbsp;|&nbsp; ` +
@@ -432,7 +513,7 @@ function updateStatus(d) {
     `<span class="label">Elapsed:</span> ${d.elapsed.toFixed(1)}s`;
 }
 
-// ─── Render loop (decoupled from SSE rate) ───────────────────────────────────
+// ─── Render loop ─────────────────────────────────────────────────────────────
 function renderLoop() {
   if (latest) {
     drawMap(latest);
