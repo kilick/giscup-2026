@@ -121,7 +121,7 @@ cargo run --release --bin gen_dataset -- \
   --num-buildings 500 --area 2000 --output data/large.json
 
 # 3. Solve all 9 sub-problems with a 5-minute search window + SVG output
-RUST_LOG=info ./target/release/giscup-2026 \
+./target/release/giscup-2026 \
   --input data/large.json \
   --output submission.txt \
   --tau 0.3,0.5,0.7 \
@@ -134,6 +134,8 @@ RUST_LOG=info ./target/release/giscup-2026 \
 # 4. Open the SVGs to inspect results (one per sub-problem)
 #    vis_output/tau0.3_k5.svg, vis_output/tau0.5_k10.svg, etc.
 ```
+
+> **Tip:** Add `RUST_LOG=info` before the command (bash) or run `$env:RUST_LOG="info"` first (PowerShell) to see progress logs.
 
 The solver runs a quick greedy+SA pass (~30s per sub-problem), then spends the remaining time running parallel SA workers that continuously improve the hardest sub-problems. Progress is printed every 60s, and `submission.txt` is updated periodically for crash safety.
 
@@ -150,7 +152,7 @@ cargo run --release --bin gen_dataset -- \
   --num-buildings 200 --area 1000 --output data/test.json
 
 # Solve all 9 sub-problems
-RUST_LOG=info ./target/release/giscup-2026 \
+./target/release/giscup-2026 \
   --input data/test.json \
   --output submission.txt \
   --tau 0.3,0.5,0.7 \
@@ -158,7 +160,7 @@ RUST_LOG=info ./target/release/giscup-2026 \
   --spacing 5.0
 
 # With time-based SA restarts (anytime algorithm — more time = better)
-RUST_LOG=info ./target/release/giscup-2026 \
+./target/release/giscup-2026 \
   --input data/test.json \
   --output submission.txt \
   --tau 0.3,0.5,0.7 \
