@@ -7,6 +7,7 @@
 pub mod coverage;
 pub mod geometry;
 pub mod io;
+pub mod live_viz;
 pub mod optimizer;
 pub mod precompute;
 pub mod shadowmap;

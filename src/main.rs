@@ -7,6 +7,7 @@
 mod coverage;
 mod geometry;
 mod io;
+mod live_viz;
 mod optimizer;
 mod precompute;
 mod scheduler;
@@ -19,6 +20,7 @@ mod tests;
 use crate::coverage::SampledBuilding;
 use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
+use crate::live_viz::VizSender;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
@@ -101,6 +103,11 @@ struct Args {
     /// Created automatically if it does not exist. Skip SVG output when absent.
     #[arg(long)]
     visualize_dir: Option<PathBuf>,
+
+    /// Start a live visualization dashboard on localhost (debug only).
+    /// Optionally specify port (default 9876).
+    #[arg(long)]
+    live_viz: Option<Option<u16>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +229,21 @@ fn main() {
         None
     };
 
+    // ── Optional: live visualization server ─────────────────────────────────
+    let viz_sender: Option<VizSender> = if args.live_viz.is_some() {
+        let port = args.live_viz.flatten().unwrap_or(9876);
+        let (sender, receiver) = live_viz::viz_channel(20);
+        let buildings_json = live_viz::buildings_to_json(&buildings);
+        let transform_json = live_viz::transform_to_json(&buildings, 660, 30.0);
+        let server = live_viz::LiveVizServer::new(
+            port, receiver, &buildings_json, &transform_json, 660,
+        );
+        std::thread::spawn(move || server.run());
+        Some(sender)
+    } else {
+        None
+    };
+
     // ── Time budget computation ─────────────────────────────────────────────
     // When --time-budget is set, compute a global deadline and per-sub-problem
     // SA time budget. Reserves 10% for greedy/GRASP/verification overhead.
@@ -336,6 +358,7 @@ fn main() {
                         eff_temp,
                         vis_table.as_deref(),
                         args.greedy_spu,
+                        viz_sender.as_ref(),
                     );
                 } else {
                     // Fixed-iteration SA (legacy mode)
@@ -353,6 +376,7 @@ fn main() {
                         args.sa_cooling,
                         vis_table.as_deref(),
                         args.greedy_spu,
+                        viz_sender.as_ref(),
                     );
                 }
 
@@ -642,6 +666,7 @@ fn main() {
                             eff_temp,
                             vt.as_deref(),
                             greedy_spu,
+                            None, // live-viz not supported in parallel workers
                         );
 
                         let improved = sched.report(idx, result.clone());
