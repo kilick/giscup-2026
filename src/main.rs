@@ -71,7 +71,7 @@ struct Args {
     anneal: bool,
 
     /// SA iterations (scaled 2x for tau >= 0.6).
-    #[arg(long, default_value = "200000")]
+    #[arg(long, default_value = "300000")]
     sa_iters: usize,
 
     /// SA initial temperature (scaled 2x for tau >= 0.6).
@@ -79,7 +79,7 @@ struct Args {
     sa_temp: f64,
 
     /// SA cooling rate.
-    #[arg(long, default_value = "0.99985")]
+    #[arg(long, default_value = "0.9999")]
     sa_cooling: f64,
 
     /// Print a detailed phase timing breakdown at the end.
