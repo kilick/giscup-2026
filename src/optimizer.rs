@@ -803,8 +803,10 @@ pub fn simulated_annealing(
         };
 
         // Compute score delta without modifying state.
+        // Track both binary (threshold crossing) and fractional (coverage improvement).
         let old_sees = &antenna_sees[ant_idx];
         let mut delta: i64 = 0;
+        let mut frac_delta: f64 = 0.0;
         for b in 0..n_buildings {
             if sampled[b].perimeter < EPS {
                 continue;
@@ -828,13 +830,22 @@ pub fn simulated_annealing(
             if !now_serviced && was_serviced {
                 delta -= 1;
             }
+            // Fractional improvement on unserviced buildings near threshold
+            if !was_serviced {
+                let cov_change = new_cov - coverage[b];
+                frac_delta += cov_change;
+            }
         }
 
         // --- Accept / reject ---
-        let accept = if delta > 0 {
+        // Use combined score: binary delta (integer) + fractional bonus (< 1.0).
+        // This lets SA prefer moves that improve partial coverage even when
+        // no threshold crossing occurs.
+        let effective_delta = delta as f64 + frac_delta * 0.5;
+        let accept = if effective_delta > 0.0 {
             true
         } else {
-            let prob = (delta as f64 / temp).exp();
+            let prob = (effective_delta / temp).exp();
             rng.gen::<f64>() < prob
         };
 
