@@ -166,15 +166,22 @@ impl VizSender {
     /// Attempt to send a snapshot.  Returns immediately (no-op) if the
     /// throttle interval hasn't elapsed since the last successful send.
     pub fn try_send(&self, snapshot: VizSnapshot) {
-        let now_nanos = self.epoch.elapsed().as_nanos() as u64;
-        let last = self.last_send_nanos.load(Ordering::Relaxed);
-        if now_nanos.saturating_sub(last) < self.min_interval_nanos {
-            return;
-        }
-        self.last_send_nanos.store(now_nanos, Ordering::Relaxed);
         if let Ok(mut slot) = self.slot.lock() {
             *slot = Some(snapshot);
         }
+    }
+
+    /// Returns true if enough time has passed since the last send.
+    /// Call this BEFORE constructing the snapshot to avoid allocating
+    /// Vec data that will just be thrown away.
+    pub fn should_send(&self) -> bool {
+        let now_nanos = self.epoch.elapsed().as_nanos() as u64;
+        let last = self.last_send_nanos.load(Ordering::Relaxed);
+        if now_nanos.saturating_sub(last) < self.min_interval_nanos {
+            return false;
+        }
+        self.last_send_nanos.store(now_nanos, Ordering::Relaxed);
+        true
     }
 
     /// Force-send a snapshot regardless of throttle (for phase transitions).

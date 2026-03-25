@@ -526,7 +526,65 @@ fn main() {
         let global_dl = global_deadline.unwrap();
         let remaining = global_dl.saturating_duration_since(Instant::now()).as_secs_f64();
 
-        if remaining > 15.0 {
+        if remaining > 15.0 && viz_sender.is_some() {
+            // ── Live-viz mode: sequential SA restart loop per sub-problem ──
+            // Can't share VizSender across parallel workers, so run sequentially.
+            timer.start("Sequential SA (live-viz)");
+            info!("=== Sequential SA improvement (live-viz): {:.0}s remaining ===", remaining);
+
+            // Distribute remaining time evenly across sub-problems that aren't at 100%
+            let imperfect: Vec<usize> = phase_scores.iter().enumerate()
+                .filter(|(_, (_, _, verified, _, _))| *verified < n)
+                .map(|(i, _)| i)
+                .collect();
+
+            if !imperfect.is_empty() {
+                let time_per = remaining / imperfect.len() as f64;
+                for &i in &imperfect {
+                    let now = Instant::now();
+                    if now >= global_dl { break; }
+                    let sub_deadline = std::cmp::min(
+                        now + Duration::from_secs_f64(time_per),
+                        global_dl,
+                    );
+                    let tau = results[i].tau;
+                    let k = results[i].k;
+                    let prev_score = results[i].serviced_building_ids.len();
+                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+
+                    // Reconstruct Solution from result
+                    let serviced_internal: Vec<usize> = (0..n)
+                        .filter(|&bid| results[i].serviced_building_ids.contains(&original_ids[bid]))
+                        .collect();
+                    let solution = crate::optimizer::Solution {
+                        antennas: results[i].antennas.clone(),
+                        serviced_buildings: serviced_internal,
+                        service_score: prev_score,
+                    };
+
+                    info!("  SA restart loop for τ={tau} k={k} ({:.0}s budget)", time_per);
+                    let improved = sa_restart_loop(
+                        solution, tau, &buildings, &candidates, &rtree,
+                        sub_deadline, eff_temp, vis_table.as_deref(),
+                        args.greedy_spu, viz_sender.as_ref(),
+                    );
+
+                    // Update results if improved
+                    if improved.service_score > prev_score {
+                        info!("  Improved τ={tau} k={k}: {} → {}",
+                            prev_score, improved.service_score);
+                        let serviced_orig: Vec<String> = improved.serviced_buildings.iter()
+                            .map(|&idx| original_ids[idx].clone())
+                            .collect();
+                        results[i] = SubProblemResult {
+                            tau, k,
+                            antennas: improved.antennas,
+                            serviced_building_ids: serviced_orig,
+                        };
+                    }
+                }
+            }
+        } else if remaining > 15.0 {
             timer.start("Parallel improvement");
             info!("=== Parallel improvement phase: {:.0}s remaining ===", remaining);
 

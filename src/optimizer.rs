@@ -933,8 +933,8 @@ pub fn simulated_annealing(
             );
         }
 
-        // Live visualization snapshot
-        if let Some(viz) = viz {
+        // Live visualization snapshot (check throttle before allocating)
+        if let Some(viz) = viz { if viz.should_send() {
             viz.try_send(VizSnapshot {
                 tau, k,
                 phase: VizPhase::SA,
@@ -946,7 +946,7 @@ pub fn simulated_annealing(
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
             });
-        }
+        }}
     }
 
     // Recompute serviced building IDs for the best antenna set.
@@ -1270,8 +1270,8 @@ pub fn simulated_annealing_timed(
             );
         }
 
-        // Live visualization snapshot
-        if let Some(viz) = viz {
+        // Live visualization snapshot (check throttle before allocating)
+        if let Some(viz) = viz { if viz.should_send() {
             viz.try_send(VizSnapshot {
                 tau, k,
                 phase: VizPhase::SATimed,
@@ -1283,7 +1283,7 @@ pub fn simulated_annealing_timed(
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
             });
-        }
+        }}
     }
 
     let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree, samples_per_unit);
@@ -1410,9 +1410,13 @@ pub fn perturb_solution(
 
 /// SA restart loop: orchestrates multiple SA phases until a deadline.
 ///
-/// This is the core anytime algorithm. It runs SA in phases, restarting with
-/// either a perturbed best solution (60%) or a fresh GRASP construction (40%).
-/// More time = more restarts = better solutions.
+/// Adaptive restart strategy:
+/// - Runs SA in phases with a time budget per phase.
+/// - After each phase, if no improvement for `stagnation_restarts` consecutive
+///   phases, switches to **reheat mode**: restarts from the global best with
+///   fresh temperature (no perturbation, no GRASP). This keeps the good
+///   solution and just re-enables uphill moves.
+/// - If a perturbation/GRASP restart does improve, the stagnation counter resets.
 pub fn sa_restart_loop(
     initial: Solution,
     tau: f64,
@@ -1429,6 +1433,8 @@ pub fn sa_restart_loop(
     let mut global_best = initial.clone();
     let n_buildings = buildings.len();
     let mut restart_count = 0u32;
+    let mut stagnant_count = 0u32;
+    let stagnation_threshold = 2u32; // after 2 failed restarts, switch to reheat
 
     loop {
         let now = Instant::now();
@@ -1437,24 +1443,26 @@ pub fn sa_restart_loop(
         }
         let remaining = deadline.saturating_duration_since(now).as_secs_f64();
 
-        // Minimum phase duration: 10 seconds. Phase = min(remaining/4, 60s).
         if remaining < 5.0 {
-            break; // not enough time for a meaningful phase
+            break;
         }
         let phase_duration_secs = remaining.min(60.0).min(remaining / 4.0).max(10.0);
         let phase_deadline = now + std::time::Duration::from_secs_f64(phase_duration_secs);
-        // Don't exceed overall deadline
         let phase_deadline = if phase_deadline > deadline { deadline } else { phase_deadline };
 
         // Choose starting solution for this phase
         let start_solution = if restart_count == 0 {
-            // First phase: use the initial (greedy) solution directly
             initial.clone()
+        } else if stagnant_count >= stagnation_threshold {
+            // Reheat: restart from global best with fresh temperature.
+            // No perturbation — we stay in the good basin but re-enable exploration.
+            info!("  Restart {}: REHEAT from global best (stagnant for {} phases)",
+                restart_count, stagnant_count);
+            global_best.clone()
         } else {
             let roll: f64 = rng.gen();
             if roll < 0.6 {
-                // Perturbed best: replace 10-20% of antennas
-                let frac = 0.1 + rng.gen::<f64>() * 0.1; // uniform [0.1, 0.2)
+                let frac = 0.1 + rng.gen::<f64>() * 0.1;
                 info!("  Restart {}: perturbed best (removing {:.0}% of {} antennas)",
                     restart_count, frac * 100.0, global_best.antennas.len());
                 perturb_solution(
@@ -1462,7 +1470,6 @@ pub fn sa_restart_loop(
                     samples_per_unit, vis_table, &mut rng,
                 )
             } else {
-                // Fresh GRASP construction
                 info!("  Restart {}: fresh GRASP construction", restart_count);
                 grasp_construction(
                     global_best.antennas.len(), tau, buildings, candidates, rtree,
@@ -1471,22 +1478,26 @@ pub fn sa_restart_loop(
             }
         };
 
-        // Adjust temperature based on tau difficulty
         let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
 
         // Notify viz of restart
         if let Some(viz) = viz {
             let k = start_solution.antennas.len();
+            let phase_label = if stagnant_count >= stagnation_threshold {
+                VizPhase::SARestart { restart_num: restart_count }  // reheat
+            } else {
+                VizPhase::SARestart { restart_num: restart_count }
+            };
             viz.force_send(VizSnapshot {
                 tau, k,
-                phase: VizPhase::SARestart { restart_num: restart_count },
+                phase: phase_label,
                 iteration: 0,
                 temperature: eff_temp,
                 score: start_solution.service_score,
                 best_score: global_best.service_score,
                 n_buildings,
                 antennas: start_solution.antennas.iter().map(|p| [p.x, p.y]).collect(),
-                coverage: vec![],  // skip coverage for restart marker (lightweight)
+                coverage: vec![],
                 moves_total: 0, moves_accepted: 0,
                 moves_by_type: [0, 0, 0], accepted_by_type: [0, 0, 0],
                 elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
@@ -1520,22 +1531,23 @@ pub fn sa_restart_loop(
                 restart_count, global_best.service_score, phase_result.service_score,
                 phase_result.service_score - global_best.service_score);
             global_best = phase_result;
+            stagnant_count = 0; // reset stagnation on improvement
         } else {
             info!("  Restart {} no improvement (phase best = {}, global best = {})",
                 restart_count, phase_result.service_score, global_best.service_score);
+            stagnant_count += 1;
         }
 
         restart_count += 1;
 
-        // Early exit if we've reached perfect score
         if global_best.service_score >= n_buildings {
             info!("  All {} buildings serviced after {} restarts", n_buildings, restart_count);
             break;
         }
     }
 
-    info!("SA restart loop complete: {} restarts, best score = {}/{}",
-        restart_count, global_best.service_score, n_buildings);
+    info!("SA restart loop complete: {} restarts ({} stagnant), best score = {}/{}",
+        restart_count, stagnant_count, global_best.service_score, n_buildings);
     global_best
 }
 
