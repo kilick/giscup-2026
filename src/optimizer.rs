@@ -19,6 +19,19 @@ use rstar::RTree;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
+/// SA restart strategy for the restart loop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RestartStrategy {
+    /// Perturb/GRASP for first N failures, then reheat only.
+    Adaptive { stagnation_threshold: u32 },
+    /// Always reheat from global best (never perturb/GRASP).
+    Reheat,
+    /// Always perturb/GRASP restart (original behavior).
+    Always,
+    /// Single long SA run — no restarts at all.
+    Never,
+}
+
 /// A candidate antenna position on a building boundary.
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate {
@@ -646,6 +659,7 @@ pub fn simulated_annealing(
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
     viz: Option<&VizSender>,
+    levy_scale_frac: f64,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -745,13 +759,27 @@ pub fn simulated_annealing(
         cands_by_building[cand.building_id].push(ci);
     }
 
+    // Levy flight scale: fraction of bounding box diagonal.
+    // 0 = uniform random (old behavior), >0 = exponential distance distribution.
+    let levy_scale = if levy_scale_frac > 0.0 {
+        let (mut mn_x, mut mn_y) = (f64::MAX, f64::MAX);
+        let (mut mx_x, mut mx_y) = (f64::MIN, f64::MIN);
+        for c in candidates {
+            mn_x = mn_x.min(c.position.x); mn_y = mn_y.min(c.position.y);
+            mx_x = mx_x.max(c.position.x); mx_y = mx_y.max(c.position.y);
+        }
+        ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt() * levy_scale_frac
+    } else {
+        0.0 // disabled — uniform random
+    };
+
     // Near-threshold buildings: coverage in [tau-0.2, tau). These are the
     // buildings most likely to be pushed over the threshold by repositioning
     // an antenna. Refreshed every 500 iterations.
     let mut near_threshold: Vec<usize> = Vec::new();
     let refresh_interval = 500;
 
-    info!("SA starting: initial score = {} (greedy warm start)", score);
+    info!("SA starting: score = {}, levy_scale = {:.1}", score, levy_scale);
 
     let sa_start = Instant::now();
     let mut moves_total: u64 = 0;
@@ -771,13 +799,15 @@ pub fn simulated_annealing(
         }
 
         let ant_idx = rng.gen_range(0..k);
+        let cur_pos = current_antennas[ant_idx];
 
         // Move type selection:
-        //   10% slide moves: reposition on the same building
-        //   50% targeted moves: move to a near-threshold building's perimeter
-        //   40% global moves: pick any candidate
+        //   10% slide: reposition on the same building (always local)
+        //   50% targeted: move to a near-threshold building's perimeter
+        //   40% Levy flight: exponential distance distribution
+        //        ~63% within `levy_scale`, ~95% within 3x, rare long jumps
         let roll = rng.gen::<f64>();
-        let move_type_idx: usize; // 0=slide, 1=targeted, 2=global
+        let move_type_idx: usize; // 0=slide, 1=targeted, 2=levy
         let new_cand_idx = if roll < 0.1 {
             // Slide move
             move_type_idx = 0;
@@ -799,9 +829,23 @@ pub fn simulated_annealing(
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
         } else {
-            // Global move
+            // Levy flight: sample radius from exponential distribution,
+            // pick a random candidate within that radius.
+            // Fallback to uniform after a few attempts.
             move_type_idx = 2;
-            rng.gen_range(0..candidates.len())
+            let radius = -levy_scale * rng.gen::<f64>().max(1e-10).ln();
+            let r2 = radius * radius;
+            let mut chosen = rng.gen_range(0..candidates.len());
+            for _ in 0..8 {
+                let ci = rng.gen_range(0..candidates.len());
+                let dx = candidates[ci].position.x - cur_pos.x;
+                let dy = candidates[ci].position.y - cur_pos.y;
+                if dx * dx + dy * dy <= r2 {
+                    chosen = ci;
+                    break;
+                }
+            }
+            chosen
         };
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;
@@ -945,6 +989,7 @@ pub fn simulated_annealing(
                 coverage: coverage.clone(),
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
+                levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
             });
         }}
     }
@@ -980,6 +1025,7 @@ pub fn simulated_annealing_timed(
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
     viz: Option<&VizSender>,
+    levy_scale_frac: f64,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -1065,11 +1111,21 @@ pub fn simulated_annealing_timed(
         cands_by_building[cand.building_id].push(ci);
     }
 
+    let levy_scale = {
+        let (mut mn_x, mut mn_y) = (f64::MAX, f64::MAX);
+        let (mut mx_x, mut mx_y) = (f64::MIN, f64::MIN);
+        for c in candidates {
+            mn_x = mn_x.min(c.position.x); mn_y = mn_y.min(c.position.y);
+            mx_x = mx_x.max(c.position.x); mx_y = mx_y.max(c.position.y);
+        }
+        ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt() * 0.1
+    };
+
     let mut near_threshold: Vec<usize> = Vec::new();
     let refresh_interval = 500;
 
-    info!("SA-timed starting: initial score = {}, deadline in {:.1}s",
-        score, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+    info!("SA-timed starting: score = {}, levy_scale = {:.1}, deadline in {:.1}s",
+        score, levy_scale, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
 
     let sa_start = Instant::now();
     let mut moves_total: u64 = 0;
@@ -1119,8 +1175,12 @@ pub fn simulated_annealing_timed(
         }
 
         let ant_idx = rng.gen_range(0..k);
+        let cur_pos = current_antennas[ant_idx];
 
-        // Move type selection (same as original SA)
+        // Move type selection:
+        //   10% slide: reposition on the same building
+        //   50% targeted: move to a near-threshold building's perimeter
+        //   40% Levy flight: exponential distance distribution
         let roll = rng.gen::<f64>();
         let move_type_idx: usize;
         let new_cand_idx = if roll < 0.1 {
@@ -1142,8 +1202,28 @@ pub fn simulated_annealing_timed(
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
         } else {
+            // Levy flight with temperature-adaptive scale:
+            // hot → explore far, cold → refine locally.
             move_type_idx = 2;
-            rng.gen_range(0..candidates.len())
+            if levy_scale > 0.0 {
+                let temp_frac = (temp / initial_temp).max(0.01); // floor at 1% to keep some reach
+                let eff_scale = levy_scale * temp_frac;
+                let radius = -eff_scale * rng.gen::<f64>().max(1e-10).ln();
+                let r2 = radius * radius;
+                let mut chosen = rng.gen_range(0..candidates.len());
+                for _ in 0..8 {
+                    let ci = rng.gen_range(0..candidates.len());
+                    let dx = candidates[ci].position.x - cur_pos.x;
+                    let dy = candidates[ci].position.y - cur_pos.y;
+                    if dx * dx + dy * dy <= r2 {
+                        chosen = ci;
+                        break;
+                    }
+                }
+                chosen
+            } else {
+                rng.gen_range(0..candidates.len())
+            }
         };
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;
@@ -1282,6 +1362,7 @@ pub fn simulated_annealing_timed(
                 coverage: coverage.clone(),
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
+                levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
             });
         }}
     }
@@ -1428,13 +1509,28 @@ pub fn sa_restart_loop(
     vis_table: Option<&VisibilityTable>,
     samples_per_unit: f64,
     viz: Option<&VizSender>,
+    strategy: RestartStrategy,
+    levy_scale_frac: f64,
 ) -> Solution {
+    // "Never" strategy: run a single SA phase until the deadline.
+    if strategy == RestartStrategy::Never {
+        info!("SA restart strategy: never (single long run)");
+        let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
+        return simulated_annealing_timed(
+            initial, tau, buildings, candidates, rtree,
+            deadline, eff_temp, vis_table, samples_per_unit, viz, levy_scale_frac,
+        );
+    }
+
     let mut rng = thread_rng();
     let mut global_best = initial.clone();
     let n_buildings = buildings.len();
     let mut restart_count = 0u32;
     let mut stagnant_count = 0u32;
-    let stagnation_threshold = 2u32; // after 2 failed restarts, switch to reheat
+    let stagnation_threshold = match strategy {
+        RestartStrategy::Adaptive { stagnation_threshold: t } => t,
+        _ => u32::MAX, // Reheat/Always never switch via stagnation
+    };
 
     loop {
         let now = Instant::now();
@@ -1451,11 +1547,16 @@ pub fn sa_restart_loop(
         let phase_deadline = if phase_deadline > deadline { deadline } else { phase_deadline };
 
         // Choose starting solution for this phase
+        let use_reheat = match strategy {
+            RestartStrategy::Reheat => true,
+            RestartStrategy::Always => false,
+            RestartStrategy::Adaptive { .. } => stagnant_count >= stagnation_threshold,
+            RestartStrategy::Never => unreachable!(),
+        };
+
         let start_solution = if restart_count == 0 {
             initial.clone()
-        } else if stagnant_count >= stagnation_threshold {
-            // Reheat: restart from global best with fresh temperature.
-            // No perturbation — we stay in the good basin but re-enable exploration.
+        } else if use_reheat {
             info!("  Restart {}: REHEAT from global best (stagnant for {} phases)",
                 restart_count, stagnant_count);
             global_best.clone()
@@ -1501,6 +1602,7 @@ pub fn sa_restart_loop(
                 moves_total: 0, moves_accepted: 0,
                 moves_by_type: [0, 0, 0], accepted_by_type: [0, 0, 0],
                 elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
+                levy_scale: 0.0,
             });
         }
 
@@ -1524,6 +1626,7 @@ pub fn sa_restart_loop(
             vis_table,
             samples_per_unit,
             viz,
+            levy_scale_frac,
         );
 
         if phase_result.service_score > global_best.service_score {
@@ -1836,6 +1939,7 @@ mod tests {
             None,  // no precomputed table in test
             2.0,   // samples_per_unit (default for tests)
             None,  // no live viz
+            0.1,   // levy_scale_frac
         );
 
         assert!(

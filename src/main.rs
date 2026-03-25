@@ -108,6 +108,25 @@ struct Args {
     /// Optionally specify port (default 9876).
     #[arg(long)]
     live_viz: Option<Option<u16>>,
+
+    /// SA restart strategy: "adaptive" (default), "reheat", "always", "never".
+    ///   adaptive — perturb/GRASP for first 2 failures, then reheat only
+    ///   reheat   — always reheat from global best (never perturb/GRASP)
+    ///   always   — always perturb/GRASP (original behavior, never reheat)
+    ///   never    — single long SA run, no restarts at all
+    #[arg(long, default_value = "adaptive")]
+    sa_restart: String,
+
+    /// Number of consecutive failed restarts before switching to reheat
+    /// (only used with --sa-restart=adaptive).
+    #[arg(long, default_value = "2")]
+    sa_stagnation: u32,
+
+    /// Levy flight scale for SA moves, as a fraction of the bounding box diagonal.
+    /// Smaller = more local moves. 0.1 means ~63% of moves stay within 10% of diagonal.
+    /// Set to 0 to use uniform random (old behavior).
+    #[arg(long, default_value = "0.1")]
+    levy_scale: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +247,17 @@ fn main() {
     } else {
         None
     };
+
+    // ── Parse SA restart strategy ───────────────────────────────────────────
+    let restart_strategy = match args.sa_restart.as_str() {
+        "reheat" => crate::optimizer::RestartStrategy::Reheat,
+        "always" => crate::optimizer::RestartStrategy::Always,
+        "never" => crate::optimizer::RestartStrategy::Never,
+        _ => crate::optimizer::RestartStrategy::Adaptive {
+            stagnation_threshold: args.sa_stagnation,
+        },
+    };
+    info!("SA restart strategy: {:?}", restart_strategy);
 
     // ── Optional: live visualization server ─────────────────────────────────
     let viz_sender: Option<VizSender> = if args.live_viz.is_some() {
@@ -359,6 +389,7 @@ fn main() {
                         vis_table.as_deref(),
                         args.greedy_spu,
                         viz_sender.as_ref(),
+                        args.levy_scale,
                     );
                 } else {
                     // Fixed-iteration SA (legacy mode)
@@ -377,6 +408,7 @@ fn main() {
                         vis_table.as_deref(),
                         args.greedy_spu,
                         viz_sender.as_ref(),
+                        args.levy_scale,
                     );
                 }
 
@@ -566,7 +598,8 @@ fn main() {
                     let improved = sa_restart_loop(
                         solution, tau, &buildings, &candidates, &rtree,
                         sub_deadline, eff_temp, vis_table.as_deref(),
-                        args.greedy_spu, viz_sender.as_ref(),
+                        args.greedy_spu, viz_sender.as_ref(), restart_strategy,
+                        args.levy_scale,
                     );
 
                     // Update results if improved
@@ -673,6 +706,7 @@ fn main() {
                 let vt = vis_table_arc.as_ref().map(|v| Arc::clone(v));
                 let sa_temp = args.sa_temp;
                 let greedy_spu = args.greedy_spu;
+                let levy_scale = args.levy_scale;
                 let output = Arc::clone(&output_path);
 
                 handles.push(std::thread::spawn(move || {
@@ -725,6 +759,7 @@ fn main() {
                             vt.as_deref(),
                             greedy_spu,
                             None, // live-viz not supported in parallel workers
+                            levy_scale,
                         );
 
                         let improved = sched.report(idx, result.clone());

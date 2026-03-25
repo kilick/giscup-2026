@@ -58,6 +58,7 @@
         <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:#49a"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
         <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:#94a"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
         <div class="bar-row" style="margin-top:4px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:#48f"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
+        <div id="levy-info" style="margin-top:6px;font-size:10px;color:#889"></div>
       </div>
       <div class="panel-title" style="margin-top:6px">Coverage Distribution</div>
       <canvas id="covdist"></canvas>
@@ -397,6 +398,13 @@ function drawMoveStats(d) {
   document.getElementById("bar-overall").style.width = (rate * 100) + "%";
   document.getElementById("pct-overall").textContent = d.moves_total > 0 ? (rate * 100).toFixed(1) + "%" : "-";
   document.getElementById("cnt-overall").textContent = fmtK(d.moves_total);
+
+  const levyEl = document.getElementById("levy-info");
+  if (d.levy_scale > 0) {
+    levyEl.textContent = `L\u00E9vy scale: ${d.levy_scale.toFixed(0)} (${(d.levy_scale > 0 ? "~63% within " + d.levy_scale.toFixed(0) + " units" : "uniform")})`;
+  } else {
+    levyEl.textContent = "Move dist: uniform random";
+  }
 }
 
 // ─── Draw: Coverage Distribution ─────────────────────────────────────────────

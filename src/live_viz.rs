@@ -47,6 +47,8 @@ pub struct VizSnapshot {
     pub accepted_by_type: [u64; 3],
     /// Seconds since SA phase started.
     pub elapsed_secs: f64,
+    /// Levy flight scale (absolute distance, 0 = uniform random).
+    pub levy_scale: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +105,8 @@ impl VizSnapshot {
             self.moves_by_type[0], self.moves_by_type[1], self.moves_by_type[2],
             self.accepted_by_type[0], self.accepted_by_type[1], self.accepted_by_type[2],
         ).unwrap();
+
+        write!(s, "\"levy_scale\":{:.1},", self.levy_scale).unwrap();
 
         // Antennas
         s.push_str("\"antennas\":[");
