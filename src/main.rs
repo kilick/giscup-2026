@@ -213,7 +213,7 @@ fn main() {
         };
 
         let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
-            .map(|b| SampledBuilding::from_polygon(b, 2.0))
+            .map(|b| SampledBuilding::from_polygon(b, args.greedy_spu))
             .collect();
         Some(Arc::new(VisibilityTable::build(
             &candidates, &buildings, &sampled_for_table, &rtree, max_range,
@@ -310,6 +310,10 @@ fn main() {
                 timer.start(format!("SA τ={tau} k={k}"));
                 let sa_start = Instant::now();
 
+                // Save pre-SA solution as fallback (SA uses vis_table approximation
+                // which may undercount visibility vs exact greedy scoring).
+                let pre_sa_solution = solution.clone();
+
                 if use_time_budget {
                     // Quick-pass SA: one short SA phase to establish a baseline.
                     // Reserve most time for the parallel improvement phase.
@@ -331,6 +335,7 @@ fn main() {
                         sub_deadline,
                         eff_temp,
                         vis_table.as_deref(),
+                        args.greedy_spu,
                     );
                 } else {
                     // Fixed-iteration SA (legacy mode)
@@ -347,11 +352,38 @@ fn main() {
                         eff_temp,
                         args.sa_cooling,
                         vis_table.as_deref(),
+                        args.greedy_spu,
                     );
                 }
 
                 sa_elapsed = sa_start.elapsed();
                 info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());
+
+                // Verification guard: verify both pre-SA and SA solutions with
+                // exact visibility and keep whichever is better.
+                let pre_sa_verified_score: usize = (0..buildings.len())
+                    .filter(|&bid| {
+                        compute_coverage_from_set(
+                            &pre_sa_solution.antennas, &buildings[bid], &buildings, &rtree,
+                        ) >= tau
+                    })
+                    .count();
+                let sa_verified_score: usize = (0..buildings.len())
+                    .filter(|&bid| {
+                        compute_coverage_from_set(
+                            &solution.antennas, &buildings[bid], &buildings, &rtree,
+                        ) >= tau
+                    })
+                    .count();
+                if pre_sa_verified_score > sa_verified_score {
+                    info!("  SA regression guard: reverting to pre-SA solution ({} > {} verified)",
+                        pre_sa_verified_score, sa_verified_score);
+                    solution = pre_sa_solution;
+                } else if sa_verified_score > pre_sa_verified_score {
+                    info!("  SA improved verified score: {} → {} (+{})",
+                        pre_sa_verified_score, sa_verified_score,
+                        sa_verified_score - pre_sa_verified_score);
+                }
             } else {
                 if args.anneal && greedy_score >= buildings.len() {
                     info!("  Skipping SA — greedy already services all {} buildings", buildings.len());
@@ -524,7 +556,7 @@ fn main() {
                     for (target_idx, target_k, current_score) in targets {
                         let subset = extract_subset(
                             sol, target_k, tau, &buildings, &candidates, &rtree,
-                            vis_table.as_deref(),
+                            vis_table.as_deref(), args.greedy_spu,
                         );
                         if subset.service_score > current_score {
                             info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
@@ -609,6 +641,7 @@ fn main() {
                             phase_deadline,
                             eff_temp,
                             vt.as_deref(),
+                            greedy_spu,
                         );
 
                         let improved = sched.report(idx, result.clone());
@@ -620,7 +653,8 @@ fn main() {
                             let targets = sched.cross_pollinate_targets(tau, k);
                             for (target_idx, target_k, current_score) in targets {
                                 let subset = extract_subset(
-                                    &result, target_k, tau, &bldgs, &cands, &rt, vt.as_deref(),
+                                    &result, target_k, tau, &bldgs, &cands, &rt,
+                                    vt.as_deref(), greedy_spu,
                                 );
                                 if subset.service_score > current_score {
                                     info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",

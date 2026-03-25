@@ -84,13 +84,15 @@ impl ShadowMap {
         let dist = (dx * dx + dy * dy).sqrt() as f32;
         let angle = dy.atan2(dx);
         let bin = angle_to_bin(angle);
-        let margin = 0.5_f32;
+        let margin = 2.0_f32;
 
-        // Check center bin and neighbors
-        let d0 = self.depth[bin];
-        let d1 = self.depth[(bin + 1) % N_BINS];
-        let d2 = self.depth[(bin + N_BINS - 1) % N_BINS];
-        let min_depth = d0.min(d1).min(d2);
+        // Check center bin and 2 neighbors on each side (5 bins total)
+        // to reduce false negatives from angular discretization.
+        let mut min_depth = self.depth[bin];
+        for offset in 1..=2 {
+            min_depth = min_depth.min(self.depth[(bin + offset) % N_BINS]);
+            min_depth = min_depth.min(self.depth[(bin + N_BINS - offset) % N_BINS]);
+        }
 
         dist <= min_depth + margin
     }
