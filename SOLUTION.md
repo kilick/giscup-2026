@@ -12,17 +12,19 @@ Input (buildings JSON)
   ├─ Parse + normalize (CCW winding, strip closing vertex)
   ├─ Build R-tree (spatial index for visibility queries)
   ├─ Generate candidate antenna positions on building perimeters
-  ├─ Precompute visibility table (shadow map + exact verification)
+  ├─ Precompute visibility table (exact is_visible for all candidate-sample pairs)
   │
   ├─ Quick pass — for each (τ, k):
   │   ├─ Greedy placement (lazy eval, hybrid marginal gain)
   │   ├─ GRASP multi-start + backtracking (for k ≤ 25)
   │   ├─ Simulated annealing (warm-start, targeted moves)
-  │   └─ Verification pass (adaptive binary-search coverage)
+  │   └─ Verification pass + SA regression guard (keep better of pre-SA / SA)
   │
   ├─ [if --time-budget] Dynamic scheduler:
   │   ├─ Parallel SA workers grab highest-priority sub-problem
   │   ├─ SA restart loop (perturbed best 60% / fresh GRASP 40%)
+  │   ├─ Cross-pollination: extract_subset from larger-k → seed smaller-k
+  │   ├─ Periodic file writes (every 60s) for crash safety
   │   └─ Repeat until global deadline
   │
   └─ Output submission
@@ -86,7 +88,7 @@ SA typically doubles the greedy score for τ=0.7. The hardest sub-problems are h
 |-------|------|-----------|
 | Parse + R-tree | <0.1s | serde + rstar bulk load |
 | Generate candidates | <0.1s | ~10K candidates at spacing=5.0 |
-| Precompute visibility table | **2.4s** | Shadow map pre-filter + exact verification, parallel (Rayon) |
+| Precompute visibility table | **~20s** | Exact `is_visible()` per candidate-sample pair, parallel (Rayon) |
 | Greedy (all τ) | <30s | Lazy eval, range-limited, tau-aware early termination |
 | GRASP + backtracking (per k≤25) | 5-10s | Uses precomputed table, 10-20 randomized starts |
 | SA (per sub-problem) | 35-70s | 300K iters with precomputed table O(1) lookups |
@@ -115,10 +117,14 @@ Well within the 24-hour competition window for any realistic dataset size.
 | Tau-aware early termination | 3-10x per marginal_gain call | #16 |
 | Range-limited evaluation | 3x on greedy round 1 | #21 |
 | Precomputed visibility table | **43x** on SA (45 min → 62s) | #25 |
-| Shadow map pre-filter | 2x on precompute | #30 |
+| Shadow map pre-filter | 2x on precompute (removed in #34 for accuracy) | #30 |
 | Skip SA at 100% score | Eliminates unnecessary SA runs | #22 |
-| Time-based SA restarts | Anytime algorithm, fills available time | — |
-| Dynamic scheduler | Prioritizes highest-gap sub-problems | — |
+| Time-based SA restarts | Anytime algorithm, fills available time | #31 |
+| Dynamic scheduler | Prioritizes highest-gap sub-problems | #31 |
+| SA regression guard | Verifies both pre-SA and SA solutions, keeps better | #33 |
+| Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
+| Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
+| Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |
 
 ### Visibility computation
 
@@ -128,7 +134,11 @@ Each `is_visible(antenna, target)` call:
 3. Phase 2: midpoint interior check for self-occlusion on the target building
 4. Collinearity guard: skip interior check when sight line lies along a building edge
 
-The precomputed visibility table eliminates these calls during SA and GRASP. Each candidate's visibility is computed once during the precompute phase and stored as packed u64 bitsets.
+The precomputed visibility table eliminates these calls during SA and GRASP. Each candidate's visibility is computed once during the precompute phase using exact `is_visible()` for every candidate-sample pair (no shadow map pre-filter — this was removed in #34 because the 1D depth buffer caused ~40% false negatives in dense environments). Results are stored as packed u64 bitsets.
+
+### SA regression guard
+
+SA can regress solution quality due to approximate scoring via sampled coverage versus exact verification. The solver saves the pre-SA solution, then verifies both with exact `compute_coverage_from_set()` after SA completes, keeping whichever scores higher. This is especially important for small k (5-25) where every antenna matters.
 
 ## Correctness
 

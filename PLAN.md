@@ -30,8 +30,12 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **GRASP multi-start with backtracking** — for low-k sub-problems (#28)
 - [x] **GRASP uses precomputed table** — consistent speed for all optimizers (#29)
 - [x] **Shadow map pre-filter** — 1D depth buffer, 2x precompute speedup (#30)
-- [x] **Time-based SA restarts** — anytime algorithm with restart loop, perturbed/GRASP starts
-- [x] **Dynamic scheduler** — parallel SA workers across sub-problems, priority-based
+- [x] **Time-based SA restarts** — anytime algorithm with restart loop, perturbed/GRASP starts (#31)
+- [x] **Dynamic scheduler** — parallel SA workers across sub-problems, priority-based (#31)
+- [x] **Cross-pollination** — extract_subset (greedy-drop) seeds smaller-k from larger-k solutions (#32)
+- [x] **SA regression fix** — consistent SPU across greedy/SA/vis_table, verification guard keeps better of pre-SA/SA (#33)
+- [x] **Exact vis_table** — removed shadow map pre-filter from precompute; direct `is_visible()` for all pairs, eliminates ~40% false negatives in dense envs (#34)
+- [x] **Live visualization** — SSE-based browser dashboard for real-time solver state (`--live-viz`)
 - [x] **Autoresearch framework** — autonomous solver parameter tuning
 - [x] **Animate binary** — HTML convergence animation with interactive playback
 - [x] 70 tests passing
@@ -57,7 +61,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 |-------|------|-------|
 | Parse + R-tree | <0.1s | serde + rstar bulk load |
 | Generate candidates | <0.1s | ~10K candidates at spacing=5.0 |
-| Precompute visibility table | ~2.4s | Shadow map pre-filter + exact, parallel (Rayon) |
+| Precompute visibility table | ~20s | Exact `is_visible()` per candidate-sample pair, parallel (Rayon) |
 | Greedy (all τ) | <30s | Lazy eval, range-limited, tau-aware early termination |
 | GRASP + backtracking (per k≤25) | 5-10s | Uses precomputed table, 10-20 randomized starts |
 | SA (per sub-problem) | 35-70s | 300K iters with precomputed table O(1) lookups |

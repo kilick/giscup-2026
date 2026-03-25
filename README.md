@@ -68,7 +68,7 @@ Classic greedy maximization of a submodular function:
 
 ### 5. Precomputed Visibility Table (`src/precompute.rs`)
 
-Before solving any sub-problem, we precompute visibility between every candidate antenna position and every building sample point. A shadow map (`src/shadowmap.rs`) — a 1D depth buffer per candidate — quickly filters out occluded samples, and exact geometric verification confirms the remainder. Results are stored as packed `u64` bitsets, giving O(1) lookups during greedy, GRASP, and SA.
+Before solving any sub-problem, we precompute visibility between every candidate antenna position and every building sample point using exact `is_visible()` calls for every candidate-sample pair (parallelized with Rayon). Results are stored as packed `u64` bitsets, giving O(1) lookups during greedy, GRASP, and SA.
 
 ### 6. Simulated Annealing Refinement (`src/optimizer.rs`)
 
@@ -94,10 +94,11 @@ src/
   geometry.rs     Point, Segment, Polygon, intersection tests, R-tree wrappers
   visibility.rs   Line-of-sight computation with convex-building fix
   coverage.rs     Incremental union coverage tracking (CoverageState)
-  precompute.rs   Precomputed visibility bitsets (shadow map accelerated)
-  shadowmap.rs    1D depth buffer for fast approximate visibility pre-filtering
-  optimizer.rs    Candidate generation, greedy, GRASP, SA, restart loop
+  precompute.rs   Precomputed visibility bitsets (exact is_visible per candidate-sample pair)
+  shadowmap.rs    1D depth buffer (unused in solver pipeline; retained for unit tests)
+  optimizer.rs    Candidate generation, greedy, GRASP, SA, restart loop, cross-pollination
   scheduler.rs    Dynamic scheduler for parallel SA workers across sub-problems
+  live_viz.rs     Real-time SSE browser dashboard for solver state (--live-viz)
   io.rs           Input parsing (JSON/CSV), submission output formatting
   svg.rs          SVG rendering with edge illumination, coverage labels, sight lines
   tests.rs        70 edge-case tests covering geometry, visibility, and coverage
@@ -106,6 +107,35 @@ src/
     visualize.rs    SVG renderer for buildings and solver results
     animate.rs      HTML convergence animation with interactive playback
 ```
+
+## Quick Start: 5-Minute Search with Visualization
+
+Build and run the full solver on a large dataset with a 5-minute time budget, generating per-sub-problem SVG visualizations:
+
+```bash
+# 1. Build
+cargo build --release
+
+# 2. Generate a large synthetic dataset (500 buildings across a 2000m area)
+cargo run --release --bin gen_dataset -- \
+  --num-buildings 500 --area 2000 --output data/large.json
+
+# 3. Solve all 9 sub-problems with a 5-minute search window + SVG output
+RUST_LOG=info ./target/release/giscup-2026 \
+  --input data/large.json \
+  --output submission.txt \
+  --tau 0.3,0.5,0.7 \
+  --k 5,10,25 \
+  --spacing 5.0 \
+  --time-budget 300 \
+  --visualize-dir vis_output/ \
+  --profile
+
+# 4. Open the SVGs to inspect results (one per sub-problem)
+#    vis_output/tau0.3_k5.svg, vis_output/tau0.5_k10.svg, etc.
+```
+
+The solver runs a quick greedy+SA pass (~30s per sub-problem), then spends the remaining time running parallel SA workers that continuously improve the hardest sub-problems. Progress is printed every 60s, and `submission.txt` is updated periodically for crash safety.
 
 ## Building and Running
 
@@ -175,6 +205,7 @@ cargo test
 | `--time-budget` | `0` | Total time budget in seconds. When set, SA uses time-based restarts. 0 = disabled |
 | `--profile` | `false` | Print detailed phase timing breakdown |
 | `--visualize-dir` | *(none)* | Directory for SVG visualizations (created automatically) |
+| `--live-viz` | *(none)* | Start real-time browser dashboard on localhost (optional port, default 9876) |
 
 ## Input Format
 

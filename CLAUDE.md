@@ -29,15 +29,18 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/geometry.rs` | `Point`, `Segment`, `Polygon`, `PolygonEnvelope`; `segment_crosses_interior` |
 | `src/visibility.rs` | `is_visible` (two-phase: edge-crossing + midpoint interior check); `compute_coverage`; `compute_edge_visibility` for SVG |
 | `src/coverage.rs` | `SampledBuilding`, `CoverageState` — incremental union coverage tracking; `marginal_gain_from_table` |
-| `src/precompute.rs` | `VisibilityTable` — precomputed visibility bitsets for all candidate-building pairs (shadow map accelerated) |
-| `src/shadowmap.rs` | `ShadowMap` — 1D depth buffer for fast approximate visibility pre-filtering |
-| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing` |
+| `src/precompute.rs` | `VisibilityTable` — precomputed visibility bitsets for all candidate-building pairs (exact `is_visible` per pair) |
+| `src/shadowmap.rs` | `ShadowMap` — 1D depth buffer (unused in solver pipeline; retained for its own unit tests) |
+| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing`, `simulated_annealing_timed`, `sa_restart_loop`, `perturb_solution`, `extract_subset`, `compute_serviced_buildings` |
+| `src/scheduler.rs` | `Scheduler`, `SubProblemState` — dynamic parallel SA worker coordination across sub-problems |
+| `src/live_viz.rs` | Real-time SSE visualization dashboard (`--live-viz`); streams solver state to browser via `std::net` |
 | `src/io.rs` | JSON/CSV input parsing (with CCW normalization); submission output formatting |
 | `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
-| `src/main.rs` | CLI (`clap`), orchestration of all 9 sub-problems |
+| `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler |
 | `src/tests.rs` | 70 edge-case tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
 | `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |
+| `src/bin/animate.rs` | HTML convergence animation with interactive playback |
 
 ## Critical Correctness Invariants
 
@@ -70,15 +73,20 @@ RTree::bulk_load(PolygonEnvelope) → rtree
                    ↓
 generate_candidates(&buildings, spacing, &rtree) → candidates: Vec<Candidate>
                    ↓
-VisibilityTable::build(candidates, buildings, ...) → vis_table  (shadow map + exact)
+VisibilityTable::build(candidates, buildings, ...) → vis_table  (exact is_visible per pair)
                    ↓
-For each τ:
+Quick pass — for each τ:
   greedy_placement_with_snapshots(k_max, tau, ...) → Vec<Solution>
                    ↓
   For each k:
     [if k ≤ 25] grasp_construction × N starts + backtracking → best Solution
     [if score < 100%] simulated_annealing(solution, ..., &vis_table) → Solution
-    verification pass → verified coverage
+    verification pass → verified coverage (SA regression guard: keep better of pre-SA / SA)
+                   ↓
+[if --time-budget] Parallel improvement pass:
+  Scheduler coordinates workers → pick highest-priority sub-problem → SA restart phase
+  Cross-pollination: extract_subset from larger-k solutions → seed smaller-k sub-problems
+  Periodic file writes (every 60s) for crash safety
                    ↓
 write_submission_file(path, &results)
 ```
