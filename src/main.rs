@@ -286,7 +286,7 @@ fn main() {
                 // ── Simulated annealing ───────────────────────────────────────
                 // Skip SA when greedy already services all buildings — nothing to improve.
                 // Scale iterations and temperature for high tau (harder landscape).
-                let eff_iters = if tau >= 0.6 { args.sa_iters * 2 } else { args.sa_iters };
+                let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
                 let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
 
                 timer.start(format!("SA τ={tau} k={k}"));
