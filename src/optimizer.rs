@@ -1474,6 +1474,25 @@ pub fn sa_restart_loop(
         // Adjust temperature based on tau difficulty
         let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
 
+        // Notify viz of restart
+        if let Some(viz) = viz {
+            let k = start_solution.antennas.len();
+            viz.force_send(VizSnapshot {
+                tau, k,
+                phase: VizPhase::SARestart { restart_num: restart_count },
+                iteration: 0,
+                temperature: eff_temp,
+                score: start_solution.service_score,
+                best_score: global_best.service_score,
+                n_buildings,
+                antennas: start_solution.antennas.iter().map(|p| [p.x, p.y]).collect(),
+                coverage: vec![],  // skip coverage for restart marker (lightweight)
+                moves_total: 0, moves_accepted: 0,
+                moves_by_type: [0, 0, 0], accepted_by_type: [0, 0, 0],
+                elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
+            });
+        }
+
         // Skip SA if already perfect
         if start_solution.service_score >= n_buildings {
             if start_solution.service_score > global_best.service_score {
