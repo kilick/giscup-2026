@@ -1,2 +1,6 @@
 /target/
 .claude/
+
+# Autoresearch experiment log — must survive git reset --hard
+autoresearch/results.tsv
+autoresearch/run.log

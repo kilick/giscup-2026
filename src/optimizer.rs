@@ -16,6 +16,7 @@ use rand::prelude::*;
 use rayon::prelude::*;
 use rstar::RTree;
 use std::collections::BinaryHeap;
+use std::time::Instant;
 
 /// A candidate antenna position on a building boundary.
 #[derive(Clone, Copy, Debug)]
@@ -363,6 +364,16 @@ pub fn greedy_placement_with_snapshots_spu(
 
         if best_bg == 0 && best_fg.into_inner() < 1e-9 {
             info!("  No further gain possible, stopping early at {} antennas", antennas_placed);
+            // Emit snapshots for all remaining snapshot_ks we haven't reached yet.
+            // The current solution is already optimal (no further gain), so duplicate it.
+            while snap_iter.peek().is_some() {
+                snap_iter.next();
+                solutions.push(Solution {
+                    antennas: placed_antennas.clone(),
+                    serviced_buildings: state.serviced_ids(),
+                    service_score: state.service_score(),
+                });
+            }
             break;
         }
     }
@@ -753,11 +764,11 @@ pub fn simulated_annealing(
         let ant_idx = rng.gen_range(0..k);
 
         // Move type selection:
-        //   20% slide moves: reposition on the same building
-        //   20% targeted moves: move to a near-threshold building's perimeter
-        //   60% global moves: pick any candidate
+        //   10% slide moves: reposition on the same building
+        //   50% targeted moves: move to a near-threshold building's perimeter
+        //   40% global moves: pick any candidate
         let roll = rng.gen::<f64>();
-        let new_cand_idx = if roll < 0.2 {
+        let new_cand_idx = if roll < 0.1 {
             // Slide move
             let bld = antenna_building[ant_idx];
             let bld_cands = &cands_by_building[bld];
@@ -766,7 +777,7 @@ pub fn simulated_annealing(
             } else {
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             }
-        } else if roll < 0.4 && !near_threshold.is_empty() {
+        } else if roll < 0.6 && !near_threshold.is_empty() {
             // Targeted move: pick a near-threshold building, move to its perimeter
             let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let bld_cands = &cands_by_building[target_bld];
@@ -803,8 +814,10 @@ pub fn simulated_annealing(
         };
 
         // Compute score delta without modifying state.
+        // Track both binary (threshold crossing) and fractional (coverage improvement).
         let old_sees = &antenna_sees[ant_idx];
         let mut delta: i64 = 0;
+        let mut frac_delta: f64 = 0.0;
         for b in 0..n_buildings {
             if sampled[b].perimeter < EPS {
                 continue;
@@ -828,13 +841,22 @@ pub fn simulated_annealing(
             if !now_serviced && was_serviced {
                 delta -= 1;
             }
+            // Fractional improvement on unserviced buildings near threshold
+            if !was_serviced {
+                let cov_change = new_cov - coverage[b];
+                frac_delta += cov_change;
+            }
         }
 
         // --- Accept / reject ---
-        let accept = if delta > 0 {
+        // Use combined score: binary delta (integer) + fractional bonus (< 1.0).
+        // This lets SA prefer moves that improve partial coverage even when
+        // no threshold crossing occurs.
+        let effective_delta = delta as f64 + frac_delta * 0.5;
+        let accept = if effective_delta > 0.0 {
             true
         } else {
-            let prob = (delta as f64 / temp).exp();
+            let prob = (effective_delta / temp).exp();
             rng.gen::<f64>() < prob
         };
 
@@ -903,6 +925,531 @@ pub fn simulated_annealing(
         serviced_buildings: best_serviced,
         service_score: best_score,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Time-based SA with restarts (anytime algorithm)
+// ---------------------------------------------------------------------------
+
+/// Simulated annealing with a wall-clock deadline instead of a fixed iteration count.
+///
+/// The cooling rate is auto-calibrated: after the first 1000 iterations, the
+/// iteration rate is measured and a cooling rate is computed so that temperature
+/// reaches near-zero (`T_min = 0.001`) at the deadline.
+pub fn simulated_annealing_timed(
+    initial: Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+) -> Solution {
+    if initial.antennas.is_empty() || candidates.is_empty() {
+        return initial;
+    }
+
+    let mut rng = thread_rng();
+    let n_buildings = buildings.len();
+
+    let sampled: Vec<SampledBuilding> = buildings
+        .iter()
+        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .collect();
+
+    let k = initial.antennas.len();
+
+    let find_cand_idx = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    let mut antenna_cand_idx: Vec<usize> = initial.antennas.iter()
+        .map(|ant| find_cand_idx(ant))
+        .collect();
+
+    // Warm start: build per-antenna visibility
+    let mut antenna_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+        antenna_cand_idx.iter()
+            .map(|&ci| vt.expand(ci, n_buildings))
+            .collect()
+    } else {
+        initial.antennas.iter()
+            .map(|&ant_pos| {
+                sampled.iter().zip(buildings.iter())
+                    .map(|(sb, bld)| {
+                        sb.samples.iter()
+                            .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut vis_count: Vec<Vec<u8>> = sampled
+        .iter()
+        .map(|sb| vec![0u8; sb.samples.len()])
+        .collect();
+    for sees in &antenna_sees {
+        for (b, b_sees) in sees.iter().enumerate() {
+            for (s, &v) in b_sees.iter().enumerate() {
+                if v {
+                    vis_count[b][s] = vis_count[b][s].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut coverage: Vec<f64> = (0..n_buildings)
+        .map(|b| {
+            let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+            sampled[b].coverage(&mask)
+        })
+        .collect();
+    let mut serviced: Vec<bool> = coverage.iter().map(|&c| c >= tau).collect();
+    let mut score: usize = serviced.iter().filter(|&&s| s).count();
+
+    let mut current_antennas = initial.antennas.clone();
+    let mut best_antennas = current_antennas.clone();
+    let mut best_score = score;
+    let mut temp = initial_temp;
+
+    let mut antenna_building: Vec<usize> = antenna_cand_idx.iter()
+        .map(|&ci| candidates[ci].building_id)
+        .collect();
+
+    let mut cands_by_building: Vec<Vec<usize>> = vec![Vec::new(); buildings.len()];
+    for (ci, cand) in candidates.iter().enumerate() {
+        cands_by_building[cand.building_id].push(ci);
+    }
+
+    let mut near_threshold: Vec<usize> = Vec::new();
+    let refresh_interval = 500;
+
+    info!("SA-timed starting: initial score = {}, deadline in {:.1}s",
+        score, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+
+    // Auto-calibrate cooling rate after first 1000 iterations.
+    let t_min = 0.001;
+    let mut cooling_rate = 0.9999_f64; // initial guess, refined after calibration
+    let mut calibrated = false;
+    let calibration_start = Instant::now();
+    let mut iter: u64 = 0;
+
+    loop {
+        // Check deadline every 100 iterations to avoid syscall overhead
+        if iter % 100 == 0 && iter > 0 {
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+
+        // Calibrate cooling rate after 1000 iterations
+        if iter == 1000 && !calibrated {
+            calibrated = true;
+            let elapsed = calibration_start.elapsed().as_secs_f64();
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+            if elapsed > 0.0 && remaining > 0.0 {
+                let iters_per_sec = 1000.0 / elapsed;
+                let estimated_remaining_iters = (iters_per_sec * remaining) as f64;
+                if estimated_remaining_iters > 1.0 {
+                    cooling_rate = (t_min / temp).powf(1.0 / estimated_remaining_iters);
+                    info!("  SA calibrated: {:.0} iters/sec, ~{:.0} remaining iters, cooling={:.8}",
+                        iters_per_sec, estimated_remaining_iters, cooling_rate);
+                }
+            }
+        }
+
+        // Refresh near-threshold building list periodically
+        if iter % refresh_interval as u64 == 0 {
+            near_threshold.clear();
+            for b in 0..n_buildings {
+                if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
+                    near_threshold.push(b);
+                }
+            }
+        }
+
+        let ant_idx = rng.gen_range(0..k);
+
+        // Move type selection (same as original SA)
+        let roll = rng.gen::<f64>();
+        let new_cand_idx = if roll < 0.1 {
+            let bld = antenna_building[ant_idx];
+            let bld_cands = &cands_by_building[bld];
+            if bld_cands.is_empty() {
+                rng.gen_range(0..candidates.len())
+            } else {
+                bld_cands[rng.gen_range(0..bld_cands.len())]
+            }
+        } else if roll < 0.6 && !near_threshold.is_empty() {
+            let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+            let bld_cands = &cands_by_building[target_bld];
+            if bld_cands.is_empty() {
+                rng.gen_range(0..candidates.len())
+            } else {
+                bld_cands[rng.gen_range(0..bld_cands.len())]
+            }
+        } else {
+            rng.gen_range(0..candidates.len())
+        };
+
+        let new_pos = candidates[new_cand_idx].position;
+        let old_pos = current_antennas[ant_idx];
+        if (new_pos.x - old_pos.x).abs() < EPS && (new_pos.y - old_pos.y).abs() < EPS {
+            temp *= cooling_rate;
+            iter += 1;
+            continue;
+        }
+
+        // Evaluate: compute visibility of new position
+        let new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+            vt.expand(new_cand_idx, n_buildings)
+        } else {
+            sampled.iter().zip(buildings.iter())
+                .map(|(sb, bld)| {
+                    sb.samples.iter()
+                        .map(|&(pt, _)| is_visible(new_pos, pt, bld.id, buildings, rtree))
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Compute score delta
+        let old_sees = &antenna_sees[ant_idx];
+        let mut delta: i64 = 0;
+        let mut frac_delta: f64 = 0.0;
+        for b in 0..n_buildings {
+            if sampled[b].perimeter < EPS {
+                continue;
+            }
+            let was_serviced = serviced[b];
+            let mut new_vis_len = 0.0f64;
+            for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                let count = vis_count[b][s];
+                let loses = old_sees[b][s] as u8;
+                let gains = new_sees[b][s] as u8;
+                let new_count = count.saturating_sub(loses) + gains;
+                if new_count > 0 {
+                    new_vis_len += w;
+                }
+            }
+            let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+            let now_serviced = new_cov >= tau;
+            if now_serviced && !was_serviced {
+                delta += 1;
+            }
+            if !now_serviced && was_serviced {
+                delta -= 1;
+            }
+            if !was_serviced {
+                let cov_change = new_cov - coverage[b];
+                frac_delta += cov_change;
+            }
+        }
+
+        // Accept / reject
+        let effective_delta = delta as f64 + frac_delta * 0.5;
+        let accept = if effective_delta > 0.0 {
+            true
+        } else {
+            let prob = (effective_delta / temp).exp();
+            rng.gen::<f64>() < prob
+        };
+
+        if accept {
+            for b in 0..n_buildings {
+                if sampled[b].perimeter < EPS {
+                    continue;
+                }
+                let mut changed = false;
+                for s in 0..sampled[b].samples.len() {
+                    let o = antenna_sees[ant_idx][b][s];
+                    let n = new_sees[b][s];
+                    if o != n {
+                        if o {
+                            vis_count[b][s] -= 1;
+                        } else {
+                            vis_count[b][s] += 1;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                    let new_cov = sampled[b].coverage(&mask);
+                    let was = serviced[b];
+                    let now = new_cov >= tau;
+                    coverage[b] = new_cov;
+                    serviced[b] = now;
+                    if now && !was {
+                        score += 1;
+                    }
+                    if !now && was {
+                        score -= 1;
+                    }
+                }
+            }
+            antenna_sees[ant_idx] = new_sees;
+            current_antennas[ant_idx] = new_pos;
+            antenna_cand_idx[ant_idx] = new_cand_idx;
+            antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
+
+            if score > best_score {
+                best_score = score;
+                best_antennas = current_antennas.clone();
+                info!("  SA-timed iter {}: new best score = {}", iter, best_score);
+            }
+        }
+
+        temp *= cooling_rate;
+        iter += 1;
+
+        if iter % 10000 == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+            info!(
+                "  SA-timed iter {}: current = {}, best = {}, temp = {:.4}, remaining = {:.1}s",
+                iter, score, best_score, temp, remaining
+            );
+        }
+    }
+
+    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree);
+    info!("SA-timed complete: {} iters, best score = {}", iter, best_score);
+
+    Solution {
+        antennas: best_antennas,
+        serviced_buildings: best_serviced,
+        service_score: best_score,
+    }
+}
+
+/// Perturb a solution by randomly replacing a fraction of antennas with fresh
+/// GRASP-style picks. This provides diverse starting points near a known-good region.
+pub fn perturb_solution(
+    solution: &Solution,
+    fraction: f64,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
+    vis_table: Option<&VisibilityTable>,
+    rng: &mut impl Rng,
+) -> Solution {
+    let k = solution.antennas.len();
+    let n_remove = ((k as f64 * fraction).round() as usize).max(1).min(k);
+
+    // Pick which antenna indices to remove
+    let mut indices: Vec<usize> = (0..k).collect();
+    indices.shuffle(rng);
+    let remove_set: std::collections::HashSet<usize> =
+        indices[..n_remove].iter().copied().collect();
+
+    // Build coverage state from the antennas we keep
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+    let mut kept_antennas: Vec<Point> = Vec::with_capacity(k);
+
+    let find_cand = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    for (i, &ant) in solution.antennas.iter().enumerate() {
+        if !remove_set.contains(&i) {
+            kept_antennas.push(ant);
+            if let Some(vt) = vis_table {
+                state.place_antenna_from_table(find_cand(&ant), tau, vt);
+            } else {
+                state.place_antenna_ranged(ant, tau, None);
+            }
+        }
+    }
+
+    // Fill removed slots with GRASP-style picks (RCL with alpha=0.3)
+    let alpha = 0.3;
+    for _ in 0..n_remove {
+        let gains: Vec<(usize, OrderedFloat<f64>, usize)> = if let Some(vt) = vis_table {
+            candidates.par_iter().enumerate()
+                .map(|(ci, _)| {
+                    let (bg, fg) = state.marginal_gain_from_table(ci, tau, vt);
+                    (bg, fg, ci)
+                })
+                .collect()
+        } else {
+            candidates.par_iter().enumerate()
+                .map(|(ci, cand)| {
+                    let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, None);
+                    (bg, fg, ci)
+                })
+                .collect()
+        };
+
+        let best = gains.iter().max().copied();
+        let (best_bg, best_fg, _) = match best {
+            Some(b) => b,
+            None => break,
+        };
+
+        if best_bg == 0 && best_fg.into_inner() < 1e-9 {
+            // No improvement, just pick a random candidate
+            let ci = rng.gen_range(0..candidates.len());
+            kept_antennas.push(candidates[ci].position);
+            if let Some(vt) = vis_table {
+                state.place_antenna_from_table(ci, tau, vt);
+            } else {
+                state.place_antenna_ranged(candidates[ci].position, tau, None);
+            }
+            continue;
+        }
+
+        let threshold_bg = ((1.0 - alpha) * best_bg as f64) as usize;
+        let threshold_fg = OrderedFloat(best_fg.into_inner() * (1.0 - alpha));
+        let rcl: Vec<usize> = gains.iter()
+            .filter(|&&(bg, fg, _)| (bg, fg) >= (threshold_bg, threshold_fg))
+            .map(|&(_, _, ci)| ci)
+            .collect();
+
+        let chosen_ci = if rcl.is_empty() {
+            rng.gen_range(0..candidates.len())
+        } else {
+            rcl[rng.gen_range(0..rcl.len())]
+        };
+
+        kept_antennas.push(candidates[chosen_ci].position);
+        if let Some(vt) = vis_table {
+            state.place_antenna_from_table(chosen_ci, tau, vt);
+        } else {
+            state.place_antenna_ranged(candidates[chosen_ci].position, tau, None);
+        }
+    }
+
+    Solution {
+        antennas: kept_antennas,
+        serviced_buildings: state.serviced_ids(),
+        service_score: state.service_score(),
+    }
+}
+
+/// SA restart loop: orchestrates multiple SA phases until a deadline.
+///
+/// This is the core anytime algorithm. It runs SA in phases, restarting with
+/// either a perturbed best solution (60%) or a fresh GRASP construction (40%).
+/// More time = more restarts = better solutions.
+pub fn sa_restart_loop(
+    initial: Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+) -> Solution {
+    let mut rng = thread_rng();
+    let mut global_best = initial.clone();
+    let n_buildings = buildings.len();
+    let mut restart_count = 0u32;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now).as_secs_f64();
+
+        // Minimum phase duration: 10 seconds. Phase = min(remaining/4, 60s).
+        if remaining < 5.0 {
+            break; // not enough time for a meaningful phase
+        }
+        let phase_duration_secs = remaining.min(60.0).min(remaining / 4.0).max(10.0);
+        let phase_deadline = now + std::time::Duration::from_secs_f64(phase_duration_secs);
+        // Don't exceed overall deadline
+        let phase_deadline = if phase_deadline > deadline { deadline } else { phase_deadline };
+
+        // Choose starting solution for this phase
+        let start_solution = if restart_count == 0 {
+            // First phase: use the initial (greedy) solution directly
+            initial.clone()
+        } else {
+            let roll: f64 = rng.gen();
+            if roll < 0.6 {
+                // Perturbed best: replace 10-20% of antennas
+                let frac = 0.1 + rng.gen::<f64>() * 0.1; // uniform [0.1, 0.2)
+                info!("  Restart {}: perturbed best (removing {:.0}% of {} antennas)",
+                    restart_count, frac * 100.0, global_best.antennas.len());
+                perturb_solution(
+                    &global_best, frac, tau, buildings, candidates, rtree,
+                    samples_per_unit, vis_table, &mut rng,
+                )
+            } else {
+                // Fresh GRASP construction
+                info!("  Restart {}: fresh GRASP construction", restart_count);
+                grasp_construction(
+                    global_best.antennas.len(), tau, buildings, candidates, rtree,
+                    samples_per_unit, 0.3, &mut rng, vis_table,
+                )
+            }
+        };
+
+        // Adjust temperature based on tau difficulty
+        let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
+
+        // Skip SA if already perfect
+        if start_solution.service_score >= n_buildings {
+            if start_solution.service_score > global_best.service_score {
+                global_best = start_solution;
+            }
+            info!("  All {} buildings serviced — no further improvement possible", n_buildings);
+            break;
+        }
+
+        let phase_result = simulated_annealing_timed(
+            start_solution,
+            tau,
+            buildings,
+            candidates,
+            rtree,
+            phase_deadline,
+            eff_temp,
+            vis_table,
+        );
+
+        if phase_result.service_score > global_best.service_score {
+            info!("  Restart {} improved: {} → {} (+{})",
+                restart_count, global_best.service_score, phase_result.service_score,
+                phase_result.service_score - global_best.service_score);
+            global_best = phase_result;
+        } else {
+            info!("  Restart {} no improvement (phase best = {}, global best = {})",
+                restart_count, phase_result.service_score, global_best.service_score);
+        }
+
+        restart_count += 1;
+
+        // Early exit if we've reached perfect score
+        if global_best.service_score >= n_buildings {
+            info!("  All {} buildings serviced after {} restarts", n_buildings, restart_count);
+            break;
+        }
+    }
+
+    info!("SA restart loop complete: {} restarts, best score = {}/{}",
+        restart_count, global_best.service_score, n_buildings);
+    global_best
 }
 
 /// Evaluate the service score for a set of antennas using proper union coverage.

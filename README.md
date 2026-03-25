@@ -66,24 +66,45 @@ Classic greedy maximization of a submodular function:
 
 **Approximation guarantee:** Greedy on a monotone submodular function achieves at least (1 − 1/e) ≈ 63% of optimal.
 
-### 5. Simulated Annealing Refinement (`src/optimizer.rs`)
+### 5. Precomputed Visibility Table (`src/precompute.rs`)
 
-Optional local search starting from the greedy solution. Each iteration randomly moves one antenna to a new candidate position. Improvements are always accepted; worsenings are accepted with probability e^(Δ/T) where T decays geometrically.
+Before solving any sub-problem, we precompute visibility between every candidate antenna position and every building sample point. A shadow map (`src/shadowmap.rs`) — a 1D depth buffer per candidate — quickly filters out occluded samples, and exact geometric verification confirms the remainder. Results are stored as packed `u64` bitsets, giving O(1) lookups during greedy, GRASP, and SA.
+
+### 6. Simulated Annealing Refinement (`src/optimizer.rs`)
+
+Enabled by default. Three move types per iteration:
+- 10% slide: reposition on the same building's perimeter
+- 50% targeted: move to a near-threshold building's perimeter (coverage in [τ-0.2, τ))
+- 40% global: pick any candidate position
+
+Warm-started from greedy/GRASP. 300K iterations base (scaled 3x for τ ≥ 0.6). Uses precomputed visibility table for O(1) lookups.
+
+**Time-based mode** (`--time-budget`): SA runs as a restart loop — each phase runs until a per-phase deadline, then the solver perturbs the best solution (60%) or constructs a fresh GRASP start (40%) and runs another phase. More time = more restarts = better solutions.
+
+### 7. Dynamic Scheduler (`src/scheduler.rs`)
+
+When `--time-budget` is set, a scheduler coordinates parallel SA workers across all 9 sub-problems. After greedy produces baseline solutions, workers grab the highest-priority sub-problem (based on score gap, τ difficulty, and staleness) and run SA restart phases until the global deadline.
 
 ## Project Structure
 
 ```
 src/
   main.rs         CLI, orchestration, solves all 9 sub-problems
+  lib.rs          Library crate re-exports for benchmarks and integration tests
   geometry.rs     Point, Segment, Polygon, intersection tests, R-tree wrappers
   visibility.rs   Line-of-sight computation with convex-building fix
   coverage.rs     Incremental union coverage tracking (CoverageState)
-  optimizer.rs    Candidate generation, greedy placement, simulated annealing
+  precompute.rs   Precomputed visibility bitsets (shadow map accelerated)
+  shadowmap.rs    1D depth buffer for fast approximate visibility pre-filtering
+  optimizer.rs    Candidate generation, greedy, GRASP, SA, restart loop
+  scheduler.rs    Dynamic scheduler for parallel SA workers across sub-problems
   io.rs           Input parsing (JSON/CSV), submission output formatting
-  tests.rs        38 edge-case tests covering geometry, visibility, and coverage
+  svg.rs          SVG rendering with edge illumination, coverage labels, sight lines
+  tests.rs        70 edge-case tests covering geometry, visibility, and coverage
   bin/
     gen_dataset.rs  Synthetic dataset generator (reproducible, SAT collision detection)
     visualize.rs    SVG renderer for buildings and solver results
+    animate.rs      HTML convergence animation with interactive playback
 ```
 
 ## Building and Running
@@ -106,17 +127,15 @@ RUST_LOG=info ./target/release/giscup-2026 \
   --k 50,100,200 \
   --spacing 5.0
 
-# With simulated annealing refinement
+# With time-based SA restarts (anytime algorithm — more time = better)
 RUST_LOG=info ./target/release/giscup-2026 \
   --input data/test.json \
   --output submission.txt \
   --tau 0.3,0.5,0.7 \
   --k 50,100,200 \
   --spacing 5.0 \
-  --anneal \
-  --sa-iters 50000 \
-  --sa-temp 5.0 \
-  --sa-cooling 0.9995
+  --time-budget 3600 \
+  --profile
 
 # Visualize dataset and results
 cargo run --release --bin visualize -- \
@@ -128,6 +147,12 @@ cargo run --release --bin visualize -- \
   --submission submission.txt \
   --tau 0.3 --k 50 \
   --output data/result_tau0.3_k50.svg
+
+# Generate convergence animation (interactive HTML)
+cargo run --release --bin animate -- \
+  --input data/test.json \
+  --output animation.html \
+  --tau 0.5 --k 100 --spacing 5.0 --step 5
 
 # Run tests
 cargo test
@@ -142,10 +167,14 @@ cargo test
 | `-t, --tau` | *(required)* | Visibility threshold(s), comma-separated (e.g. `0.3,0.5,0.7`) |
 | `-k, --k` | *(required)* | Number of antennas, comma-separated (e.g. `50,100,200`) |
 | `--spacing` | `5.0` | Candidate sampling interval (meters). Smaller = more candidates, slower, better |
-| `--anneal` | off | Enable simulated annealing refinement |
-| `--sa-iters` | `10000` | SA iteration count |
-| `--sa-temp` | `5.0` | SA initial temperature |
-| `--sa-cooling` | `0.9995` | SA cooling rate per iteration |
+| `--greedy-spu` | `3.0` | Coverage samples per unit length for greedy ranking |
+| `--anneal` | `true` | Enable simulated annealing refinement |
+| `--sa-iters` | `300000` | SA iteration count (scaled 3x for τ ≥ 0.6) |
+| `--sa-temp` | `5.0` | SA initial temperature (scaled 2x for τ ≥ 0.6) |
+| `--sa-cooling` | `0.9999` | SA cooling rate (used only when `--time-budget` is not set) |
+| `--time-budget` | `0` | Total time budget in seconds. When set, SA uses time-based restarts. 0 = disabled |
+| `--profile` | `false` | Print detailed phase timing breakdown |
+| `--visualize-dir` | *(none)* | Directory for SVG visualizations (created automatically) |
 
 ## Input Format
 
