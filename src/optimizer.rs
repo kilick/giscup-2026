@@ -643,6 +643,7 @@ pub fn simulated_annealing(
     initial_temp: f64,
     cooling_rate: f64,
     vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -651,10 +652,10 @@ pub fn simulated_annealing(
     let mut rng = thread_rng();
     let n_buildings = buildings.len();
 
-    // --- Build sampled buildings (same density as CoverageState) ---
+    // --- Build sampled buildings (must match vis_table SPU for consistency) ---
     let sampled: Vec<SampledBuilding> = buildings
         .iter()
-        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
         .collect();
 
     // --- Map antenna positions to candidate indices ---
@@ -917,7 +918,7 @@ pub fn simulated_annealing(
     }
 
     // Recompute serviced building IDs for the best antenna set.
-    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree);
+    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree, samples_per_unit);
     info!("SA complete: best score = {}", best_score);
 
     Solution {
@@ -945,6 +946,7 @@ pub fn simulated_annealing_timed(
     deadline: Instant,
     initial_temp: f64,
     vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -955,7 +957,7 @@ pub fn simulated_annealing_timed(
 
     let sampled: Vec<SampledBuilding> = buildings
         .iter()
-        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
         .collect();
 
     let k = initial.antennas.len();
@@ -1221,7 +1223,7 @@ pub fn simulated_annealing_timed(
         }
     }
 
-    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree);
+    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree, samples_per_unit);
     info!("SA-timed complete: {} iters, best score = {}", iter, best_score);
 
     Solution {
@@ -1426,6 +1428,7 @@ pub fn sa_restart_loop(
             phase_deadline,
             eff_temp,
             vis_table,
+            samples_per_unit,
         );
 
         if phase_result.service_score > global_best.service_score {
@@ -1470,6 +1473,7 @@ pub fn extract_subset(
     candidates: &[Candidate],
     rtree: &RTree<PolygonEnvelope>,
     vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
 ) -> Solution {
     let k = solution.antennas.len();
     if target_k >= k {
@@ -1479,7 +1483,7 @@ pub fn extract_subset(
     let n_buildings = buildings.len();
     let sampled: Vec<SampledBuilding> = buildings
         .iter()
-        .map(|b| SampledBuilding::from_polygon(b, 2.0))
+        .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
         .collect();
 
     // Find candidate indices for each antenna
@@ -1604,7 +1608,7 @@ pub fn extract_subset(
         .map(|i| solution.antennas[i])
         .collect();
 
-    let serviced = compute_serviced_buildings(&remaining_antennas, tau, buildings, rtree);
+    let serviced = compute_serviced_buildings(&remaining_antennas, tau, buildings, rtree, samples_per_unit);
     let score = serviced.len();
 
     Solution {
@@ -1622,8 +1626,9 @@ pub fn evaluate_service_score(
     tau: f64,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
 ) -> usize {
-    let mut state = CoverageState::new(buildings, rtree, 2.0);
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     for &ant in antennas {
         state.place_antenna(ant, tau);
     }
@@ -1636,8 +1641,9 @@ pub fn compute_serviced_buildings(
     tau: f64,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
 ) -> Vec<usize> {
-    let mut state = CoverageState::new(buildings, rtree, 2.0);
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     for &ant in antennas {
         state.place_antenna(ant, tau);
     }
@@ -1732,6 +1738,7 @@ mod tests {
             10.0,
             0.99,
             None,  // no precomputed table in test
+            2.0,   // samples_per_unit (default for tests)
         );
 
         assert!(
