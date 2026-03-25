@@ -14,11 +14,16 @@ Input (buildings JSON)
   ├─ Generate candidate antenna positions on building perimeters
   ├─ Precompute visibility table (shadow map + exact verification)
   │
-  ├─ For each (τ, k):
+  ├─ Quick pass — for each (τ, k):
   │   ├─ Greedy placement (lazy eval, hybrid marginal gain)
   │   ├─ GRASP multi-start + backtracking (for k ≤ 25)
   │   ├─ Simulated annealing (warm-start, targeted moves)
   │   └─ Verification pass (adaptive binary-search coverage)
+  │
+  ├─ [if --time-budget] Dynamic scheduler:
+  │   ├─ Parallel SA workers grab highest-priority sub-problem
+  │   ├─ SA restart loop (perturbed best 60% / fresh GRASP 40%)
+  │   └─ Repeat until global deadline
   │
   └─ Output submission
 ```
@@ -48,11 +53,19 @@ At low k, every antenna placement is critical. GRASP (Greedy Randomized Adaptive
 **3. Simulated annealing** — O(iterations × buildings × samples)
 
 SA refines the best solution by randomly repositioning antennas. Three move types:
-- 60% global: move to any candidate position
-- 20% slide: move along same building's perimeter
-- 20% targeted: move to a near-threshold building's perimeter (coverage ∈ [τ-0.2, τ))
+- 10% slide: reposition on same building's perimeter
+- 50% targeted: move to a near-threshold building's perimeter (coverage ∈ [τ-0.2, τ))
+- 40% global: move to any candidate position
 
-Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) lookups instead of geometric queries. 100K-200K iterations.
+Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) lookups instead of geometric queries. 300K iterations base (scaled 3x for τ ≥ 0.6).
+
+**4. SA restart loop** (`sa_restart_loop`) — anytime algorithm
+
+When `--time-budget` is set, SA runs as a restart loop. Each phase runs time-based SA (`simulated_annealing_timed`) until a phase deadline. Between phases, the solver starts from either a perturbed best solution (60% of restarts, removing 20-50% of antennas and re-placing via GRASP) or a fresh GRASP construction (40%). More time = more restarts = better solutions.
+
+**5. Dynamic scheduler** — parallel SA across sub-problems
+
+The `Scheduler` coordinates workers across all 9 sub-problems. After greedy produces baselines, workers repeatedly pick the highest-priority sub-problem (based on score gap × τ difficulty weight × staleness discount) and run one SA restart phase. This ensures compute time goes where it helps most.
 
 ### Quality results (synthetic benchmarks, k=5,10,25)
 
@@ -74,11 +87,13 @@ SA typically doubles the greedy score for τ=0.7. The hardest sub-problems are h
 | Parse + R-tree | <0.1s | serde + rstar bulk load |
 | Generate candidates | <0.1s | ~10K candidates at spacing=5.0 |
 | Precompute visibility table | **2.4s** | Shadow map pre-filter + exact verification, parallel (Rayon) |
-| Greedy (all τ) | 30s | Lazy eval, range-limited, tau-aware early termination |
+| Greedy (all τ) | <30s | Lazy eval, range-limited, tau-aware early termination |
 | GRASP + backtracking (per k≤25) | 5-10s | Uses precomputed table, 10-20 randomized starts |
-| SA (per sub-problem) | 35-70s | 200K iterations with precomputed table lookups |
+| SA (per sub-problem) | 35-70s | 300K iters with precomputed table O(1) lookups |
 | Verification | <1s | Adaptive binary-search coverage per building |
-| **Total (9 sub-problems)** | **~3-5 min** | |
+| **Total (9 sub-problems)** | **~3-5 min** | Fixed-iteration mode |
+
+With `--time-budget`, total runtime is exactly the budget. The SA restart loop fills remaining time with progressively diminishing-return restarts.
 
 ### Scaling
 
@@ -102,6 +117,8 @@ Well within the 24-hour competition window for any realistic dataset size.
 | Precomputed visibility table | **43x** on SA (45 min → 62s) | #25 |
 | Shadow map pre-filter | 2x on precompute | #30 |
 | Skip SA at 100% score | Eliminates unnecessary SA runs | #22 |
+| Time-based SA restarts | Anytime algorithm, fills available time | — |
+| Dynamic scheduler | Prioritizes highest-gap sub-problems | — |
 
 ### Visibility computation
 

@@ -95,6 +95,7 @@ write_submission_file(path, &results)
 - **`PLAN.md`** — current status, completed work, remaining items, competition timeline.
 - **`SOLUTION.md`** — analysis of solution quality and latency. **Must be kept up to date** when algorithms, optimizations, or benchmark results change. Covers: architecture, theoretical bounds, quality results tables, latency breakdown, optimization impact, correctness guarantees.
 - When completing work that affects performance or solution quality, update both `PLAN.md` and `SOLUTION.md`.
+- **`README.md`** — explanation of repo, approach, how to run. **Must be kept up to date** when we commit new code to master branch.
 
 ## Branch / PR Workflow
 

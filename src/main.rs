@@ -9,6 +9,7 @@ mod geometry;
 mod io;
 mod optimizer;
 mod precompute;
+mod scheduler;
 mod shadowmap;
 mod svg;
 mod visibility;
@@ -20,9 +21,11 @@ use crate::geometry::PolygonEnvelope;
 use crate::io::SubProblemResult;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
-    greedy_placement_with_snapshots_spu, simulated_annealing,
+    greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
+    simulated_annealing_timed, perturb_solution,
 };
 use crate::precompute::VisibilityTable;
+use crate::scheduler::{Scheduler, SubProblemState};
 use crate::svg::{render_svg, render_svg_with_coverage, SvgColors};
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
@@ -30,6 +33,7 @@ use log::info;
 use rstar::RTree;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -78,9 +82,16 @@ struct Args {
     #[arg(long, default_value = "5.0")]
     sa_temp: f64,
 
-    /// SA cooling rate.
+    /// SA cooling rate (used only when --time-budget is not set).
     #[arg(long, default_value = "0.9999")]
     sa_cooling: f64,
+
+    /// Total time budget in seconds for the entire solve.
+    /// When set, SA uses time-based restarts instead of fixed iterations.
+    /// More time = more restarts = better solutions (anytime algorithm).
+    /// Default: 0 (disabled — uses --sa-iters instead).
+    #[arg(long, default_value = "0")]
+    time_budget: u64,
 
     /// Print a detailed phase timing breakdown at the end.
     #[arg(long, default_value = "false")]
@@ -180,7 +191,8 @@ fn main() {
     let candidates = generate_candidates(&buildings, args.spacing, &rtree);
 
     // ── Precompute visibility table (tau-independent) ─────────────────────
-    let vis_table: Option<VisibilityTable> = if args.anneal {
+    // Wrapped in Arc so it can be shared with parallel worker threads.
+    let vis_table: Option<Arc<VisibilityTable>> = if args.anneal {
         timer.start("Precompute visibility table");
         // Compute bounding box diagonal for max_range
         let max_range: Option<f64> = if buildings.len() >= 50 {
@@ -203,9 +215,19 @@ fn main() {
         let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
             .map(|b| SampledBuilding::from_polygon(b, 2.0))
             .collect();
-        Some(VisibilityTable::build(
+        Some(Arc::new(VisibilityTable::build(
             &candidates, &buildings, &sampled_for_table, &rtree, max_range,
-        ))
+        )))
+    } else {
+        None
+    };
+
+    // ── Time budget computation ─────────────────────────────────────────────
+    // When --time-budget is set, compute a global deadline and per-sub-problem
+    // SA time budget. Reserves 10% for greedy/GRASP/verification overhead.
+    let use_time_budget = args.time_budget > 0;
+    let global_deadline: Option<Instant> = if use_time_budget {
+        Some(total_start + Duration::from_secs(args.time_budget))
     } else {
         None
     };
@@ -260,13 +282,13 @@ fn main() {
                     let mut candidate_sol = grasp_construction(
                         k, tau, &buildings, &candidates, &rtree,
                         args.greedy_spu, alpha, &mut rng,
-                        vis_table.as_ref(),
+                        vis_table.as_deref(),
                     );
 
                     // Backtracking refinement
                     backtracking_refinement(
                         &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        args.greedy_spu, vis_table.as_ref(),
+                        args.greedy_spu, vis_table.as_deref(),
                     );
 
                     if candidate_sol.service_score > solution.service_score {
@@ -285,24 +307,49 @@ fn main() {
             if args.anneal && solution.service_score < buildings.len() {
                 // ── Simulated annealing ───────────────────────────────────────
                 // Skip SA when greedy already services all buildings — nothing to improve.
-                // Scale iterations and temperature for high tau (harder landscape).
-                let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
-                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
-
                 timer.start(format!("SA τ={tau} k={k}"));
                 let sa_start = Instant::now();
-                info!("Running simulated annealing for τ={tau}, k={k} (iters={eff_iters}, temp={eff_temp:.1})...");
-                solution = simulated_annealing(
-                    solution,
-                    tau,
-                    &buildings,
-                    &candidates,
-                    &rtree,
-                    eff_iters,
-                    eff_temp,
-                    args.sa_cooling,
-                    vis_table.as_ref(),
-                );
+
+                if use_time_budget {
+                    // Quick-pass SA: one short SA phase to establish a baseline.
+                    // Reserve most time for the parallel improvement phase.
+                    // Quick pass gets ~20% of total budget divided among sub-problems.
+                    let total_sub = tau_values.len() * k_values.len();
+                    let quick_budget = args.time_budget as f64 * 0.2 / total_sub as f64;
+                    let sub_budget_secs = quick_budget.max(5.0);
+                    let sub_deadline = Instant::now() + Duration::from_secs_f64(sub_budget_secs);
+                    let sub_deadline = std::cmp::min(sub_deadline, global_deadline.unwrap());
+                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+
+                    info!("Quick-pass SA for τ={tau}, k={k} (budget={sub_budget_secs:.0}s, temp={eff_temp:.1})...");
+                    solution = simulated_annealing_timed(
+                        solution,
+                        tau,
+                        &buildings,
+                        &candidates,
+                        &rtree,
+                        sub_deadline,
+                        eff_temp,
+                        vis_table.as_deref(),
+                    );
+                } else {
+                    // Fixed-iteration SA (legacy mode)
+                    let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
+                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+                    info!("Running simulated annealing for τ={tau}, k={k} (iters={eff_iters}, temp={eff_temp:.1})...");
+                    solution = simulated_annealing(
+                        solution,
+                        tau,
+                        &buildings,
+                        &candidates,
+                        &rtree,
+                        eff_iters,
+                        eff_temp,
+                        args.sa_cooling,
+                        vis_table.as_deref(),
+                    );
+                }
+
                 sa_elapsed = sa_start.elapsed();
                 info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());
             } else {
@@ -404,12 +451,212 @@ fn main() {
             }
 
             results.push(result);
+
+            // Periodic write: save partial results after each sub-problem so a
+            // valid submission always exists on disk, even if the process crashes.
+            if use_time_budget {
+                io::write_submission_file(&args.output, &results)
+                    .expect("Failed to write partial output");
+                info!("  Wrote partial submission ({}/{} sub-problems) to {:?}",
+                    results.len(), tau_values.len() * k_values.len(), args.output);
+            }
         }
     }
 
-    // ── Write submission ─────────────────────────────────────────────────────
+    // ── Parallel improvement pass ────────────────────────────────────────────
+    // When time-budget is active and time remains, spawn worker threads that
+    // run SA restarts on the sub-problems with the most room for improvement.
+    if use_time_budget {
+        let global_dl = global_deadline.unwrap();
+        let remaining = global_dl.saturating_duration_since(Instant::now()).as_secs_f64();
+
+        if remaining > 15.0 {
+            timer.start("Parallel improvement");
+            info!("=== Parallel improvement phase: {:.0}s remaining ===", remaining);
+
+            // Build the scheduler with results from the quick pass
+            let sched = Arc::new(Scheduler::new(global_dl));
+            // We need to reconstruct Solution objects from results + phase_scores.
+            // The quick-pass results are stored in `results` and `phase_scores`.
+            for (i, result) in results.iter().enumerate() {
+                let (_, greedy_score, verified_score, _, _) = &phase_scores[i];
+                // Reconstruct a Solution from the result. The serviced_buildings
+                // need internal indices, not original IDs.
+                let serviced_internal: Vec<usize> = (0..n)
+                    .filter(|&bid| {
+                        let orig_id = &original_ids[bid];
+                        result.serviced_building_ids.contains(orig_id)
+                    })
+                    .collect();
+                let solution = crate::optimizer::Solution {
+                    antennas: result.antennas.clone(),
+                    serviced_buildings: serviced_internal.clone(),
+                    service_score: *verified_score,
+                };
+                sched.add_sub_problem(SubProblemState {
+                    tau: result.tau,
+                    k: result.k,
+                    best_solution: solution,
+                    best_score: *verified_score,
+                    n_buildings: n,
+                    restarts_since_improvement: 0,
+                    total_restarts: 0,
+                    original_ids: original_ids.clone(),
+                    verified_score: *verified_score,
+                    greedy_score: *greedy_score,
+                });
+            }
+
+            // Wrap shared data in Arc for thread-safe access
+            let buildings_arc = Arc::new(buildings.clone());
+            let candidates_arc = Arc::new(candidates.clone());
+            let rtree_arc = Arc::new(rtree.clone());
+            let vis_table_arc: &Option<Arc<VisibilityTable>> = &vis_table;
+
+            let n_workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(4);
+            info!("  Spawning {} worker threads", n_workers);
+
+            let output_path = Arc::new(args.output.clone());
+
+            let mut handles = Vec::new();
+            for worker_id in 0..n_workers {
+                let sched = Arc::clone(&sched);
+                let bldgs = Arc::clone(&buildings_arc);
+                let cands = Arc::clone(&candidates_arc);
+                let rt = Arc::clone(&rtree_arc);
+                let vt = vis_table_arc.as_ref().map(|v| Arc::clone(v));
+                let sa_temp = args.sa_temp;
+                let greedy_spu = args.greedy_spu;
+                let output = Arc::clone(&output_path);
+
+                handles.push(std::thread::spawn(move || {
+                    let mut rng = rand::thread_rng();
+                    let mut phases_run = 0u32;
+
+                    loop {
+                        let (idx, solution, tau, k) = match sched.pick_next() {
+                            Some(x) => x,
+                            None => break,
+                        };
+                        let phase_deadline = sched.phase_deadline();
+
+                        // Choose restart strategy: perturb-best (60%) or fresh GRASP (40%)
+                        let start_solution = if phases_run == 0 {
+                            // First phase for this worker: use the existing best directly
+                            solution
+                        } else {
+                            use rand::Rng;
+                            let roll: f64 = rng.gen();
+                            if roll < 0.6 {
+                                let frac = 0.1 + rng.gen::<f64>() * 0.1;
+                                perturb_solution(
+                                    &solution, frac, tau, &bldgs, &cands, &rt,
+                                    greedy_spu, vt.as_deref(), &mut rng,
+                                )
+                            } else {
+                                grasp_construction(
+                                    k, tau, &bldgs, &cands, &rt,
+                                    greedy_spu, 0.3, &mut rng, vt.as_deref(),
+                                )
+                            }
+                        };
+
+                        // Skip if already perfect
+                        if start_solution.service_score >= bldgs.len() {
+                            sched.report(idx, start_solution);
+                            continue;
+                        }
+
+                        let eff_temp = if tau >= 0.6 { sa_temp * 2.0 } else { sa_temp };
+                        let result = simulated_annealing_timed(
+                            start_solution,
+                            tau,
+                            &bldgs,
+                            &cands,
+                            &rt,
+                            phase_deadline,
+                            eff_temp,
+                            vt.as_deref(),
+                        );
+
+                        sched.report(idx, result);
+                        phases_run += 1;
+
+                        // Periodic file write (only worker 0 to avoid contention)
+                        if worker_id == 0 && phases_run % 2 == 0 {
+                            let results = sched.collect_results();
+                            if let Err(e) = io::write_submission_file(&output, &results) {
+                                info!("  Warning: failed to write periodic output: {}", e);
+                            }
+                        }
+                    }
+
+                    info!("  Worker {} finished: {} phases completed", worker_id, phases_run);
+                    phases_run
+                }));
+            }
+
+            // Progress reporting + periodic writes from main thread
+            let mut last_progress = Instant::now();
+            let progress_interval = Duration::from_secs(30);
+            loop {
+                // Sleep in short intervals so we don't overshoot the deadline
+                std::thread::sleep(Duration::from_secs(2));
+                let now = Instant::now();
+                if now >= global_dl {
+                    break;
+                }
+                // Check if all workers are done (all sub-problems at 100%)
+                if handles.iter().all(|h| h.is_finished()) {
+                    break;
+                }
+                if now.duration_since(last_progress) >= progress_interval {
+                    sched.print_progress();
+                    last_progress = now;
+                    // Periodic file write
+                    let sched_results = sched.collect_results();
+                    if let Err(e) = io::write_submission_file(&args.output, &sched_results) {
+                        info!("  Warning: failed to write periodic output: {}", e);
+                    }
+                }
+            }
+
+            // Join all workers
+            let mut total_phases = 0u32;
+            for handle in handles {
+                total_phases += handle.join().unwrap_or(0);
+            }
+            info!("  Parallel phase complete: {} total SA phases across all workers", total_phases);
+
+            // Collect final results from the scheduler
+            results = sched.collect_results();
+
+            // Update phase_scores for the summary report
+            {
+                let states = sched.states.lock().unwrap();
+                phase_scores.clear();
+                for s in states.iter() {
+                    phase_scores.push((
+                        format!("τ={} k={}", s.tau, s.k),
+                        s.greedy_score,
+                        s.best_score,
+                        Duration::ZERO, // greedy elapsed not tracked per sub-problem here
+                        Duration::ZERO,
+                    ));
+                }
+            }
+
+            timer.finish();
+        } else {
+            info!("  Skipping parallel phase — only {:.0}s remaining", remaining);
+        }
+    }
+
+    // ── Write final submission ────────────────────────────────────────────────
     timer.start("Write output");
-    info!("Writing submission to {:?}", args.output);
+    info!("Writing final submission to {:?}", args.output);
     io::write_submission_file(&args.output, &results).expect("Failed to write output");
     timer.finish();
 
