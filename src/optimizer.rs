@@ -1159,6 +1159,109 @@ pub fn simulated_annealing(
                 antenna_building[partner] = candidates[old_cand_idx].building_id;
             }
 
+            // Chain relocation: ~10% of accepted moves trigger a secondary move
+            // for the most-overlapping antenna
+            if swap_partner.is_none() && k >= 2 && !near_threshold.is_empty()
+                && rng.gen::<f64>() < 0.10
+            {
+                // Find the antenna with most sample overlap with ant_idx's new position
+                let a_sees = &antenna_sees[ant_idx];
+                let mut best_overlap = 0u32;
+                let mut chain_ant = usize::MAX;
+                for other in 0..k {
+                    if other == ant_idx { continue; }
+                    let mut overlap = 0u32;
+                    for b in 0..n_buildings {
+                        for (s, &a_vis) in a_sees[b].iter().enumerate() {
+                            if a_vis && antenna_sees[other][b][s] {
+                                overlap += 1;
+                            }
+                        }
+                    }
+                    if overlap > best_overlap {
+                        best_overlap = overlap;
+                        chain_ant = other;
+                    }
+                }
+                if chain_ant != usize::MAX && best_overlap > 0 {
+                    // Move chain_ant to a near-threshold building's perimeter
+                    let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+                    let bld_cands = &cands_by_building[target_bld];
+                    let chain_cand = if bld_cands.is_empty() {
+                        rng.gen_range(0..candidates.len())
+                    } else {
+                        bld_cands[rng.gen_range(0..bld_cands.len())]
+                    };
+                    let chain_pos = candidates[chain_cand].position;
+                    let chain_old = current_antennas[chain_ant];
+                    if (chain_pos.x - chain_old.x).abs() > EPS || (chain_pos.y - chain_old.y).abs() > EPS {
+                        let chain_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                            vt.expand(chain_cand, n_buildings)
+                        } else {
+                            sampled.iter().zip(buildings.iter())
+                                .map(|(sb, bld)| {
+                                    sb.samples.iter()
+                                        .map(|&(pt, _)| is_visible(chain_pos, pt, bld.id, buildings, rtree))
+                                        .collect()
+                                })
+                                .collect()
+                        };
+                        // Evaluate chain move delta
+                        let chain_old_sees = &antenna_sees[chain_ant];
+                        let mut chain_delta: i64 = 0;
+                        let mut chain_frac: f64 = 0.0;
+                        for b in 0..n_buildings {
+                            if sampled[b].perimeter < EPS { continue; }
+                            let was_serviced = serviced[b];
+                            let mut new_vis_len = 0.0f64;
+                            for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                                let count = vis_count[b][s];
+                                let loses = chain_old_sees[b][s] as u8;
+                                let gains = chain_sees[b][s] as u8;
+                                let new_count = count.saturating_sub(loses) + gains;
+                                if new_count > 0 { new_vis_len += w; }
+                            }
+                            let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                            let now_serviced = new_cov >= tau;
+                            if now_serviced && !was_serviced { chain_delta += 1; }
+                            if !now_serviced && was_serviced { chain_delta -= 1; }
+                            if !was_serviced { chain_frac += new_cov - coverage[b]; }
+                        }
+                        let chain_eff = chain_delta as f64 + chain_frac * 0.5;
+                        let chain_accept = if chain_eff > 0.0 { true }
+                            else { rng.gen::<f64>() < (chain_eff / temp).exp() };
+                        if chain_accept {
+                            for b in 0..n_buildings {
+                                if sampled[b].perimeter < EPS { continue; }
+                                let mut changed = false;
+                                for s in 0..sampled[b].samples.len() {
+                                    let o = antenna_sees[chain_ant][b][s];
+                                    let n = chain_sees[b][s];
+                                    if o != n {
+                                        if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                                    let new_cov = sampled[b].coverage(&mask);
+                                    let was = serviced[b];
+                                    let now = new_cov >= tau;
+                                    coverage[b] = new_cov;
+                                    serviced[b] = now;
+                                    if now && !was { score += 1; }
+                                    if !now && was { score -= 1; }
+                                }
+                            }
+                            antenna_sees[chain_ant] = chain_sees;
+                            current_antennas[chain_ant] = chain_pos;
+                            antenna_cand_idx[chain_ant] = chain_cand;
+                            antenna_building[chain_ant] = candidates[chain_cand].building_id;
+                        }
+                    }
+                }
+            }
+
             if score > best_score {
                 best_score = score;
                 best_antennas = current_antennas.clone();
@@ -1572,6 +1675,106 @@ pub fn simulated_annealing_timed(
                 current_antennas[partner] = old_pos;
                 antenna_cand_idx[partner] = old_cand_idx;
                 antenna_building[partner] = candidates[old_cand_idx].building_id;
+            }
+
+            // Chain relocation: ~10% of accepted moves trigger a secondary move
+            // for the most-overlapping antenna
+            if swap_partner.is_none() && k >= 2 && !near_threshold.is_empty()
+                && rng.gen::<f64>() < 0.10
+            {
+                let a_sees = &antenna_sees[ant_idx];
+                let mut best_overlap = 0u32;
+                let mut chain_ant = usize::MAX;
+                for other in 0..k {
+                    if other == ant_idx { continue; }
+                    let mut overlap = 0u32;
+                    for b in 0..n_buildings {
+                        for (s, &a_vis) in a_sees[b].iter().enumerate() {
+                            if a_vis && antenna_sees[other][b][s] {
+                                overlap += 1;
+                            }
+                        }
+                    }
+                    if overlap > best_overlap {
+                        best_overlap = overlap;
+                        chain_ant = other;
+                    }
+                }
+                if chain_ant != usize::MAX && best_overlap > 0 {
+                    let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+                    let bld_cands = &cands_by_building[target_bld];
+                    let chain_cand = if bld_cands.is_empty() {
+                        rng.gen_range(0..candidates.len())
+                    } else {
+                        bld_cands[rng.gen_range(0..bld_cands.len())]
+                    };
+                    let chain_pos = candidates[chain_cand].position;
+                    let chain_old = current_antennas[chain_ant];
+                    if (chain_pos.x - chain_old.x).abs() > EPS || (chain_pos.y - chain_old.y).abs() > EPS {
+                        let chain_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                            vt.expand(chain_cand, n_buildings)
+                        } else {
+                            sampled.iter().zip(buildings.iter())
+                                .map(|(sb, bld)| {
+                                    sb.samples.iter()
+                                        .map(|&(pt, _)| is_visible(chain_pos, pt, bld.id, buildings, rtree))
+                                        .collect()
+                                })
+                                .collect()
+                        };
+                        let chain_old_sees = &antenna_sees[chain_ant];
+                        let mut chain_delta: i64 = 0;
+                        let mut chain_frac: f64 = 0.0;
+                        for b in 0..n_buildings {
+                            if sampled[b].perimeter < EPS { continue; }
+                            let was_serviced = serviced[b];
+                            let mut new_vis_len = 0.0f64;
+                            for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                                let count = vis_count[b][s];
+                                let loses = chain_old_sees[b][s] as u8;
+                                let gains = chain_sees[b][s] as u8;
+                                let new_count = count.saturating_sub(loses) + gains;
+                                if new_count > 0 { new_vis_len += w; }
+                            }
+                            let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                            let now_serviced = new_cov >= tau;
+                            if now_serviced && !was_serviced { chain_delta += 1; }
+                            if !now_serviced && was_serviced { chain_delta -= 1; }
+                            if !was_serviced { chain_frac += new_cov - coverage[b]; }
+                        }
+                        let chain_eff = chain_delta as f64 + chain_frac * 0.5;
+                        let chain_accept = if chain_eff > 0.0 { true }
+                            else { rng.gen::<f64>() < (chain_eff / temp).exp() };
+                        if chain_accept {
+                            for b in 0..n_buildings {
+                                if sampled[b].perimeter < EPS { continue; }
+                                let mut changed = false;
+                                for s in 0..sampled[b].samples.len() {
+                                    let o = antenna_sees[chain_ant][b][s];
+                                    let n = chain_sees[b][s];
+                                    if o != n {
+                                        if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                                    let new_cov = sampled[b].coverage(&mask);
+                                    let was = serviced[b];
+                                    let now = new_cov >= tau;
+                                    coverage[b] = new_cov;
+                                    serviced[b] = now;
+                                    if now && !was { score += 1; }
+                                    if !now && was { score -= 1; }
+                                }
+                            }
+                            antenna_sees[chain_ant] = chain_sees;
+                            current_antennas[chain_ant] = chain_pos;
+                            antenna_cand_idx[chain_ant] = chain_cand;
+                            antenna_building[chain_ant] = candidates[chain_cand].building_id;
+                        }
+                    }
+                }
             }
 
             if score > best_score {
