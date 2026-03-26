@@ -114,7 +114,7 @@ struct Args {
     ///   reheat   — always reheat from global best (never perturb/GRASP)
     ///   always   — always perturb/GRASP (original behavior, never reheat)
     ///   never    — single long SA run, no restarts at all
-    #[arg(long, default_value = "adaptive")]
+    #[arg(long, default_value = "never")]
     sa_restart: String,
 
     /// Number of consecutive failed restarts before switching to reheat

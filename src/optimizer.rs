@@ -628,6 +628,117 @@ pub fn backtracking_refinement(
 
 /// Refine a solution using simulated annealing with an **incremental warm start**.
 ///
+/// Select the next candidate position for an SA move.
+///
+/// Returns (candidate_index, move_type_index) where move_type:
+///   0 = slide, 1 = gradient, 2 = targeted/levy
+#[allow(clippy::too_many_arguments)]
+fn sa_pick_move(
+    cur_pos: Point,
+    ant_idx: usize,
+    temp: f64,
+    initial_temp: f64,
+    candidates: &[Candidate],
+    cands_by_building: &[Vec<usize>],
+    antenna_building: &[usize],
+    near_threshold: &[usize],
+    coverage: &[f64],
+    vis_count: &[Vec<u8>],
+    antenna_sees: &[Vec<Vec<bool>>],
+    sampled: &[SampledBuilding],
+    tau: f64,
+    levy_scale: f64,
+    rng: &mut impl Rng,
+) -> (usize, usize) {
+    let temp_frac = (temp / initial_temp).max(0.01);
+    // Gradient fraction increases as temp drops: 20% at hot → 60% at cold
+    let grad_frac = 0.2 + 0.4 * (1.0 - temp_frac);
+
+    let roll = rng.gen::<f64>();
+
+    if roll < 0.10 {
+        // Slide: reposition on same building
+        let bld = antenna_building[ant_idx];
+        let bld_cands = &cands_by_building[bld];
+        let ci = if bld_cands.is_empty() {
+            rng.gen_range(0..candidates.len())
+        } else {
+            bld_cands[rng.gen_range(0..bld_cands.len())]
+        };
+        (ci, 0)
+    } else if roll < 0.10 + grad_frac && !near_threshold.is_empty() {
+        // Gradient: pull toward uncovered samples of near-threshold buildings
+        let old_sees = &antenna_sees[ant_idx];
+        let mut pull_x = 0.0f64;
+        let mut pull_y = 0.0f64;
+        let mut pull_w = 0.0f64;
+        for &b in near_threshold {
+            let urgency = (tau - coverage[b]).max(0.01);
+            for (s, &(pt, w)) in sampled[b].samples.iter().enumerate() {
+                // Pull toward samples not covered, or only covered by this antenna
+                if vis_count[b][s] == 0 || (vis_count[b][s] == 1 && old_sees[b][s]) {
+                    pull_x += (pt.x - cur_pos.x) * w * urgency;
+                    pull_y += (pt.y - cur_pos.y) * w * urgency;
+                    pull_w += w * urgency;
+                }
+            }
+        }
+        if pull_w > 0.0 {
+            let step = levy_scale.max(50.0) * temp_frac.max(0.1);
+            let mag = (pull_x * pull_x + pull_y * pull_y).sqrt().max(1e-9);
+            let target_x = cur_pos.x + pull_x / mag * step;
+            let target_y = cur_pos.y + pull_y / mag * step;
+            // Find closest candidate to target (sample 20 random)
+            let mut best_ci = rng.gen_range(0..candidates.len());
+            let mut best_d2 = f64::MAX;
+            for _ in 0..20 {
+                let ci = rng.gen_range(0..candidates.len());
+                let dx = candidates[ci].position.x - target_x;
+                let dy = candidates[ci].position.y - target_y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_ci = ci;
+                }
+            }
+            (best_ci, 1)
+        } else {
+            (rng.gen_range(0..candidates.len()), 1)
+        }
+    } else if roll < 0.10 + grad_frac + 0.30 && !near_threshold.is_empty() {
+        // Targeted: pick a near-threshold building, move to its perimeter
+        let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+        let bld_cands = &cands_by_building[target_bld];
+        let ci = if bld_cands.is_empty() {
+            rng.gen_range(0..candidates.len())
+        } else {
+            bld_cands[rng.gen_range(0..bld_cands.len())]
+        };
+        (ci, 2)
+    } else {
+        // Levy flight with temperature-adaptive scale
+        let ci = if levy_scale > 0.0 {
+            let eff_scale = levy_scale * temp_frac;
+            let radius = -eff_scale * rng.gen::<f64>().max(1e-10).ln();
+            let r2 = radius * radius;
+            let mut chosen = rng.gen_range(0..candidates.len());
+            for _ in 0..8 {
+                let ci = rng.gen_range(0..candidates.len());
+                let dx = candidates[ci].position.x - cur_pos.x;
+                let dy = candidates[ci].position.y - cur_pos.y;
+                if dx * dx + dy * dy <= r2 {
+                    chosen = ci;
+                    break;
+                }
+            }
+            chosen
+        } else {
+            rng.gen_range(0..candidates.len())
+        };
+        (ci, 2)
+    }
+}
+
 /// ### Key design: incremental coverage state
 ///
 /// The naive approach calls `evaluate_service_score` every iteration, which
@@ -801,52 +912,12 @@ pub fn simulated_annealing(
         let ant_idx = rng.gen_range(0..k);
         let cur_pos = current_antennas[ant_idx];
 
-        // Move type selection:
-        //   10% slide: reposition on the same building (always local)
-        //   50% targeted: move to a near-threshold building's perimeter
-        //   40% Levy flight: exponential distance distribution
-        //        ~63% within `levy_scale`, ~95% within 3x, rare long jumps
-        let roll = rng.gen::<f64>();
-        let move_type_idx: usize; // 0=slide, 1=targeted, 2=levy
-        let new_cand_idx = if roll < 0.1 {
-            // Slide move
-            move_type_idx = 0;
-            let bld = antenna_building[ant_idx];
-            let bld_cands = &cands_by_building[bld];
-            if bld_cands.is_empty() {
-                rng.gen_range(0..candidates.len())
-            } else {
-                bld_cands[rng.gen_range(0..bld_cands.len())]
-            }
-        } else if roll < 0.6 && !near_threshold.is_empty() {
-            // Targeted move: pick a near-threshold building, move to its perimeter
-            move_type_idx = 1;
-            let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
-            let bld_cands = &cands_by_building[target_bld];
-            if bld_cands.is_empty() {
-                rng.gen_range(0..candidates.len())
-            } else {
-                bld_cands[rng.gen_range(0..bld_cands.len())]
-            }
-        } else {
-            // Levy flight: sample radius from exponential distribution,
-            // pick a random candidate within that radius.
-            // Fallback to uniform after a few attempts.
-            move_type_idx = 2;
-            let radius = -levy_scale * rng.gen::<f64>().max(1e-10).ln();
-            let r2 = radius * radius;
-            let mut chosen = rng.gen_range(0..candidates.len());
-            for _ in 0..8 {
-                let ci = rng.gen_range(0..candidates.len());
-                let dx = candidates[ci].position.x - cur_pos.x;
-                let dy = candidates[ci].position.y - cur_pos.y;
-                if dx * dx + dy * dy <= r2 {
-                    chosen = ci;
-                    break;
-                }
-            }
-            chosen
-        };
+        let (new_cand_idx, move_type_idx) = sa_pick_move(
+            cur_pos, ant_idx, temp, initial_temp,
+            candidates, &cands_by_building, &antenna_building,
+            &near_threshold, &coverage, &vis_count, &antenna_sees,
+            &sampled, tau, levy_scale, &mut rng,
+        );
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;
 
@@ -1177,54 +1248,12 @@ pub fn simulated_annealing_timed(
         let ant_idx = rng.gen_range(0..k);
         let cur_pos = current_antennas[ant_idx];
 
-        // Move type selection:
-        //   10% slide: reposition on the same building
-        //   50% targeted: move to a near-threshold building's perimeter
-        //   40% Levy flight: exponential distance distribution
-        let roll = rng.gen::<f64>();
-        let move_type_idx: usize;
-        let new_cand_idx = if roll < 0.1 {
-            move_type_idx = 0;
-            let bld = antenna_building[ant_idx];
-            let bld_cands = &cands_by_building[bld];
-            if bld_cands.is_empty() {
-                rng.gen_range(0..candidates.len())
-            } else {
-                bld_cands[rng.gen_range(0..bld_cands.len())]
-            }
-        } else if roll < 0.6 && !near_threshold.is_empty() {
-            move_type_idx = 1;
-            let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
-            let bld_cands = &cands_by_building[target_bld];
-            if bld_cands.is_empty() {
-                rng.gen_range(0..candidates.len())
-            } else {
-                bld_cands[rng.gen_range(0..bld_cands.len())]
-            }
-        } else {
-            // Levy flight with temperature-adaptive scale:
-            // hot → explore far, cold → refine locally.
-            move_type_idx = 2;
-            if levy_scale > 0.0 {
-                let temp_frac = (temp / initial_temp).max(0.01); // floor at 1% to keep some reach
-                let eff_scale = levy_scale * temp_frac;
-                let radius = -eff_scale * rng.gen::<f64>().max(1e-10).ln();
-                let r2 = radius * radius;
-                let mut chosen = rng.gen_range(0..candidates.len());
-                for _ in 0..8 {
-                    let ci = rng.gen_range(0..candidates.len());
-                    let dx = candidates[ci].position.x - cur_pos.x;
-                    let dy = candidates[ci].position.y - cur_pos.y;
-                    if dx * dx + dy * dy <= r2 {
-                        chosen = ci;
-                        break;
-                    }
-                }
-                chosen
-            } else {
-                rng.gen_range(0..candidates.len())
-            }
-        };
+        let (new_cand_idx, move_type_idx) = sa_pick_move(
+            cur_pos, ant_idx, temp, initial_temp,
+            candidates, &cands_by_building, &antenna_building,
+            &near_threshold, &coverage, &vis_count, &antenna_sees,
+            &sampled, tau, levy_scale, &mut rng,
+        );
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;
 
