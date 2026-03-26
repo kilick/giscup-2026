@@ -661,17 +661,20 @@ pub fn backtracking_refinement(
 ///
 /// Select the next candidate position for an SA move.
 ///
-/// Returns (candidate_index, move_type_index) where move_type:
-///   0 = slide, 1 = gradient, 2 = targeted/levy
+/// Returns (candidate_index, move_type_index, swap_partner) where move_type:
+///   0 = slide, 1 = gradient, 2 = targeted/levy, 3 = swap
+/// For swap moves, swap_partner is Some(other_antenna_index).
 #[allow(clippy::too_many_arguments)]
 fn sa_pick_move(
     cur_pos: Point,
     ant_idx: usize,
+    k: usize,
     temp: f64,
     initial_temp: f64,
     candidates: &[Candidate],
     cands_by_building: &[Vec<usize>],
     antenna_building: &[usize],
+    antenna_cand_idx: &[usize],
     near_threshold: &[usize],
     coverage: &[f64],
     vis_count: &[Vec<u8>],
@@ -681,14 +684,23 @@ fn sa_pick_move(
     levy_scale: f64,
     cand_grid: &CandidateGrid,
     rng: &mut impl Rng,
-) -> (usize, usize) {
+) -> (usize, usize, Option<usize>) {
     let temp_frac = (temp / initial_temp).max(0.01);
     // Gradient fraction increases as temp drops: 20% at hot → 60% at cold
     let grad_frac = 0.2 + 0.4 * (1.0 - temp_frac);
 
     let roll = rng.gen::<f64>();
 
-    if roll < 0.10 {
+    if roll < 0.05 && k >= 2 {
+        // Swap: exchange positions with a random other antenna
+        let mut partner = rng.gen_range(0..k);
+        if partner == ant_idx {
+            partner = (ant_idx + 1) % k;
+        }
+        // Move ant_idx to partner's current candidate
+        let ci = antenna_cand_idx[partner];
+        (ci, 3, Some(partner))
+    } else if roll < 0.05 + 0.10 {
         // Slide: reposition on same building
         let bld = antenna_building[ant_idx];
         let bld_cands = &cands_by_building[bld];
@@ -697,8 +709,8 @@ fn sa_pick_move(
         } else {
             bld_cands[rng.gen_range(0..bld_cands.len())]
         };
-        (ci, 0)
-    } else if roll < 0.10 + grad_frac && !near_threshold.is_empty() {
+        (ci, 0, None)
+    } else if roll < 0.05 + 0.10 + grad_frac && !near_threshold.is_empty() {
         // Gradient: pick ONE near-threshold building, pull toward its uncovered
         // perimeter. Cheap (one building's samples) but still directional.
         let b = near_threshold[rng.gen_range(0..near_threshold.len())];
@@ -720,7 +732,7 @@ fn sa_pick_move(
             let target_y = cur_pos.y + pull_y / mag * step;
             let best_ci = cand_grid.nearest(target_x, target_y, candidates,
                 rng.gen_range(0..candidates.len()));
-            (best_ci, 1)
+            (best_ci, 1, None)
         } else {
             // No uncovered samples on this building — fall back to targeted
             let bld_cands = &cands_by_building[b];
@@ -729,9 +741,9 @@ fn sa_pick_move(
             } else {
                 bld_cands[rng.gen_range(0..bld_cands.len())]
             };
-            (ci, 1)
+            (ci, 1, None)
         }
-    } else if roll < 0.10 + grad_frac + 0.30 && !near_threshold.is_empty() {
+    } else if roll < 0.05 + 0.10 + grad_frac + 0.25 && !near_threshold.is_empty() {
         // Targeted: pick a near-threshold building, move to its perimeter
         let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
         let bld_cands = &cands_by_building[target_bld];
@@ -740,7 +752,7 @@ fn sa_pick_move(
         } else {
             bld_cands[rng.gen_range(0..bld_cands.len())]
         };
-        (ci, 2)
+        (ci, 2, None)
     } else {
         // Levy flight with temperature-adaptive scale
         let ci = if levy_scale > 0.0 {
@@ -761,7 +773,7 @@ fn sa_pick_move(
         } else {
             rng.gen_range(0..candidates.len())
         };
-        (ci, 2)
+        (ci, 2, None)
     }
 }
 
@@ -924,8 +936,8 @@ pub fn simulated_annealing(
     let sa_start = Instant::now();
     let mut moves_total: u64 = 0;
     let mut moves_accepted: u64 = 0;
-    let mut moves_by_type: [u64; 3] = [0, 0, 0]; // slide, targeted, global
-    let mut accepted_by_type: [u64; 3] = [0, 0, 0];
+    let mut moves_by_type: [u64; 4] = [0, 0, 0, 0]; // slide, targeted, global, swap
+    let mut accepted_by_type: [u64; 4] = [0, 0, 0, 0];
 
     let _redundancy_placeholder = 0; // reserved for future use
 
@@ -942,9 +954,10 @@ pub fn simulated_annealing(
         let ant_idx = rng.gen_range(0..k);
         let cur_pos = current_antennas[ant_idx];
 
-        let (new_cand_idx, move_type_idx) = sa_pick_move(
-            cur_pos, ant_idx, temp, initial_temp,
+        let (new_cand_idx, move_type_idx, swap_partner) = sa_pick_move(
+            cur_pos, ant_idx, k, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
+            &antenna_cand_idx,
             &near_threshold, &coverage, &vis_count, &antenna_sees,
             &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
@@ -1061,6 +1074,50 @@ pub fn simulated_annealing(
             current_antennas[ant_idx] = new_pos;
             antenna_cand_idx[ant_idx] = new_cand_idx;
             antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
+
+            // Swap: move partner antenna to ant_idx's old position
+            if let Some(partner) = swap_partner {
+                let old_cand_idx = cand_grid.nearest(old_pos.x, old_pos.y, candidates,
+                    rng.gen_range(0..candidates.len()));
+                let partner_new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                    vt.expand(old_cand_idx, n_buildings)
+                } else {
+                    sampled.iter().zip(buildings.iter())
+                        .map(|(sb, bld)| {
+                            sb.samples.iter()
+                                .map(|&(pt, _)| is_visible(old_pos, pt, bld.id, buildings, rtree))
+                                .collect()
+                        })
+                        .collect()
+                };
+                // Apply partner move unconditionally (it's the swap complement)
+                for b in 0..n_buildings {
+                    if sampled[b].perimeter < EPS { continue; }
+                    let mut changed = false;
+                    for s in 0..sampled[b].samples.len() {
+                        let o = antenna_sees[partner][b][s];
+                        let n = partner_new_sees[b][s];
+                        if o != n {
+                            if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                        let new_cov = sampled[b].coverage(&mask);
+                        let was = serviced[b];
+                        let now = new_cov >= tau;
+                        coverage[b] = new_cov;
+                        serviced[b] = now;
+                        if now && !was { score += 1; }
+                        if !now && was { score -= 1; }
+                    }
+                }
+                antenna_sees[partner] = partner_new_sees;
+                current_antennas[partner] = old_pos;
+                antenna_cand_idx[partner] = old_cand_idx;
+                antenna_building[partner] = candidates[old_cand_idx].building_id;
+            }
 
             if score > best_score {
                 best_score = score;
@@ -1233,8 +1290,8 @@ pub fn simulated_annealing_timed(
     let sa_start = Instant::now();
     let mut moves_total: u64 = 0;
     let mut moves_accepted: u64 = 0;
-    let mut moves_by_type: [u64; 3] = [0, 0, 0];
-    let mut accepted_by_type: [u64; 3] = [0, 0, 0];
+    let mut moves_by_type: [u64; 4] = [0, 0, 0, 0];
+    let mut accepted_by_type: [u64; 4] = [0, 0, 0, 0];
 
     let mut redundancy: Vec<f64> = vec![1.0; k];
     let mut redundancy_cumsum: Vec<f64> = Vec::with_capacity(k);
@@ -1310,9 +1367,10 @@ pub fn simulated_annealing_timed(
         };
         let cur_pos = current_antennas[ant_idx];
 
-        let (new_cand_idx, move_type_idx) = sa_pick_move(
-            cur_pos, ant_idx, temp, initial_temp,
+        let (new_cand_idx, move_type_idx, swap_partner) = sa_pick_move(
+            cur_pos, ant_idx, k, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
+            &antenna_cand_idx,
             &near_threshold, &coverage, &vis_count, &antenna_sees,
             &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
@@ -1422,6 +1480,49 @@ pub fn simulated_annealing_timed(
             current_antennas[ant_idx] = new_pos;
             antenna_cand_idx[ant_idx] = new_cand_idx;
             antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
+
+            // Swap: move partner antenna to ant_idx's old position
+            if let Some(partner) = swap_partner {
+                let old_cand_idx = cand_grid.nearest(old_pos.x, old_pos.y, candidates,
+                    rng.gen_range(0..candidates.len()));
+                let partner_new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                    vt.expand(old_cand_idx, n_buildings)
+                } else {
+                    sampled.iter().zip(buildings.iter())
+                        .map(|(sb, bld)| {
+                            sb.samples.iter()
+                                .map(|&(pt, _)| is_visible(old_pos, pt, bld.id, buildings, rtree))
+                                .collect()
+                        })
+                        .collect()
+                };
+                for b in 0..n_buildings {
+                    if sampled[b].perimeter < EPS { continue; }
+                    let mut changed = false;
+                    for s in 0..sampled[b].samples.len() {
+                        let o = antenna_sees[partner][b][s];
+                        let n = partner_new_sees[b][s];
+                        if o != n {
+                            if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                        let new_cov = sampled[b].coverage(&mask);
+                        let was = serviced[b];
+                        let now = new_cov >= tau;
+                        coverage[b] = new_cov;
+                        serviced[b] = now;
+                        if now && !was { score += 1; }
+                        if !now && was { score -= 1; }
+                    }
+                }
+                antenna_sees[partner] = partner_new_sees;
+                current_antennas[partner] = old_pos;
+                antenna_cand_idx[partner] = old_cand_idx;
+                antenna_building[partner] = candidates[old_cand_idx].building_id;
+            }
 
             if score > best_score {
                 best_score = score;
@@ -1691,7 +1792,7 @@ pub fn sa_restart_loop(
                 antennas: start_solution.antennas.iter().map(|p| [p.x, p.y]).collect(),
                 coverage: vec![],
                 moves_total: 0, moves_accepted: 0,
-                moves_by_type: [0, 0, 0], accepted_by_type: [0, 0, 0],
+                moves_by_type: [0, 0, 0, 0], accepted_by_type: [0, 0, 0, 0],
                 elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
                 levy_scale: 0.0,
             });

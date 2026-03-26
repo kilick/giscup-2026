@@ -41,10 +41,10 @@ pub struct VizSnapshot {
     /// Cumulative move stats since SA started.
     pub moves_total: u64,
     pub moves_accepted: u64,
-    /// [slide, targeted, global]
-    pub moves_by_type: [u64; 3],
-    /// [slide, targeted, global]
-    pub accepted_by_type: [u64; 3],
+    /// [slide, targeted, global, swap]
+    pub moves_by_type: [u64; 4],
+    /// [slide, targeted, global, swap]
+    pub accepted_by_type: [u64; 4],
     /// Seconds since SA phase started.
     pub elapsed_secs: f64,
     /// Levy flight scale (absolute distance, 0 = uniform random).
@@ -93,10 +93,10 @@ impl VizSnapshot {
         write!(
             s,
             "\"moves_total\":{},\"moves_accepted\":{},\
-             \"moves_by_type\":[{},{},{}],\"accepted_by_type\":[{},{},{}],",
+             \"moves_by_type\":[{},{},{},{}],\"accepted_by_type\":[{},{},{},{}],",
             self.moves_total, self.moves_accepted,
-            self.moves_by_type[0], self.moves_by_type[1], self.moves_by_type[2],
-            self.accepted_by_type[0], self.accepted_by_type[1], self.accepted_by_type[2],
+            self.moves_by_type[0], self.moves_by_type[1], self.moves_by_type[2], self.moves_by_type[3],
+            self.accepted_by_type[0], self.accepted_by_type[1], self.accepted_by_type[2], self.accepted_by_type[3],
         ).unwrap();
 
         write!(s, "\"levy_scale\":{:.1},", self.levy_scale).unwrap();

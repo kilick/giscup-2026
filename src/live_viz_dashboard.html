@@ -57,6 +57,7 @@
         <div class="bar-row"><span class="bar-label">Slide</span><div class="bar-track"><div class="bar-fill" id="bar-slide" style="width:0;background:#4a9"></div><span class="bar-text" id="pct-slide">-</span></div><span class="bar-count" id="cnt-slide"></span></div>
         <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:#49a"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
         <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:#94a"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
+        <div class="bar-row"><span class="bar-label">Swap</span><div class="bar-track"><div class="bar-fill" id="bar-swap" style="width:0;background:#a94"></div><span class="bar-text" id="pct-swap">-</span></div><span class="bar-count" id="cnt-swap"></span></div>
         <div class="bar-row" style="margin-top:4px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:#48f"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
         <div id="levy-info" style="margin-top:6px;font-size:10px;color:#889"></div>
       </div>
@@ -381,11 +382,11 @@ function fmtK(n) {
 
 // ─── Draw: Move Stats Bars ───────────────────────────────────────────────────
 function drawMoveStats(d) {
-  const bars = ["bar-slide", "bar-targeted", "bar-global"];
-  const pcts = ["pct-slide", "pct-targeted", "pct-global"];
-  const cnts = ["cnt-slide", "cnt-targeted", "cnt-global"];
+  const bars = ["bar-slide", "bar-targeted", "bar-global", "bar-swap"];
+  const pcts = ["pct-slide", "pct-targeted", "pct-global", "pct-swap"];
+  const cnts = ["cnt-slide", "cnt-targeted", "cnt-global", "cnt-swap"];
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const total = d.moves_by_type[i];
     const acc = d.accepted_by_type[i];
     const rate = total > 0 ? acc / total : 0;
