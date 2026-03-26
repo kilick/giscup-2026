@@ -651,20 +651,18 @@ fn sa_pick_move(
         };
         (ci, 0)
     } else if roll < 0.10 + grad_frac && !near_threshold.is_empty() {
-        // Gradient: pull toward uncovered samples of near-threshold buildings
+        // Gradient: pick ONE near-threshold building, pull toward its uncovered
+        // perimeter. Cheap (one building's samples) but still directional.
+        let b = near_threshold[rng.gen_range(0..near_threshold.len())];
         let old_sees = &antenna_sees[ant_idx];
         let mut pull_x = 0.0f64;
         let mut pull_y = 0.0f64;
         let mut pull_w = 0.0f64;
-        for &b in near_threshold {
-            let urgency = (tau - coverage[b]).max(0.01);
-            for (s, &(pt, w)) in sampled[b].samples.iter().enumerate() {
-                // Pull toward samples not covered, or only covered by this antenna
-                if vis_count[b][s] == 0 || (vis_count[b][s] == 1 && old_sees[b][s]) {
-                    pull_x += (pt.x - cur_pos.x) * w * urgency;
-                    pull_y += (pt.y - cur_pos.y) * w * urgency;
-                    pull_w += w * urgency;
-                }
+        for (s, &(pt, w)) in sampled[b].samples.iter().enumerate() {
+            if vis_count[b][s] == 0 || (vis_count[b][s] == 1 && old_sees[b][s]) {
+                pull_x += (pt.x - cur_pos.x) * w;
+                pull_y += (pt.y - cur_pos.y) * w;
+                pull_w += w;
             }
         }
         if pull_w > 0.0 {
@@ -672,10 +670,10 @@ fn sa_pick_move(
             let mag = (pull_x * pull_x + pull_y * pull_y).sqrt().max(1e-9);
             let target_x = cur_pos.x + pull_x / mag * step;
             let target_y = cur_pos.y + pull_y / mag * step;
-            // Find closest candidate to target (sample 20 random)
+            // Find closest candidate to target (sample 16 random)
             let mut best_ci = rng.gen_range(0..candidates.len());
             let mut best_d2 = f64::MAX;
-            for _ in 0..20 {
+            for _ in 0..16 {
                 let ci = rng.gen_range(0..candidates.len());
                 let dx = candidates[ci].position.x - target_x;
                 let dy = candidates[ci].position.y - target_y;
@@ -687,7 +685,14 @@ fn sa_pick_move(
             }
             (best_ci, 1)
         } else {
-            (rng.gen_range(0..candidates.len()), 1)
+            // No uncovered samples on this building — fall back to targeted
+            let bld_cands = &cands_by_building[b];
+            let ci = if bld_cands.is_empty() {
+                rng.gen_range(0..candidates.len())
+            } else {
+                bld_cands[rng.gen_range(0..bld_cands.len())]
+            };
+            (ci, 1)
         }
     } else if roll < 0.10 + grad_frac + 0.30 && !near_threshold.is_empty() {
         // Targeted: pick a near-threshold building, move to its perimeter
@@ -882,8 +887,10 @@ pub fn simulated_annealing(
     let mut moves_by_type: [u64; 3] = [0, 0, 0]; // slide, targeted, global
     let mut accepted_by_type: [u64; 3] = [0, 0, 0];
 
+    let _redundancy_placeholder = 0; // reserved for future use
+
     for iter in 0..max_iterations {
-        // Refresh near-threshold building list periodically
+        // Refresh near-threshold list (cheap, every 500 iters)
         if iter % refresh_interval == 0 {
             near_threshold.clear();
             for b in 0..n_buildings {
@@ -892,7 +899,6 @@ pub fn simulated_annealing(
                 }
             }
         }
-
         let ant_idx = rng.gen_range(0..k);
         let cur_pos = current_antennas[ant_idx];
 
@@ -1188,6 +1194,10 @@ pub fn simulated_annealing_timed(
     let mut moves_by_type: [u64; 3] = [0, 0, 0];
     let mut accepted_by_type: [u64; 3] = [0, 0, 0];
 
+    let mut redundancy: Vec<f64> = vec![1.0; k];
+    let mut redundancy_cumsum: Vec<f64> = Vec::with_capacity(k);
+    let redundancy_interval = 5000usize;
+
     // Auto-calibrate cooling rate after first 1000 iterations.
     let t_min = 0.001;
     let mut cooling_rate = 0.9999_f64; // initial guess, refined after calibration
@@ -1219,7 +1229,7 @@ pub fn simulated_annealing_timed(
             }
         }
 
-        // Refresh near-threshold building list periodically
+        // Refresh near-threshold list (cheap, every 500 iters)
         if iter % refresh_interval as u64 == 0 {
             near_threshold.clear();
             for b in 0..n_buildings {
@@ -1228,8 +1238,34 @@ pub fn simulated_annealing_timed(
                 }
             }
         }
+        // Refresh redundancy scores (expensive, less often)
+        if iter % redundancy_interval as u64 == 0 {
+            for a in 0..k {
+                let mut redundant = 0u32;
+                let mut total = 0u32;
+                for b in 0..n_buildings {
+                    for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                        if sees {
+                            total += 1;
+                            if vis_count[b][s] > 1 { redundant += 1; }
+                        }
+                    }
+                }
+                redundancy[a] = if total > 0 { (redundant as f64 / total as f64).max(0.01) } else { 1.0 };
+            }
+            redundancy_cumsum.clear();
+            let mut cum = 0.0;
+            for &r in &redundancy {
+                cum += r;
+                redundancy_cumsum.push(cum);
+            }
+        }
 
-        let ant_idx = rng.gen_range(0..k);
+        let ant_idx = {
+            let total = *redundancy_cumsum.last().unwrap_or(&1.0);
+            let r = rng.gen::<f64>() * total;
+            redundancy_cumsum.partition_point(|&c| c < r).min(k - 1)
+        };
         let cur_pos = current_antennas[ant_idx];
 
         let (new_cand_idx, move_type_idx) = sa_pick_move(
