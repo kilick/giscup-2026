@@ -991,6 +991,157 @@ pub fn simulated_annealing(
                 }
             }
         }
+
+        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
+        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+            let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+            let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
+                / sampled[center_bld].samples.len().max(1) as f64;
+            let cy = sampled[center_bld].samples.iter().map(|&(p, _)| p.y).sum::<f64>()
+                / sampled[center_bld].samples.len().max(1) as f64;
+            let radius = levy_scale.max(100.0) * 0.5;
+            let r2 = radius * radius;
+
+            // Find antennas in the region
+            let mut region_ants: Vec<usize> = Vec::new();
+            for a in 0..k {
+                let dx = current_antennas[a].x - cx;
+                let dy = current_antennas[a].y - cy;
+                if dx * dx + dy * dy <= r2 {
+                    region_ants.push(a);
+                }
+            }
+            if region_ants.len() >= 2 && region_ants.len() <= 6 {
+                // Save state for revert
+                let saved_vis_count = vis_count.clone();
+                let saved_coverage = coverage.clone();
+                let saved_serviced = serviced.clone();
+                let saved_score = score;
+                let saved_antennas: Vec<(usize, Point, usize, Vec<Vec<bool>>)> = region_ants.iter()
+                    .map(|&a| (a, current_antennas[a], antenna_cand_idx[a], antenna_sees[a].clone()))
+                    .collect();
+
+                // Remove region antennas from vis_count
+                for &a in &region_ants {
+                    for b in 0..n_buildings {
+                        for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                            if sees { vis_count[b][s] -= 1; }
+                        }
+                    }
+                }
+
+                // Find candidates in the region
+                let region_cands: Vec<usize> = (0..candidates.len())
+                    .filter(|&ci| {
+                        let dx = candidates[ci].position.x - cx;
+                        let dy = candidates[ci].position.y - cy;
+                        dx * dx + dy * dy <= r2 * 4.0 // wider region for candidates
+                    })
+                    .collect();
+
+                if !region_cands.is_empty() {
+                    // Mini greedy: re-place each antenna in the region
+                    for &a in &region_ants {
+                        let mut best_ci = region_cands[0];
+                        let mut best_gain = i64::MIN;
+                        let mut best_frac = f64::NEG_INFINITY;
+                        for &ci in &region_cands {
+                            let ci_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                                vt.expand(ci, n_buildings)
+                            } else {
+                                sampled.iter().zip(buildings.iter())
+                                    .map(|(sb, bld)| {
+                                        sb.samples.iter()
+                                            .map(|&(pt, _)| is_visible(candidates[ci].position, pt, bld.id, buildings, rtree))
+                                            .collect()
+                                    })
+                                    .collect()
+                            };
+                            let mut gain: i64 = 0;
+                            let mut frac = 0.0f64;
+                            for b in 0..n_buildings {
+                                if sampled[b].perimeter < EPS { continue; }
+                                let mut new_vis_len = 0.0f64;
+                                for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                                    if vis_count[b][s] > 0 || ci_sees[b][s] {
+                                        new_vis_len += w;
+                                    }
+                                }
+                                let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                                let now_svc = new_cov >= tau;
+                                let was_svc = coverage[b] >= tau;
+                                if now_svc && !was_svc { gain += 1; }
+                                if !now_svc && was_svc { gain -= 1; }
+                                if !was_svc { frac += new_cov - coverage[b]; }
+                            }
+                            if (gain, OrderedFloat(frac)) > (best_gain, OrderedFloat(best_frac)) {
+                                best_gain = gain;
+                                best_frac = frac;
+                                best_ci = ci;
+                            }
+                        }
+                        // Place antenna at best candidate
+                        let new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                            vt.expand(best_ci, n_buildings)
+                        } else {
+                            sampled.iter().zip(buildings.iter())
+                                .map(|(sb, bld)| {
+                                    sb.samples.iter()
+                                        .map(|&(pt, _)| is_visible(candidates[best_ci].position, pt, bld.id, buildings, rtree))
+                                        .collect()
+                                })
+                                .collect()
+                        };
+                        for b in 0..n_buildings {
+                            for (s, &sees) in new_sees[b].iter().enumerate() {
+                                if sees { vis_count[b][s] += 1; }
+                            }
+                        }
+                        antenna_sees[a] = new_sees;
+                        current_antennas[a] = candidates[best_ci].position;
+                        antenna_cand_idx[a] = best_ci;
+                        antenna_building[a] = candidates[best_ci].building_id;
+                    }
+
+                    // Recompute coverage and score
+                    for b in 0..n_buildings {
+                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                        coverage[b] = sampled[b].coverage(&mask);
+                        serviced[b] = coverage[b] >= tau;
+                    }
+                    score = serviced.iter().filter(|&&s| s).count();
+
+                    // Accept only if improved
+                    if score >= saved_score {
+                        // Keep the new placement
+                    } else {
+                        // Revert
+                        vis_count = saved_vis_count;
+                        coverage = saved_coverage;
+                        serviced = saved_serviced;
+                        score = saved_score;
+                        for (a, pos, ci, sees) in saved_antennas {
+                            current_antennas[a] = pos;
+                            antenna_cand_idx[a] = ci;
+                            antenna_building[a] = candidates[ci].building_id;
+                            antenna_sees[a] = sees;
+                        }
+                    }
+                } else {
+                    // No candidates in region, revert removal
+                    vis_count = saved_vis_count;
+                    coverage = saved_coverage;
+                    serviced = saved_serviced;
+                }
+
+                if score > best_score {
+                    best_score = score;
+                    best_antennas = current_antennas.clone();
+                    info!("  SA iter {} LNS: new best score = {}", iter, best_score);
+                }
+            }
+        }
+
         let ant_idx = rng.gen_range(0..k);
         let cur_pos = current_antennas[ant_idx];
 
@@ -1510,6 +1661,146 @@ pub fn simulated_annealing_timed(
             for &r in &redundancy {
                 cum += r;
                 redundancy_cumsum.push(cum);
+            }
+        }
+
+        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
+        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+            let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
+            let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
+                / sampled[center_bld].samples.len().max(1) as f64;
+            let cy = sampled[center_bld].samples.iter().map(|&(p, _)| p.y).sum::<f64>()
+                / sampled[center_bld].samples.len().max(1) as f64;
+            let radius = levy_scale.max(100.0) * 0.5;
+            let r2 = radius * radius;
+
+            let mut region_ants: Vec<usize> = Vec::new();
+            for a in 0..k {
+                let dx = current_antennas[a].x - cx;
+                let dy = current_antennas[a].y - cy;
+                if dx * dx + dy * dy <= r2 {
+                    region_ants.push(a);
+                }
+            }
+            if region_ants.len() >= 2 && region_ants.len() <= 6 {
+                let saved_vis_count = vis_count.clone();
+                let saved_coverage = coverage.clone();
+                let saved_serviced = serviced.clone();
+                let saved_score = score;
+                let saved_antennas: Vec<(usize, Point, usize, Vec<Vec<bool>>)> = region_ants.iter()
+                    .map(|&a| (a, current_antennas[a], antenna_cand_idx[a], antenna_sees[a].clone()))
+                    .collect();
+
+                for &a in &region_ants {
+                    for b in 0..n_buildings {
+                        for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                            if sees { vis_count[b][s] -= 1; }
+                        }
+                    }
+                }
+
+                let region_cands: Vec<usize> = (0..candidates.len())
+                    .filter(|&ci| {
+                        let dx = candidates[ci].position.x - cx;
+                        let dy = candidates[ci].position.y - cy;
+                        dx * dx + dy * dy <= r2 * 4.0
+                    })
+                    .collect();
+
+                if !region_cands.is_empty() {
+                    for &a in &region_ants {
+                        let mut best_ci = region_cands[0];
+                        let mut best_gain = i64::MIN;
+                        let mut best_frac = f64::NEG_INFINITY;
+                        for &ci in &region_cands {
+                            let ci_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                                vt.expand(ci, n_buildings)
+                            } else {
+                                sampled.iter().zip(buildings.iter())
+                                    .map(|(sb, bld)| {
+                                        sb.samples.iter()
+                                            .map(|&(pt, _)| is_visible(candidates[ci].position, pt, bld.id, buildings, rtree))
+                                            .collect()
+                                    })
+                                    .collect()
+                            };
+                            let mut gain: i64 = 0;
+                            let mut frac = 0.0f64;
+                            for b in 0..n_buildings {
+                                if sampled[b].perimeter < EPS { continue; }
+                                let mut new_vis_len = 0.0f64;
+                                for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                                    if vis_count[b][s] > 0 || ci_sees[b][s] {
+                                        new_vis_len += w;
+                                    }
+                                }
+                                let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                                let now_svc = new_cov >= tau;
+                                let was_svc = coverage[b] >= tau;
+                                if now_svc && !was_svc { gain += 1; }
+                                if !now_svc && was_svc { gain -= 1; }
+                                if !was_svc { frac += new_cov - coverage[b]; }
+                            }
+                            if (gain, OrderedFloat(frac)) > (best_gain, OrderedFloat(best_frac)) {
+                                best_gain = gain;
+                                best_frac = frac;
+                                best_ci = ci;
+                            }
+                        }
+                        let new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
+                            vt.expand(best_ci, n_buildings)
+                        } else {
+                            sampled.iter().zip(buildings.iter())
+                                .map(|(sb, bld)| {
+                                    sb.samples.iter()
+                                        .map(|&(pt, _)| is_visible(candidates[best_ci].position, pt, bld.id, buildings, rtree))
+                                        .collect()
+                                })
+                                .collect()
+                        };
+                        for b in 0..n_buildings {
+                            for (s, &sees) in new_sees[b].iter().enumerate() {
+                                if sees { vis_count[b][s] += 1; }
+                            }
+                        }
+                        antenna_sees[a] = new_sees;
+                        current_antennas[a] = candidates[best_ci].position;
+                        antenna_cand_idx[a] = best_ci;
+                        antenna_building[a] = candidates[best_ci].building_id;
+                    }
+
+                    for b in 0..n_buildings {
+                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
+                        coverage[b] = sampled[b].coverage(&mask);
+                        serviced[b] = coverage[b] >= tau;
+                    }
+                    score = serviced.iter().filter(|&&s| s).count();
+
+                    if score >= saved_score {
+                        // Keep
+                    } else {
+                        vis_count = saved_vis_count;
+                        coverage = saved_coverage;
+                        serviced = saved_serviced;
+                        score = saved_score;
+                        for (a, pos, ci, sees) in saved_antennas {
+                            current_antennas[a] = pos;
+                            antenna_cand_idx[a] = ci;
+                            antenna_building[a] = candidates[ci].building_id;
+                            antenna_sees[a] = sees;
+                        }
+                    }
+                } else {
+                    vis_count = saved_vis_count;
+                    coverage = saved_coverage;
+                    serviced = saved_serviced;
+                }
+
+                if score > best_score {
+                    best_score = score;
+                    best_antennas = current_antennas.clone();
+                    info!("  SA-timed iter {} LNS: new best score = {}", iter, best_score);
+                }
             }
         }
 
