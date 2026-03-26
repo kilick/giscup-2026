@@ -2394,6 +2394,228 @@ pub fn sa_restart_loop(
 // Cross-pollination: extract subset from larger-k solution
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Iterated greedy: diverse full reconstructions + short SA refinement
+// ---------------------------------------------------------------------------
+
+/// Iterated greedy: alternates between large-scale destruction (removing 40-60%
+/// of antennas) and reconstruction (GRASP rebuild) + short SA refinement.
+///
+/// Unlike pure iterated GRASP (which starts from scratch each time), this
+/// preserves the strong greedy+backtracking structure and only reshuffles a
+/// portion each iteration. This explores diverse configurations while
+/// keeping the good parts of the solution.
+///
+/// The `sa_seconds` parameter controls SA refinement per iteration.
+pub fn iterated_greedy(
+    initial: Solution,
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+    sa_seconds: f64,
+    levy_scale_frac: f64,
+    viz: Option<&VizSender>,
+) -> Solution {
+    let mut rng = thread_rng();
+    let n_buildings = buildings.len();
+    let mut global_best = initial;
+    let mut iteration = 0u32;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now).as_secs_f64();
+        if remaining < 3.0 {
+            break;
+        }
+
+        // --- Destroy: remove 20-40% of antennas from the best solution ---
+        let destroy_frac = 0.2 + rng.gen::<f64>() * 0.2;
+        let n_remove = ((k as f64 * destroy_frac).round() as usize).max(1).min(k);
+        let n_keep = k - n_remove;
+
+        // Keep the least-redundant antennas (most unique coverage).
+        // Score each antenna by how many samples it uniquely covers.
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
+            .collect();
+
+        // Build vis_count for current best solution
+        let find_cand_idx = |pos: &Point| -> usize {
+            candidates.iter().enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                    let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                    da.partial_cmp(&db).unwrap()
+                })
+                .map_or(0, |(i, _)| i)
+        };
+
+        let antenna_cand_idx: Vec<usize> = global_best.antennas.iter()
+            .map(|ant| find_cand_idx(ant))
+            .collect();
+
+        let antenna_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+            antenna_cand_idx.iter()
+                .map(|&ci| vt.expand(ci, n_buildings))
+                .collect()
+        } else {
+            global_best.antennas.iter()
+                .map(|&ant_pos| {
+                    sampled.iter().zip(buildings.iter())
+                        .map(|(sb, bld)| {
+                            sb.samples.iter()
+                                .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Count unique coverage per antenna
+        let mut vis_count: Vec<Vec<u8>> = sampled.iter()
+            .map(|sb| vec![0u8; sb.samples.len()])
+            .collect();
+        for sees in &antenna_sees {
+            for (b, b_sees) in sees.iter().enumerate() {
+                for (s, &v) in b_sees.iter().enumerate() {
+                    if v { vis_count[b][s] = vis_count[b][s].saturating_add(1); }
+                }
+            }
+        }
+
+        let mut uniqueness: Vec<(usize, u32)> = (0..k).map(|a| {
+            let mut unique = 0u32;
+            for b in 0..n_buildings {
+                for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                    if sees && vis_count[b][s] == 1 { unique += 1; }
+                }
+            }
+            (a, unique)
+        }).collect();
+
+        // Sort by uniqueness descending — keep the most unique, remove the rest
+        uniqueness.sort_by(|a, b| b.1.cmp(&a.1));
+        let kept_indices: Vec<usize> = uniqueness[..n_keep].iter().map(|&(a, _)| a).collect();
+        let kept_antennas: Vec<Point> = kept_indices.iter().map(|&a| global_best.antennas[a]).collect();
+
+        // --- Rebuild: use GRASP to fill the removed slots ---
+        // Build a coverage state from just the kept antennas, then greedily add more
+        let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+        for &ant in &kept_antennas {
+            if let Some(vt) = vis_table {
+                // Find candidate index for this antenna
+                let ci = find_cand_idx(&ant);
+                state.place_antenna_from_table(ci, tau, vt);
+            } else {
+                state.place_antenna(ant, tau);
+            }
+        }
+
+        // Greedy/GRASP fill for the remaining n_remove slots
+        let alpha = 0.2 + rng.gen::<f64>() * 0.3;
+        let mut rebuilt_antennas = kept_antennas.clone();
+        for _ in 0..n_remove {
+            if let Some(vt) = vis_table {
+                // Evaluate all candidates and pick from RCL
+                let gains: Vec<(usize, (usize, OrderedFloat<f64>))> = candidates.par_iter()
+                    .enumerate()
+                    .map(|(ci, _)| {
+                        let g = state.marginal_gain_from_table(ci, tau, vt);
+                        (ci, g)
+                    })
+                    .collect();
+
+                let best_gain = gains.iter()
+                    .map(|(_, (bg, _))| *bg)
+                    .max()
+                    .unwrap_or(0);
+
+                let threshold_gain = ((best_gain as f64) * (1.0 - alpha)).ceil() as usize;
+                let rcl: Vec<usize> = gains.iter()
+                    .filter(|(_, (bg, _))| *bg >= threshold_gain)
+                    .map(|(ci, _)| *ci)
+                    .collect();
+
+                let chosen_ci = if rcl.is_empty() {
+                    gains.iter().max_by_key(|(_, g)| g).map(|(ci, _)| *ci).unwrap_or(0)
+                } else {
+                    rcl[rng.gen_range(0..rcl.len())]
+                };
+
+                let pos = candidates[chosen_ci].position;
+                state.place_antenna_from_table(chosen_ci, tau, vt);
+                rebuilt_antennas.push(pos);
+            } else {
+                // No vis_table — just pick a random candidate on a near-threshold building
+                let ci = rng.gen_range(0..candidates.len());
+                let pos = candidates[ci].position;
+                state.place_antenna(pos, tau);
+                rebuilt_antennas.push(pos);
+            }
+        }
+
+        let rebuild_score = state.service_score();
+        let rebuilt_serviced = state.serviced_ids();
+        let rebuilt_solution = Solution {
+            antennas: rebuilt_antennas,
+            serviced_buildings: rebuilt_serviced,
+            service_score: rebuild_score,
+        };
+
+        // --- Optional short SA refinement ---
+        let refined = if sa_seconds > 0.0 && rebuild_score < n_buildings {
+            let sa_budget = sa_seconds.min(remaining - 1.0).max(1.0);
+            let sa_deadline = Instant::now() + std::time::Duration::from_secs_f64(sa_budget);
+            let sa_deadline = std::cmp::min(sa_deadline, deadline);
+            let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
+
+            simulated_annealing_timed(
+                rebuilt_solution, tau, buildings, candidates, rtree,
+                sa_deadline, eff_temp, vis_table, samples_per_unit,
+                viz, levy_scale_frac,
+            )
+        } else {
+            rebuilt_solution
+        };
+
+        if refined.service_score > global_best.service_score {
+            info!("  Iterated greedy #{}: NEW BEST {} (rebuild={}, destroy={:.0}%, alpha={:.2})",
+                iteration, refined.service_score, rebuild_score,
+                destroy_frac * 100.0, alpha);
+            global_best = refined;
+        } else {
+            info!("  Iterated greedy #{}: {} (rebuild={}, best={})",
+                iteration, refined.service_score, rebuild_score,
+                global_best.service_score);
+        }
+
+        iteration += 1;
+
+        if global_best.service_score >= n_buildings {
+            info!("  All buildings serviced after {} iterations", iteration);
+            break;
+        }
+    }
+
+    info!("Iterated greedy complete: {} iterations, best score = {}/{}",
+        iteration, global_best.service_score, n_buildings);
+    global_best
+}
+
+// ---------------------------------------------------------------------------
+// Cross-pollination: extract subset from larger-k solution
+// ---------------------------------------------------------------------------
+
 /// Greedy-drop: from a larger solution with k antennas, repeatedly remove the
 /// antenna whose removal causes the least score decrease, until target_k
 /// antennas remain.

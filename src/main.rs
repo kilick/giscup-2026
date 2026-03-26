@@ -23,7 +23,7 @@ use crate::live_viz::VizSender;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
-    simulated_annealing_timed, perturb_solution, extract_subset,
+    simulated_annealing_timed, perturb_solution, extract_subset, iterated_greedy,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -131,6 +131,13 @@ struct Args {
     /// Useful for benchmarking and debugging. Enabled automatically with --live-viz.
     #[arg(long, default_value = "false")]
     sequential: bool,
+
+    /// Use iterated greedy: repeatedly build fresh GRASP solutions + short SA
+    /// refinement, keeping the global best. Explores many basins instead of
+    /// deeply refining one. Value is SA seconds per iteration (0 = pure GRASP).
+    /// Recommended: 10-30. Requires --time-budget.
+    #[arg(long)]
+    iterated_greedy: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -598,13 +605,23 @@ fn main() {
                         service_score: prev_score,
                     };
 
-                    info!("  SA restart loop for τ={tau} k={k} ({:.0}s budget)", time_per);
-                    let improved = sa_restart_loop(
-                        solution, tau, &buildings, &candidates, &rtree,
-                        sub_deadline, eff_temp, vis_table.as_deref(),
-                        args.greedy_spu, viz_sender.as_ref(), restart_strategy,
-                        args.levy_scale,
-                    );
+                    let improved = if let Some(sa_secs) = args.iterated_greedy {
+                        info!("  Iterated greedy for τ={tau} k={k} ({:.0}s budget, SA={sa_secs:.0}s/iter)", time_per);
+                        iterated_greedy(
+                            solution, k, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, args.sa_temp, vis_table.as_deref(),
+                            args.greedy_spu, sa_secs, args.levy_scale,
+                            viz_sender.as_ref(),
+                        )
+                    } else {
+                        info!("  SA restart loop for τ={tau} k={k} ({:.0}s budget)", time_per);
+                        sa_restart_loop(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, eff_temp, vis_table.as_deref(),
+                            args.greedy_spu, viz_sender.as_ref(), restart_strategy,
+                            args.levy_scale,
+                        )
+                    };
 
                     // Update results if improved
                     if improved.service_score > prev_score {
