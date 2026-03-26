@@ -2395,6 +2395,284 @@ pub fn sa_restart_loop(
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Population-based memetic search
+// ---------------------------------------------------------------------------
+
+/// Memetic algorithm: maintain a population of diverse solutions, evolve them
+/// via crossover (greedy recombination) and mutation (short SA).
+///
+/// Crossover: given two parent solutions with k antennas each, pool all 2k
+/// positions and greedily select the best k. This naturally combines the
+/// best antenna placements from both parents.
+///
+/// The population is initialized with diverse GRASP constructions + the
+/// initial (greedy+backtracking) solution.
+pub fn memetic_search(
+    initial: Solution,
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+    levy_scale_frac: f64,
+    pop_size: usize,
+    sa_seconds: f64,
+    viz: Option<&VizSender>,
+) -> Solution {
+    let mut rng = thread_rng();
+    let n_buildings = buildings.len();
+    let init_start = Instant::now();
+
+    // --- Phase 1: Initialize population with diverse solutions ---
+    info!("Memetic: initializing population of {} (deadline in {:.0}s)",
+        pop_size, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+
+    let mut population: Vec<Solution> = Vec::with_capacity(pop_size);
+    population.push(initial.clone()); // seed #0: the greedy+backtracking solution
+
+    for i in 1..pop_size {
+        if Instant::now() >= deadline { break; }
+        let alpha = 0.15 + (i as f64 / pop_size as f64) * 0.4; // spread alpha 0.15-0.55
+        let mut sol = grasp_construction(
+            k, tau, buildings, candidates, rtree,
+            samples_per_unit, alpha, &mut rng, vis_table,
+        );
+        backtracking_refinement(&mut sol, tau, buildings, candidates, rtree,
+            samples_per_unit, vis_table);
+        info!("  Pop init #{}: score={} (alpha={:.2})", i, sol.service_score, alpha);
+        population.push(sol);
+    }
+
+    population.sort_by(|a, b| b.service_score.cmp(&a.service_score));
+    let init_elapsed = init_start.elapsed().as_secs_f64();
+    info!("Memetic: population initialized in {:.1}s, best={}, worst={}",
+        init_elapsed,
+        population.first().map_or(0, |s| s.service_score),
+        population.last().map_or(0, |s| s.service_score));
+
+    let mut generation = 0u32;
+    let mut global_best = population[0].clone();
+
+    // --- Phase 2: Evolve ---
+    loop {
+        let now = Instant::now();
+        if now >= deadline { break; }
+        let remaining = deadline.saturating_duration_since(now).as_secs_f64();
+        if remaining < 5.0 { break; }
+
+        // Tournament selection: pick 2 parents
+        let p1 = tournament_select(&population, &mut rng);
+        let mut p2 = tournament_select(&population, &mut rng);
+        // Ensure different parents
+        for _ in 0..5 {
+            if p2 != p1 { break; }
+            p2 = tournament_select(&population, &mut rng);
+        }
+
+        // Crossover: take better parent, replace redundant antennas with donor's
+        let offspring = crossover_surgical(
+            &population[p1], &population[p2],
+            k, tau, buildings, candidates, rtree,
+            samples_per_unit, vis_table, &mut rng,
+        );
+        let cross_score = offspring.service_score;
+
+        // Mutation: short SA refinement
+        let mutated = if sa_seconds > 0.0 && offspring.service_score < n_buildings {
+            let sa_budget = sa_seconds.min(remaining - 2.0).max(1.0);
+            let sa_deadline = Instant::now() + std::time::Duration::from_secs_f64(sa_budget);
+            let sa_deadline = std::cmp::min(sa_deadline, deadline);
+            let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
+            simulated_annealing_timed(
+                offspring, tau, buildings, candidates, rtree,
+                sa_deadline, eff_temp, vis_table, samples_per_unit,
+                viz, levy_scale_frac,
+            )
+        } else {
+            offspring
+        };
+
+        // Replace worst in population if offspring is better
+        let worst_score = population.last().map_or(0, |s| s.service_score);
+        if mutated.service_score > worst_score {
+            let pop_len = population.len();
+            population[pop_len - 1] = mutated.clone();
+            population.sort_by(|a, b| b.service_score.cmp(&a.service_score));
+        }
+
+        if mutated.service_score > global_best.service_score {
+            info!("  Gen {}: NEW BEST {} (cross={}, parents=[{}]#{} x [{}]#{})",
+                generation, mutated.service_score, cross_score,
+                population[p1].service_score, p1,
+                population[p2].service_score, p2);
+            global_best = mutated;
+        } else if generation % 5 == 0 {
+            info!("  Gen {}: {} (cross={}, best={}, pop=[{}..{}])",
+                generation, mutated.service_score, cross_score,
+                global_best.service_score,
+                population.first().map_or(0, |s| s.service_score),
+                population.last().map_or(0, |s| s.service_score));
+        }
+
+        generation += 1;
+
+        if global_best.service_score >= n_buildings {
+            info!("  All buildings serviced after {} generations", generation);
+            break;
+        }
+    }
+
+    info!("Memetic complete: {} generations, best score = {}/{}, pop=[{}..{}]",
+        generation, global_best.service_score, n_buildings,
+        population.first().map_or(0, |s| s.service_score),
+        population.last().map_or(0, |s| s.service_score));
+    global_best
+}
+
+/// Tournament selection: pick 3 random individuals, return the index of the best.
+fn tournament_select(population: &[Solution], rng: &mut impl Rng) -> usize {
+    let n = population.len();
+    let mut best_idx = rng.gen_range(0..n);
+    for _ in 0..2 {
+        let idx = rng.gen_range(0..n);
+        if population[idx].service_score > population[best_idx].service_score {
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+/// Crossover: take the better parent, replace its most-redundant antennas
+/// with the other parent's most-unique antennas. This surgically combines
+/// the best traits without destroying the solution structure.
+fn crossover_surgical(
+    parent_a: &Solution,
+    parent_b: &Solution,
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
+    vis_table: Option<&VisibilityTable>,
+    rng: &mut impl Rng,
+) -> Solution {
+    // Better parent is the base, worse parent donates antennas
+    let (base, donor) = if parent_a.service_score >= parent_b.service_score {
+        (parent_a, parent_b)
+    } else {
+        (parent_b, parent_a)
+    };
+
+    // Replace 20-40% of base's antennas with donor's
+    let n_replace = ((k as f64 * (0.2 + rng.gen::<f64>() * 0.2)).round() as usize).max(1).min(k);
+
+    let sampled: Vec<SampledBuilding> = buildings.iter()
+        .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
+        .collect();
+    let n_buildings = buildings.len();
+
+    // Find candidate indices for base solution
+    let find_cand_idx = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    // Build vis_count for base solution
+    let base_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+        base.antennas.iter()
+            .map(|ant| {
+                let ci = find_cand_idx(ant);
+                vt.expand(ci, n_buildings)
+            })
+            .collect()
+    } else {
+        base.antennas.iter()
+            .map(|&ant_pos| {
+                sampled.iter().zip(buildings.iter())
+                    .map(|(sb, bld)| {
+                        sb.samples.iter()
+                            .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut vis_count: Vec<Vec<u8>> = sampled.iter()
+        .map(|sb| vec![0u8; sb.samples.len()])
+        .collect();
+    for sees in &base_sees {
+        for (b, b_sees) in sees.iter().enumerate() {
+            for (s, &v) in b_sees.iter().enumerate() {
+                if v { vis_count[b][s] = vis_count[b][s].saturating_add(1); }
+            }
+        }
+    }
+
+    // Score each base antenna by redundancy (high = safe to remove)
+    let mut redundancy: Vec<(usize, f64)> = (0..k).map(|a| {
+        let mut redundant = 0u32;
+        let mut total = 0u32;
+        for b in 0..n_buildings {
+            for (s, &sees) in base_sees[a][b].iter().enumerate() {
+                if sees {
+                    total += 1;
+                    if vis_count[b][s] > 1 { redundant += 1; }
+                }
+            }
+        }
+        let r = if total > 0 { redundant as f64 / total as f64 } else { 1.0 };
+        (a, r)
+    }).collect();
+    redundancy.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap()); // most redundant first
+
+    // Remove the n_replace most redundant antennas
+    let remove_set: std::collections::HashSet<usize> = redundancy[..n_replace]
+        .iter().map(|&(a, _)| a).collect();
+
+    let mut new_antennas: Vec<Point> = base.antennas.iter().enumerate()
+        .filter(|(i, _)| !remove_set.contains(i))
+        .map(|(_, &p)| p)
+        .collect();
+
+    // Add donor's antennas that are most different from what we kept
+    // (furthest from any kept antenna)
+    let mut donor_ranked: Vec<(usize, f64)> = donor.antennas.iter().enumerate()
+        .map(|(i, &ant)| {
+            let min_dist = new_antennas.iter()
+                .map(|&kept| (kept.x - ant.x).powi(2) + (kept.y - ant.y).powi(2))
+                .fold(f64::MAX, f64::min);
+            (i, min_dist)
+        })
+        .collect();
+    donor_ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap()); // most distant first
+
+    for &(di, _) in donor_ranked.iter().take(n_replace) {
+        new_antennas.push(donor.antennas[di]);
+    }
+
+    // Evaluate the combined solution
+    let serviced = compute_serviced_buildings(&new_antennas, tau, buildings, rtree, samples_per_unit);
+    let score = serviced.len();
+    Solution {
+        antennas: new_antennas,
+        serviced_buildings: serviced,
+        service_score: score,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Iterated greedy: diverse full reconstructions + short SA refinement
 // ---------------------------------------------------------------------------
 

@@ -23,7 +23,8 @@ use crate::live_viz::VizSender;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
-    simulated_annealing_timed, perturb_solution, extract_subset, iterated_greedy,
+    simulated_annealing_timed, perturb_solution, extract_subset,
+    iterated_greedy, memetic_search,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -138,6 +139,16 @@ struct Args {
     /// Recommended: 10-30. Requires --time-budget.
     #[arg(long)]
     iterated_greedy: Option<f64>,
+
+    /// Population-based memetic search. Value is population size (e.g., 10).
+    /// Evolves diverse solutions via crossover (greedy recombination of 2k
+    /// parent antennas) + mutation (short SA). Requires --time-budget.
+    #[arg(long)]
+    memetic: Option<usize>,
+
+    /// SA seconds per generation for memetic/iterated-greedy mutation phase.
+    #[arg(long, default_value = "15")]
+    mutation_sa: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +616,16 @@ fn main() {
                         service_score: prev_score,
                     };
 
-                    let improved = if let Some(sa_secs) = args.iterated_greedy {
+                    let improved = if let Some(pop_size) = args.memetic {
+                        info!("  Memetic search for τ={tau} k={k} ({:.0}s budget, pop={pop_size}, SA={:.0}s/gen)",
+                            time_per, args.mutation_sa);
+                        memetic_search(
+                            solution, k, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, args.sa_temp, vis_table.as_deref(),
+                            args.greedy_spu, args.levy_scale, pop_size,
+                            args.mutation_sa, viz_sender.as_ref(),
+                        )
+                    } else if let Some(sa_secs) = args.iterated_greedy {
                         info!("  Iterated greedy for τ={tau} k={k} ({:.0}s budget, SA={sa_secs:.0}s/iter)", time_per);
                         iterated_greedy(
                             solution, k, tau, &buildings, &candidates, &rtree,
