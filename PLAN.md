@@ -35,12 +35,21 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Cross-pollination** — extract_subset (greedy-drop) seeds smaller-k from larger-k solutions (#32)
 - [x] **SA regression fix** — consistent SPU across greedy/SA/vis_table, verification guard keeps better of pre-SA/SA (#33)
 - [x] **Exact vis_table** — removed shadow map pre-filter from precompute; direct `is_visible()` for all pairs, eliminates ~40% false negatives in dense envs (#34)
-- [x] **Live visualization** — SSE-based browser dashboard for real-time solver state (`--live-viz`)
+- [x] **Live visualization** — SSE-based browser dashboard for real-time solver state (`--live-viz`) (#35)
+- [x] **Levy flight SA moves** — exponential distance distribution, temperature-adaptive scale
+- [x] **Gradient-guided SA moves** — pull toward uncovered perimeter of near-threshold buildings
+- [x] **Spatial hash grid** — O(1) nearest-candidate lookup for gradient/gap moves
+- [x] **Adaptive restart strategy** — `--sa-restart never/adaptive/reheat/always`, `--sa-stagnation`
+- [x] **`--sequential` flag** — force sequential SA for benchmarking without `--live-viz` overhead
+- [x] **Swap move** — exchange positions of two antennas simultaneously (5%)
+- [x] **Gap analysis move** — target building with largest τ-coverage gap (5%)
+- [x] **Chain relocation** — after accepting a move, also relocate most-overlapping antenna (10% of accepts)
+- [x] **Large Neighborhood Search** — destroy-and-repair local regions every 5000 iters
 - [x] **Autoresearch framework** — autonomous solver parameter tuning
 - [x] **Animate binary** — HTML convergence animation with interactive playback
-- [x] 70 tests passing
+- [x] 66 tests passing
 
-## Current Performance (synthetic benchmarks, March 25 2026)
+## Current Performance (synthetic benchmarks, March 26 2026)
 
 ### Solution quality
 
@@ -49,11 +58,11 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 | 50 buildings (sparse) | 100% | 100% | 100% | — | — |
 | 200 buildings (dense) | 100% | 100% | 88% (SA+GRASP) | 100% | — |
 | 500 buildings (sparse) | 100% | 100% | 77% (SA+GRASP) | 100% | 100% |
-| 750 buildings | 100% | 100% | 57% (SA+GRASP) | 98% | 100% |
+| 750 buildings | 100% | 100% | 57% (SA+GRASP) | 98% | 62% (SA+LNS) |
 
 - τ=0.3/0.5: greedy alone achieves 100% on all tested datasets; SA is skipped.
-- τ=0.7: greedy + GRASP + SA with restart loop. Hardest sub-problems: high τ + low k + dense layouts.
-- Zero verification losses observed with SPU=3.0.
+- τ=0.7 k=25 on 750 buildings: 463/750 (62%) with gradient+Levy+LNS, up from 446 (59%) with uniform random.
+- SA move improvements (5 min, sequential): uniform 446 → +Levy 454 → +gradient 460 → +swap/gap/chain/LNS 463.
 
 ### Runtime (500 buildings, spacing=5.0, with precomputed visibility table)
 

@@ -52,22 +52,32 @@ Lazy evaluation with a priority queue reduces evaluations from O(k × C) to O(k 
 
 At low k, every antenna placement is critical. GRASP (Greedy Randomized Adaptive Search Procedure) randomizes the greedy by picking from a Restricted Candidate List (RCL) of near-best candidates (α=0.3, admitting candidates within 30% of best gain). We run 10-20 starts and apply backtracking refinement (try removing and re-placing each antenna) to each.
 
-**3. Simulated annealing** — O(iterations × buildings × samples)
+**3. Simulated annealing** — gradient-guided with Levy flight
 
-SA refines the best solution by randomly repositioning antennas. Three move types:
-- 10% slide: reposition on same building's perimeter
-- 50% targeted: move to a near-threshold building's perimeter (coverage ∈ [τ-0.2, τ))
-- 40% global: move to any candidate position
+SA refines the best solution with a temperature-adaptive mix of intelligent move types:
 
-Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) lookups instead of geometric queries. 300K iterations base (scaled 3x for τ ≥ 0.6).
+- **Gradient pull** (20-60%, increases as temp drops): picks a random near-threshold building, computes the centroid of its uncovered perimeter samples, and moves the antenna toward that centroid using a spatial hash grid (`CandidateGrid`) for O(1) nearest-candidate lookup.
+- **Levy flight** (variable %): exponential distance distribution scaled by temperature. Hot = explore far, cold = refine locally. `--levy-scale` controls the base scale (default 10% of bbox diagonal).
+- **Gap analysis** (5%): targets the building with the largest `τ - coverage` gap.
+- **Swap** (5%): exchanges positions of two antennas simultaneously.
+- **Targeted** (20%): moves to a random near-threshold building's perimeter.
+- **Slide** (10%): repositions on the same building.
+- **Chain relocation** (10% of accepted moves): after accepting a move, also relocates the most-overlapping antenna.
+- **Large Neighborhood Search** (every 5000 iters): removes all antennas in a local region (2-6), re-places via mini greedy, accepts if improved.
 
-**4. SA restart loop** (`sa_restart_loop`) — anytime algorithm
+Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) lookups.
 
-When `--time-budget` is set, SA runs as a restart loop. Each phase runs time-based SA (`simulated_annealing_timed`) until a phase deadline. Between phases, the solver starts from either a perturbed best solution (60% of restarts, removing 20-50% of antennas and re-placing via GRASP) or a fresh GRASP construction (40%). More time = more restarts = better solutions.
+**4. SA restart strategies** — configurable via `--sa-restart`
 
-**5. Dynamic scheduler** — parallel SA across sub-problems
+- `never` (default): single continuous SA run with auto-calibrated cooling rate.
+- `adaptive`: perturb/GRASP restarts, switching to reheat after stagnation.
+- `reheat`: always restart from global best with fresh temperature.
+- `always`: always perturb/GRASP (never reheat).
 
-The `Scheduler` coordinates workers across all 9 sub-problems. After greedy produces baselines, workers repeatedly pick the highest-priority sub-problem (based on score gap × τ difficulty weight × staleness discount) and run one SA restart phase. This ensures compute time goes where it helps most.
+**5. Parallel / sequential modes**
+
+- Default (`--time-budget` without `--sequential`): parallel SA workers via `Scheduler`, each grabbing the highest-priority sub-problem.
+- Sequential (`--sequential` or `--live-viz`): single-threaded SA restart loop per sub-problem, useful for debugging and benchmarking.
 
 ### Quality results (synthetic benchmarks, k=5,10,25)
 
@@ -76,9 +86,18 @@ The `Scheduler` coordinates workers across all 9 sub-problems. After greedy prod
 | 50 buildings (sparse) | 100% | — | 100% | 70% | 100% |
 | 200 buildings (dense) | 63% | 100% | 76% | 21% | 88% |
 | 500 buildings (sparse) | 54% | 100% | 68% | 15% | 77% |
-| 750 buildings | 41% | 98% | 48% | 9% | 57% |
+| 750 buildings | 41% | 98% | 48% | 9% | 62% |
 
-SA typically doubles the greedy score for τ=0.7. The hardest sub-problems are high τ + low k + dense layouts.
+SA move improvement progression (τ=0.7 k=25, 750 buildings, 5 min):
+
+| Configuration | Score | Change |
+|--------------|-------|--------|
+| Uniform random (old) | 446 | baseline |
+| + Levy flight 0.1 | 454 | +8 |
+| + Gradient-guided moves | 460 | +14 |
+| + Swap, gap, chain, LNS | 463 | +17 |
+
+The hardest sub-problems are high τ + low k + dense layouts.
 
 ## Latency
 
@@ -122,6 +141,11 @@ Well within the 24-hour competition window for any realistic dataset size.
 | Time-based SA restarts | Anytime algorithm, fills available time | #31 |
 | Dynamic scheduler | Prioritizes highest-gap sub-problems | #31 |
 | SA regression guard | Verifies both pre-SA and SA solutions, keeps better | #33 |
+| Gradient-guided moves | +14 buildings on hardest benchmark | #35+ |
+| Levy flight distance | Temperature-adaptive move radius | #35+ |
+| Spatial hash grid | O(1) nearest-candidate for gradient | #35+ |
+| Swap + gap + chain moves | Structured multi-antenna moves | #35+ |
+| Large Neighborhood Search | Destroy-and-repair for escaping local optima | #35+ |
 | Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
 | Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
 | Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |

@@ -72,14 +72,25 @@ Before solving any sub-problem, we precompute visibility between every candidate
 
 ### 6. Simulated Annealing Refinement (`src/optimizer.rs`)
 
-Enabled by default. Three move types per iteration:
-- 10% slide: reposition on the same building's perimeter
-- 50% targeted: move to a near-threshold building's perimeter (coverage in [τ-0.2, τ))
-- 40% global: pick any candidate position
+Enabled by default. Temperature-adaptive mix of 7 move types:
 
-Warm-started from greedy/GRASP. 300K iterations base (scaled 3x for τ ≥ 0.6). Uses precomputed visibility table for O(1) lookups.
+| Move | Frequency | Description |
+|------|-----------|-------------|
+| Slide | 10% | Reposition on same building's perimeter |
+| Gradient | 20→60% (increases as temp drops) | Pull toward uncovered perimeter of a random near-threshold building, find nearest candidate via spatial grid |
+| Gap analysis | 5% | Move to the building with the largest `τ - coverage` gap |
+| Swap | 5% | Exchange positions of two antennas simultaneously |
+| Targeted | 20% | Move to a random near-threshold building's perimeter |
+| Levy flight | remainder | Exponential distance distribution (temperature-adaptive scale) |
+| Chain relocation | 10% of accepts | After accepting a move, also relocate the most overlapping antenna |
 
-**Time-based mode** (`--time-budget`): SA runs as a restart loop — each phase runs until a per-phase deadline, then the solver perturbs the best solution (60%) or constructs a fresh GRASP start (40%) and runs another phase. More time = more restarts = better solutions.
+Additionally, every 5000 iterations: **Large Neighborhood Search (LNS)** — remove all antennas in a local region (2-6), re-place via mini greedy, accept if improved.
+
+**Levy flight** (`--levy-scale`): Move distance follows an exponential distribution scaled by temperature. Hot = explore far, cold = refine locally. Default scale = 10% of bounding box diagonal.
+
+Uses precomputed visibility table for O(1) lookups. Spatial hash grid (`CandidateGrid`) for O(1) nearest-candidate queries in gradient/gap moves.
+
+**Time-based mode** (`--time-budget`): SA runs continuously until the deadline with auto-calibrated cooling rate. Configurable restart strategy (`--sa-restart`).
 
 ### 7. Dynamic Scheduler (`src/scheduler.rs`)
 
@@ -147,20 +158,16 @@ The solver runs a quick greedy+SA pass (~30s per sub-problem), then spends the r
 # Build (release)
 cargo build --release
 
-# Generate a synthetic test dataset
-cargo run --release --bin gen_dataset -- \
-  --num-buildings 200 --area 1000 --output data/test.json
-
-# Solve all 9 sub-problems
-./target/release/giscup-2026 \
-  --input data/test.json \
+# Quick demo with live visualization dashboard
+# (open http://127.0.0.1:9876/ in a browser to watch SA in real-time)
+cargo run --release -- \
+  --input data/benchmarks/very_large.json \
   --output submission.txt \
-  --tau 0.3,0.5,0.7 \
-  --k 50,100,200 \
-  --spacing 5.0
+  --tau 0.7 --k 25 --spacing 5.0 \
+  --time-budget 300 --live-viz
 
-# With time-based SA restarts (anytime algorithm — more time = better)
-./target/release/giscup-2026 \
+# Solve all 9 sub-problems (competition mode)
+RUST_LOG=info ./target/release/giscup-2026 \
   --input data/test.json \
   --output submission.txt \
   --tau 0.3,0.5,0.7 \
@@ -204,7 +211,11 @@ cargo test
 | `--sa-iters` | `300000` | SA iteration count (scaled 3x for τ ≥ 0.6) |
 | `--sa-temp` | `5.0` | SA initial temperature (scaled 2x for τ ≥ 0.6) |
 | `--sa-cooling` | `0.9999` | SA cooling rate (used only when `--time-budget` is not set) |
-| `--time-budget` | `0` | Total time budget in seconds. When set, SA uses time-based restarts. 0 = disabled |
+| `--sa-restart` | `never` | Restart strategy: `never`, `adaptive`, `reheat`, `always` |
+| `--sa-stagnation` | `2` | Failed restarts before adaptive switches to reheat |
+| `--levy-scale` | `0.1` | Levy flight scale as fraction of bbox diagonal. 0 = uniform random |
+| `--time-budget` | `0` | Total time budget in seconds. 0 = use fixed `--sa-iters` |
+| `--sequential` | `false` | Force sequential SA (no parallel workers). Auto-enabled with `--live-viz` |
 | `--profile` | `false` | Print detailed phase timing breakdown |
 | `--visualize-dir` | *(none)* | Directory for SVG visualizations (created automatically) |
 | `--live-viz` | *(none)* | Start real-time browser dashboard on localhost (optional port, default 9876) |
