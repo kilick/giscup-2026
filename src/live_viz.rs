@@ -12,7 +12,7 @@
 //! # Open http://127.0.0.1:9876/ in a browser
 //! ```
 
-use crate::geometry::{Point, Polygon};
+use crate::geometry::Polygon;
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -53,21 +53,17 @@ pub struct VizSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum VizPhase {
-    Greedy { placed: usize, total: usize },
     SA,
     SATimed,
     SARestart { restart_num: u32 },
-    Done,
 }
 
 impl VizPhase {
     fn as_str(&self) -> &'static str {
         match self {
-            VizPhase::Greedy { .. } => "greedy",
             VizPhase::SA => "sa",
             VizPhase::SATimed => "sa_timed",
             VizPhase::SARestart { .. } => "sa_restart",
-            VizPhase::Done => "done",
         }
     }
 }
@@ -80,9 +76,6 @@ impl VizSnapshot {
         s.push('{');
         write!(s, "\"phase\":\"{}\",", self.phase.as_str()).unwrap();
         match &self.phase {
-            VizPhase::Greedy { placed, total } => {
-                write!(s, "\"greedy_placed\":{},\"greedy_total\":{},", placed, total).unwrap();
-            }
             VizPhase::SARestart { restart_num } => {
                 write!(s, "\"restart_num\":{},", restart_num).unwrap();
             }

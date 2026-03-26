@@ -27,17 +27,16 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | File | Responsibility |
 |------|---------------|
 | `src/geometry.rs` | `Point`, `Segment`, `Polygon`, `PolygonEnvelope`; `segment_crosses_interior` |
-| `src/visibility.rs` | `is_visible` (two-phase: edge-crossing + midpoint interior check); `compute_coverage`; `compute_edge_visibility` for SVG |
+| `src/visibility.rs` | `is_visible` (two-phase: edge-crossing + midpoint interior check); `compute_coverage_from_set`; `compute_edge_visibility` for SVG |
 | `src/coverage.rs` | `SampledBuilding`, `CoverageState` — incremental union coverage tracking; `marginal_gain_from_table` |
 | `src/precompute.rs` | `VisibilityTable` — precomputed visibility bitsets for all candidate-building pairs (exact `is_visible` per pair) |
-| `src/shadowmap.rs` | `ShadowMap` — 1D depth buffer (unused in solver pipeline; retained for its own unit tests) |
-| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing`, `simulated_annealing_timed`, `sa_restart_loop`, `perturb_solution`, `extract_subset`, `compute_serviced_buildings` |
+| `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots_spu`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing`, `simulated_annealing_timed`, `sa_restart_loop`, `perturb_solution`, `extract_subset`, `compute_serviced_buildings` |
 | `src/scheduler.rs` | `Scheduler`, `SubProblemState` — dynamic parallel SA worker coordination across sub-problems |
 | `src/live_viz.rs` | Real-time SSE visualization dashboard (`--live-viz`); streams solver state to browser via `std::net` |
 | `src/io.rs` | JSON/CSV input parsing (with CCW normalization); submission output formatting |
 | `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
 | `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler |
-| `src/tests.rs` | 70 edge-case tests — run these before committing anything |
+| `src/tests.rs` | 53 edge-case tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
 | `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |
 | `src/bin/animate.rs` | HTML convergence animation with interactive playback |
@@ -76,7 +75,7 @@ generate_candidates(&buildings, spacing, &rtree) → candidates: Vec<Candidate>
 VisibilityTable::build(candidates, buildings, ...) → vis_table  (exact is_visible per pair)
                    ↓
 Quick pass — for each τ:
-  greedy_placement_with_snapshots(k_max, tau, ...) → Vec<Solution>
+  greedy_placement_with_snapshots_spu(k_max, tau, ...) → Vec<Solution>
                    ↓
   For each k:
     [if k ≤ 25] grasp_construction × N starts + backtracking → best Solution

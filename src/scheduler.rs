@@ -23,8 +23,6 @@ pub struct SubProblemState {
     pub total_restarts: usize,
     /// Original IDs for output formatting.
     pub original_ids: Vec<String>,
-    /// Verified score (from the quick pass verification).
-    pub verified_score: usize,
     /// Greedy score (for reporting).
     pub greedy_score: usize,
 }

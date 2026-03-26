@@ -770,7 +770,7 @@ mod concave_tests {
 #[cfg(test)]
 mod brute_force {
     use crate::geometry::*;
-    use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots};
+    use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
     use crate::visibility::compute_coverage_from_set;
     use rstar::RTree;
 
@@ -855,8 +855,8 @@ mod brute_force {
         let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
-        let greedy_solutions = greedy_placement_with_snapshots(
-            k, tau, &buildings, &cands, &rtree, &[],
+        let greedy_solutions = greedy_placement_with_snapshots_spu(
+            k, tau, &buildings, &cands, &rtree, &[], 2.0,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -886,8 +886,8 @@ mod brute_force {
         let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
-        let greedy_solutions = greedy_placement_with_snapshots(
-            k, tau, &buildings, &cands, &rtree, &[],
+        let greedy_solutions = greedy_placement_with_snapshots_spu(
+            k, tau, &buildings, &cands, &rtree, &[], 2.0,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -923,8 +923,8 @@ mod brute_force {
         let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
-        let greedy_solutions = greedy_placement_with_snapshots(
-            k, tau, &buildings, &cands, &rtree, &[],
+        let greedy_solutions = greedy_placement_with_snapshots_spu(
+            k, tau, &buildings, &cands, &rtree, &[], 2.0,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -961,8 +961,8 @@ mod brute_force {
         let cand_points: Vec<Point> = cands.iter().map(|c| c.position).collect();
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
-        let greedy_solutions = greedy_placement_with_snapshots(
-            k, tau, &buildings, &cands, &rtree, &[],
+        let greedy_solutions = greedy_placement_with_snapshots_spu(
+            k, tau, &buildings, &cands, &rtree, &[], 2.0,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,

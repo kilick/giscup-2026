@@ -97,7 +97,7 @@ pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
     let mut original_ids = Vec::new();
     let mut seq_idx: usize = 0;
 
-    for (line_idx, line) in content.lines().enumerate() {
+    for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
