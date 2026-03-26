@@ -44,6 +44,7 @@ impl Point {
     }
 
     /// Cross product of vectors (self→a) × (self→b).
+    #[cfg(test)]
     #[inline]
     pub fn cross(self, a: Point, b: Point) -> f64 {
         (a.x - self.x) * (b.y - self.y) - (a.y - self.y) * (b.x - self.x)
@@ -248,8 +249,7 @@ impl Polygon {
         (min_x, min_y, max_x, max_y)
     }
 
-    /// Centroid of the polygon.
-    #[allow(dead_code)]
+    /// Centroid of the polygon (average of vertices).
     pub fn centroid(&self) -> Point {
         let n = self.vertices.len() as f64;
         let sx: f64 = self.vertices.iter().map(|v| v.x).sum();

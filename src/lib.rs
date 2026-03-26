@@ -10,6 +10,5 @@ pub mod io;
 pub mod live_viz;
 pub mod optimizer;
 pub mod precompute;
-pub mod shadowmap;
 pub mod svg;
 pub mod visibility;

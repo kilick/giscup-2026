@@ -11,7 +11,6 @@ mod live_viz;
 mod optimizer;
 mod precompute;
 mod scheduler;
-mod shadowmap;
 mod svg;
 mod visibility;
 #[cfg(test)]
@@ -649,7 +648,6 @@ fn main() {
                     restarts_since_improvement: 0,
                     total_restarts: 0,
                     original_ids: original_ids.clone(),
-                    verified_score: *verified_score,
                     greedy_score: *greedy_score,
                 });
             }

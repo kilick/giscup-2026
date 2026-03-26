@@ -13,7 +13,7 @@
 use clap::Parser;
 use giscup_2026::geometry::PolygonEnvelope;
 use giscup_2026::io::parse_input;
-use giscup_2026::optimizer::{generate_candidates, greedy_placement_with_snapshots};
+use giscup_2026::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
 use rstar::RTree;
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -411,13 +411,14 @@ fn main() {
     );
 
     // Run greedy with snapshots
-    let solutions = greedy_placement_with_snapshots(
+    let solutions = greedy_placement_with_snapshots_spu(
         args.k,
         args.tau,
         &buildings,
         &candidates,
         &rtree,
         &snapshot_ks,
+        2.0,
     );
 
     // Build frame list: frame 0 is the empty state

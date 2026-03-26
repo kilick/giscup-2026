@@ -229,22 +229,6 @@ fn deduplicate_candidates(mut candidates: Vec<Candidate>, radius: f64) -> Vec<Ca
 // ---------------------------------------------------------------------------
 
 /// Run greedy up to `k` antennas, capturing snapshots at the given `snapshot_ks`.
-///
-/// `snapshot_ks` must be sorted ascending and all ≤ k.
-/// Returns one Solution per snapshot_k (in order), plus the final solution at k.
-/// If `snapshot_ks` is empty, returns only the final solution at k.
-pub fn greedy_placement_with_snapshots(
-    k: usize,
-    tau: f64,
-    buildings: &[Polygon],
-    candidates: &[Candidate],
-    rtree: &RTree<PolygonEnvelope>,
-    snapshot_ks: &[usize],
-) -> Vec<Solution> {
-    greedy_placement_with_snapshots_spu(k, tau, buildings, candidates, rtree, snapshot_ks, 2.0)
-}
-
-/// Like `greedy_placement_with_snapshots` but with configurable `samples_per_unit`.
 /// Lower values (e.g. 0.5) run ~4x faster with slightly less accurate candidate ranking.
 pub fn greedy_placement_with_snapshots_spu(
     k: usize,
@@ -600,7 +584,7 @@ pub fn backtracking_refinement(
                 // Test full score with the swap
                 solution.antennas[i] = new_pos;
                 let mut full_state = CoverageState::new(buildings, rtree, samples_per_unit);
-                for (j, &ant) in solution.antennas.iter().enumerate() {
+                for &ant in solution.antennas.iter() {
                     if let Some(vt) = vis_table {
                         full_state.place_antenna_from_table(find_cand(&ant), tau, vt);
                     } else {
@@ -1189,7 +1173,7 @@ pub fn simulated_annealing_timed(
             mn_x = mn_x.min(c.position.x); mn_y = mn_y.min(c.position.y);
             mx_x = mx_x.max(c.position.x); mx_y = mx_y.max(c.position.y);
         }
-        ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt() * 0.1
+        ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt() * levy_scale_frac
     };
 
     let mut near_threshold: Vec<usize> = Vec::new();
@@ -1922,8 +1906,8 @@ mod tests {
         let candidates = generate_candidates(&buildings, 2.0, &rtree);
 
         // Run up to k=2 with a snapshot at k=1
-        let solutions = greedy_placement_with_snapshots(
-            2, 0.20, &buildings, &candidates, &rtree, &[1],
+        let solutions = greedy_placement_with_snapshots_spu(
+            2, 0.20, &buildings, &candidates, &rtree, &[1], 2.0,
         );
 
         // Should return 2 solutions: snapshot at k=1 and final at k=2
@@ -1951,7 +1935,7 @@ mod tests {
         let candidates = generate_candidates(&buildings, 3.0, &rtree);
 
         let mut greedy_solutions =
-            greedy_placement_with_snapshots(5, 0.3, &buildings, &candidates, &rtree, &[]);
+            greedy_placement_with_snapshots_spu(5, 0.3, &buildings, &candidates, &rtree, &[], 2.0);
         let greedy = greedy_solutions.pop().unwrap();
         let greedy_score = greedy.service_score;
         let greedy_k = greedy.antennas.len(); // may be < 5 if greedy stops early

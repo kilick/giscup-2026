@@ -24,6 +24,7 @@ pub const DEFAULT_MIN_ARC: f64 = 0.1;
 /// all buildings in `buildings`.
 ///
 /// Uses adaptive binary-search sampling (see module doc).  Returns [0, 1].
+#[cfg(test)]
 pub fn compute_coverage(
     antenna: Point,
     target: &Polygon,
@@ -34,6 +35,7 @@ pub fn compute_coverage(
 }
 
 /// Like [`compute_coverage`] but with an explicit minimum arc resolution.
+#[cfg(test)]
 pub fn compute_coverage_adaptive(
     antenna: Point,
     target: &Polygon,
@@ -67,6 +69,7 @@ pub fn compute_coverage_adaptive(
 /// 2. For every adjacent pair whose visibility differs, binary-search the
 ///    transition parameter to within `min_arc / edge_len`.
 /// 3. Accumulate the lengths of all visible intervals.
+#[cfg(test)]
 fn visible_length_of_edge(
     antenna: Point,
     edge: Segment,
@@ -135,6 +138,7 @@ fn visible_length_of_edge(
 ///
 /// `vis_lo` is the known visibility at `t_lo`.  We search until the bracket
 /// is narrower than `min_dt` and return the midpoint.
+#[cfg(test)]
 #[inline]
 fn binary_search_transition(
     antenna: Point,

@@ -26,8 +26,6 @@ pub struct BuildingVis {
     pub building_idx: usize,
     /// Packed bits: bit `s` is 1 iff the candidate can see sample `s`.
     pub bits: Vec<u64>,
-    /// Pre-summed total weight of visible samples.
-    pub visible_weight: f64,
 }
 
 impl BuildingVis {
@@ -50,8 +48,6 @@ pub struct VisibilityTable {
     entries: Vec<Vec<BuildingVis>>,
     /// Number of samples per building (for bounds checking).
     pub sample_counts: Vec<usize>,
-    /// Centroids used for range filtering.
-    centroids: Vec<Point>,
 }
 
 impl VisibilityTable {
@@ -68,12 +64,7 @@ impl VisibilityTable {
     ) -> Self {
         let n_buildings = buildings.len();
 
-        let centroids: Vec<Point> = buildings.iter().map(|b| {
-            let n = b.vertices.len() as f64;
-            let sx: f64 = b.vertices.iter().map(|v| v.x).sum();
-            let sy: f64 = b.vertices.iter().map(|v| v.y).sum();
-            Point::new(sx / n, sy / n)
-        }).collect();
+        let centroids: Vec<Point> = buildings.iter().map(|b| b.centroid()).collect();
 
         let sample_counts: Vec<usize> = sampled.iter().map(|sb| sb.samples.len()).collect();
 
@@ -102,13 +93,11 @@ impl VisibilityTable {
                     let n_samples = sb.samples.len();
                     let n_words = (n_samples + 63) / 64;
                     let mut bits = vec![0u64; n_words];
-                    let mut vis_weight = 0.0_f64;
                     let mut any_visible = false;
 
-                    for (si, &(pt, weight)) in sb.samples.iter().enumerate() {
+                    for (si, &(pt, _weight)) in sb.samples.iter().enumerate() {
                         if is_visible(cand.position, pt, sb.id, buildings, rtree) {
                             bits[si / 64] |= 1u64 << (si % 64);
-                            vis_weight += weight;
                             any_visible = true;
                         }
                     }
@@ -117,7 +106,6 @@ impl VisibilityTable {
                         bvs.push(BuildingVis {
                             building_idx: bid,
                             bits,
-                            visible_weight: vis_weight,
                         });
                     }
                 }
@@ -138,15 +126,7 @@ impl VisibilityTable {
             total_entries as f64 / candidates.len().max(1) as f64,
         );
 
-        Self { entries, sample_counts, centroids }
-    }
-
-    /// Get the visibility bitset for a candidate–building pair.
-    /// Returns `None` if the building is out of range.
-    pub fn get(&self, cand_idx: usize, building_idx: usize) -> Option<&BuildingVis> {
-        self.entries[cand_idx]
-            .iter()
-            .find(|bv| bv.building_idx == building_idx)
+        Self { entries, sample_counts }
     }
 
     /// Get the list of buildings this candidate can see at least one sample of.
@@ -169,10 +149,5 @@ impl VisibilityTable {
         }
 
         result
-    }
-
-    /// Get building centroids (for range computations).
-    pub fn centroids(&self) -> &[Point] {
-        &self.centroids
     }
 }

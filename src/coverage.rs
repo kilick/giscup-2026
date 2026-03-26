@@ -111,13 +111,7 @@ impl<'a> CoverageState<'a> {
         let coverage = vec![0.0; buildings.len()];
         let serviced = vec![false; buildings.len()];
 
-        // Precompute centroids (average of vertices) for range-limited evaluation.
-        let centroids: Vec<Point> = buildings.iter().map(|b| {
-            let n = b.vertices.len() as f64;
-            let sx: f64 = b.vertices.iter().map(|v| v.x).sum();
-            let sy: f64 = b.vertices.iter().map(|v| v.y).sum();
-            Point::new(sx / n, sy / n)
-        }).collect();
+        let centroids: Vec<Point> = buildings.iter().map(|b| b.centroid()).collect();
 
         Self { sampled, visible, coverage, serviced, centroids, buildings, rtree }
     }
@@ -138,6 +132,7 @@ impl<'a> CoverageState<'a> {
     /// Tau-aware early termination is preserved for the binary check. The fractional
     /// contribution uses whatever `new_vis_len` was computed up to the early-exit
     /// point — a consistent lower bound that preserves candidate ranking.
+    #[cfg(test)]
     pub fn marginal_gain(&self, antenna: Point, tau: f64) -> (usize, OrderedFloat<f64>) {
         self.marginal_gain_ranged(antenna, tau, None)
     }
