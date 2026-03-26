@@ -676,6 +676,7 @@ fn sa_pick_move(
     antenna_building: &[usize],
     antenna_cand_idx: &[usize],
     near_threshold: &[usize],
+    gap_building: Option<usize>,
     coverage: &[f64],
     vis_count: &[Vec<u8>],
     antenna_sees: &[Vec<Vec<bool>>],
@@ -691,7 +692,36 @@ fn sa_pick_move(
 
     let roll = rng.gen::<f64>();
 
-    if roll < 0.05 && k >= 2 {
+    if roll < 0.05 && gap_building.is_some() {
+        // Gap analysis: move to the nearest candidate to the worst-gap building's
+        // uncovered centroid. Deterministic, focused on the hardest building.
+        let b = gap_building.unwrap();
+        let mut cx = 0.0f64;
+        let mut cy = 0.0f64;
+        let mut cw = 0.0f64;
+        for (s, &(pt, w)) in sampled[b].samples.iter().enumerate() {
+            if vis_count[b][s] == 0 {
+                cx += pt.x * w;
+                cy += pt.y * w;
+                cw += w;
+            }
+        }
+        if cw > 0.0 {
+            cx /= cw;
+            cy /= cw;
+            let ci = cand_grid.nearest(cx, cy, candidates, rng.gen_range(0..candidates.len()));
+            (ci, 2, None) // counted as targeted
+        } else {
+            // All samples are covered — fall through to targeted
+            let bld_cands = &cands_by_building[b];
+            let ci = if bld_cands.is_empty() {
+                rng.gen_range(0..candidates.len())
+            } else {
+                bld_cands[rng.gen_range(0..bld_cands.len())]
+            };
+            (ci, 2, None)
+        }
+    } else if roll < 0.10 && k >= 2 {
         // Swap: exchange positions with a random other antenna
         let mut partner = rng.gen_range(0..k);
         if partner == ant_idx {
@@ -700,7 +730,7 @@ fn sa_pick_move(
         // Move ant_idx to partner's current candidate
         let ci = antenna_cand_idx[partner];
         (ci, 3, Some(partner))
-    } else if roll < 0.05 + 0.10 {
+    } else if roll < 0.20 {
         // Slide: reposition on same building
         let bld = antenna_building[ant_idx];
         let bld_cands = &cands_by_building[bld];
@@ -710,7 +740,7 @@ fn sa_pick_move(
             bld_cands[rng.gen_range(0..bld_cands.len())]
         };
         (ci, 0, None)
-    } else if roll < 0.05 + 0.10 + grad_frac && !near_threshold.is_empty() {
+    } else if roll < 0.20 + grad_frac && !near_threshold.is_empty() {
         // Gradient: pick ONE near-threshold building, pull toward its uncovered
         // perimeter. Cheap (one building's samples) but still directional.
         let b = near_threshold[rng.gen_range(0..near_threshold.len())];
@@ -743,7 +773,7 @@ fn sa_pick_move(
             };
             (ci, 1, None)
         }
-    } else if roll < 0.05 + 0.10 + grad_frac + 0.25 && !near_threshold.is_empty() {
+    } else if roll < 0.20 + grad_frac + 0.20 && !near_threshold.is_empty() {
         // Targeted: pick a near-threshold building, move to its perimeter
         let target_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
         let bld_cands = &cands_by_building[target_bld];
@@ -926,6 +956,7 @@ pub fn simulated_annealing(
     // buildings most likely to be pushed over the threshold by repositioning
     // an antenna. Refreshed every 500 iterations.
     let mut near_threshold: Vec<usize> = Vec::new();
+    let mut gap_building: Option<usize> = None;
     let refresh_interval = 500;
 
     // Spatial grid for fast nearest-candidate lookup in gradient moves.
@@ -942,12 +973,21 @@ pub fn simulated_annealing(
     let _redundancy_placeholder = 0; // reserved for future use
 
     for iter in 0..max_iterations {
-        // Refresh near-threshold list (cheap, every 500 iters)
+        // Refresh near-threshold list and gap building (cheap, every 500 iters)
         if iter % refresh_interval == 0 {
             near_threshold.clear();
+            let mut worst_gap = 0.0f64;
+            gap_building = None;
             for b in 0..n_buildings {
                 if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
                     near_threshold.push(b);
+                }
+                if !serviced[b] {
+                    let gap = tau - coverage[b];
+                    if gap > worst_gap {
+                        worst_gap = gap;
+                        gap_building = Some(b);
+                    }
                 }
             }
         }
@@ -958,7 +998,7 @@ pub fn simulated_annealing(
             cur_pos, ant_idx, k, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
             &antenna_cand_idx,
-            &near_threshold, &coverage, &vis_count, &antenna_sees,
+            &near_threshold, gap_building, &coverage, &vis_count, &antenna_sees,
             &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
         moves_total += 1;
@@ -1280,6 +1320,7 @@ pub fn simulated_annealing_timed(
     };
 
     let mut near_threshold: Vec<usize> = Vec::new();
+    let mut gap_building: Option<usize> = None;
     let refresh_interval = 500;
 
     let cand_grid = CandidateGrid::build(candidates, levy_scale.max(50.0));
@@ -1328,12 +1369,21 @@ pub fn simulated_annealing_timed(
             }
         }
 
-        // Refresh near-threshold list (cheap, every 500 iters)
+        // Refresh near-threshold list and gap building (cheap, every 500 iters)
         if iter % refresh_interval as u64 == 0 {
             near_threshold.clear();
+            let mut worst_gap = 0.0f64;
+            gap_building = None;
             for b in 0..n_buildings {
                 if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
                     near_threshold.push(b);
+                }
+                if !serviced[b] {
+                    let gap = tau - coverage[b];
+                    if gap > worst_gap {
+                        worst_gap = gap;
+                        gap_building = Some(b);
+                    }
                 }
             }
         }
@@ -1371,7 +1421,7 @@ pub fn simulated_annealing_timed(
             cur_pos, ant_idx, k, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
             &antenna_cand_idx,
-            &near_threshold, &coverage, &vis_count, &antenna_sees,
+            &near_threshold, gap_building, &coverage, &vis_count, &antenna_sees,
             &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
         moves_total += 1;
