@@ -16,8 +16,55 @@ use ordered_float::OrderedFloat;
 use rand::prelude::*;
 use rayon::prelude::*;
 use rstar::RTree;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Spatial grid for fast nearest-candidate lookup
+// ---------------------------------------------------------------------------
+
+/// Simple spatial hash grid for O(1) candidate neighbor queries.
+pub struct CandidateGrid {
+    cell_size: f64,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl CandidateGrid {
+    /// Build a grid from candidate positions. `cell_size` controls resolution.
+    pub fn build(candidates: &[Candidate], cell_size: f64) -> Self {
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, c) in candidates.iter().enumerate() {
+            let gx = (c.position.x / cell_size).floor() as i32;
+            let gy = (c.position.y / cell_size).floor() as i32;
+            cells.entry((gx, gy)).or_default().push(i);
+        }
+        Self { cell_size, cells }
+    }
+
+    /// Find the nearest candidate to `(tx, ty)` by searching a 3x3 neighborhood.
+    /// Returns candidate index, or `fallback` if grid is empty near target.
+    pub fn nearest(&self, tx: f64, ty: f64, candidates: &[Candidate], fallback: usize) -> usize {
+        let gx = (tx / self.cell_size).floor() as i32;
+        let gy = (ty / self.cell_size).floor() as i32;
+        let mut best_ci = fallback;
+        let mut best_d2 = f64::MAX;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(cell) = self.cells.get(&(gx + dx, gy + dy)) {
+                    for &ci in cell {
+                        let d2 = (candidates[ci].position.x - tx).powi(2)
+                                + (candidates[ci].position.y - ty).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_ci = ci;
+                        }
+                    }
+                }
+            }
+        }
+        best_ci
+    }
+}
 
 /// SA restart strategy for the restart loop.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -632,6 +679,7 @@ fn sa_pick_move(
     sampled: &[SampledBuilding],
     tau: f64,
     levy_scale: f64,
+    cand_grid: &CandidateGrid,
     rng: &mut impl Rng,
 ) -> (usize, usize) {
     let temp_frac = (temp / initial_temp).max(0.01);
@@ -670,19 +718,8 @@ fn sa_pick_move(
             let mag = (pull_x * pull_x + pull_y * pull_y).sqrt().max(1e-9);
             let target_x = cur_pos.x + pull_x / mag * step;
             let target_y = cur_pos.y + pull_y / mag * step;
-            // Find closest candidate to target (sample 16 random)
-            let mut best_ci = rng.gen_range(0..candidates.len());
-            let mut best_d2 = f64::MAX;
-            for _ in 0..16 {
-                let ci = rng.gen_range(0..candidates.len());
-                let dx = candidates[ci].position.x - target_x;
-                let dy = candidates[ci].position.y - target_y;
-                let d2 = dx * dx + dy * dy;
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_ci = ci;
-                }
-            }
+            let best_ci = cand_grid.nearest(target_x, target_y, candidates,
+                rng.gen_range(0..candidates.len()));
             (best_ci, 1)
         } else {
             // No uncovered samples on this building — fall back to targeted
@@ -879,6 +916,9 @@ pub fn simulated_annealing(
     let mut near_threshold: Vec<usize> = Vec::new();
     let refresh_interval = 500;
 
+    // Spatial grid for fast nearest-candidate lookup in gradient moves.
+    let cand_grid = CandidateGrid::build(candidates, levy_scale.max(50.0));
+
     info!("SA starting: score = {}, levy_scale = {:.1}", score, levy_scale);
 
     let sa_start = Instant::now();
@@ -906,7 +946,7 @@ pub fn simulated_annealing(
             cur_pos, ant_idx, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
             &near_threshold, &coverage, &vis_count, &antenna_sees,
-            &sampled, tau, levy_scale, &mut rng,
+            &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;
@@ -1185,6 +1225,8 @@ pub fn simulated_annealing_timed(
     let mut near_threshold: Vec<usize> = Vec::new();
     let refresh_interval = 500;
 
+    let cand_grid = CandidateGrid::build(candidates, levy_scale.max(50.0));
+
     info!("SA-timed starting: score = {}, levy_scale = {:.1}, deadline in {:.1}s",
         score, levy_scale, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
 
@@ -1272,7 +1314,7 @@ pub fn simulated_annealing_timed(
             cur_pos, ant_idx, temp, initial_temp,
             candidates, &cands_by_building, &antenna_building,
             &near_threshold, &coverage, &vis_count, &antenna_sees,
-            &sampled, tau, levy_scale, &mut rng,
+            &sampled, tau, levy_scale, &cand_grid, &mut rng,
         );
         moves_total += 1;
         moves_by_type[move_type_idx] += 1;

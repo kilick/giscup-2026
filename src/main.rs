@@ -126,6 +126,11 @@ struct Args {
     /// Set to 0 to use uniform random (old behavior).
     #[arg(long, default_value = "0.1")]
     levy_scale: f64,
+
+    /// Force sequential SA instead of parallel workers during time-budget mode.
+    /// Useful for benchmarking and debugging. Enabled automatically with --live-viz.
+    #[arg(long, default_value = "false")]
+    sequential: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +562,7 @@ fn main() {
         let global_dl = global_deadline.unwrap();
         let remaining = global_dl.saturating_duration_since(Instant::now()).as_secs_f64();
 
-        if remaining > 15.0 && viz_sender.is_some() {
+        if remaining > 15.0 && (viz_sender.is_some() || args.sequential) {
             // ── Live-viz mode: sequential SA restart loop per sub-problem ──
             // Can't share VizSender across parallel workers, so run sequentially.
             timer.start("Sequential SA (live-viz)");
