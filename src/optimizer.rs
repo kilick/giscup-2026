@@ -315,7 +315,8 @@ pub fn greedy_placement_with_snapshots_spu(
         }
         let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
         let n = buildings.len();
-        let divisor = if n >= 5000 { 10.0 }
+        let divisor = if n >= 10000 { 20.0 }
+            else if n >= 5000 { 10.0 }
             else if n >= 3000 { 7.0 }
             else if n >= 1000 { 5.0 }
             else { 3.0 };
@@ -330,6 +331,8 @@ pub fn greedy_placement_with_snapshots_spu(
     let mut snap_iter = snapshot_ks.iter().peekable();
 
     // --- Round 1: evaluate ALL candidates in parallel to seed the heap ---
+    // Process in batches so we can check the deadline between chunks.
+    // Without batching, a single par_iter on 100K+ candidates can block for minutes.
     info!(
         "Greedy round 1/{}: evaluating all {} candidates ({} unserviced buildings){}",
         k, candidates.len(),
@@ -339,25 +342,64 @@ pub fn greedy_placement_with_snapshots_spu(
 
     // Heap entries: (binary_gain, fractional_gain, candidate_index)
     // BinaryHeap is a max-heap with lexicographic ordering on tuples.
-    let mut heap: BinaryHeap<(usize, OrderedFloat<f64>, usize)> = if let Some(vt) = vis_table {
-        candidates
-            .par_iter()
-            .enumerate()
-            .map(|(cand_idx, _)| {
-                let (bg, fg) = state.marginal_gain_from_table(cand_idx, tau, vt);
-                (bg, fg, cand_idx)
-            })
-            .collect()
+    let mut heap: BinaryHeap<(usize, OrderedFloat<f64>, usize)> =
+        BinaryHeap::with_capacity(candidates.len());
+
+    let chunk_size = 2000;
+    let mut round1_interrupted = false;
+    if let Some(vt) = vis_table {
+        // vis_table path: table lookups are fast, but still batch for deadline
+        for chunk_start in (0..candidates.len()).step_by(chunk_size) {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    info!("  Round 1 interrupted by deadline after {} of {} candidates",
+                        chunk_start, candidates.len());
+                    round1_interrupted = true;
+                    break;
+                }
+            }
+            let chunk_end = (chunk_start + chunk_size).min(candidates.len());
+            let chunk_gains: Vec<_> = candidates[chunk_start..chunk_end]
+                .par_iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let cand_idx = chunk_start + i;
+                    let (bg, fg) = state.marginal_gain_from_table(cand_idx, tau, vt);
+                    (bg, fg, cand_idx)
+                })
+                .collect();
+            heap.extend(chunk_gains);
+        }
     } else {
-        candidates
-            .par_iter()
-            .enumerate()
-            .map(|(cand_idx, cand)| {
-                let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
-                (bg, fg, cand_idx)
-            })
-            .collect()
+        // On-the-fly path: expensive is_visible calls, batching is critical
+        for chunk_start in (0..candidates.len()).step_by(chunk_size) {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    info!("  Round 1 interrupted by deadline after {} of {} candidates",
+                        chunk_start, candidates.len());
+                    round1_interrupted = true;
+                    break;
+                }
+            }
+            let chunk_end = (chunk_start + chunk_size).min(candidates.len());
+            let chunk_gains: Vec<_> = candidates[chunk_start..chunk_end]
+                .par_iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let cand_idx = chunk_start + i;
+                    let (bg, fg) = state.marginal_gain_ranged(
+                        candidates[cand_idx].position, tau, max_range,
+                    );
+                    (bg, fg, cand_idx)
+                })
+                .collect();
+            heap.extend(chunk_gains);
+        }
     };
+    if round1_interrupted {
+        info!("  Round 1: evaluated {} of {} candidates before deadline",
+            heap.len(), candidates.len());
+    }
 
     for round in 0..k {
         // Deadline check: return partial solution if time is up
@@ -390,7 +432,11 @@ pub fn greedy_placement_with_snapshots_spu(
         let (best_bg, best_fg, best_idx) = loop {
             let (stale_bg, stale_fg, cand_idx) = match heap.pop() {
                 Some(entry) => entry,
-                None => (0, OrderedFloat(0.0), 0), // shouldn't happen
+                None => {
+                    // Heap exhausted (e.g., round 1 interrupted before any candidates evaluated)
+                    info!("  Heap exhausted at round {}, stopping greedy early", round);
+                    break (0usize, OrderedFloat(0.0), 0usize);
+                }
             };
 
             if round == 0 {
@@ -993,6 +1039,7 @@ pub fn simulated_annealing(
 
     let mut current_antennas = initial.antennas.clone();
     let mut best_antennas = current_antennas.clone();
+    let mut best_serviced = serviced.clone();
     let mut best_score = score;
     let mut temp = initial_temp;
 
@@ -1206,6 +1253,7 @@ pub fn simulated_annealing(
                 if score > best_score {
                     best_score = score;
                     best_antennas = current_antennas.clone();
+                    best_serviced = serviced.clone();
                     info!("  SA iter {} LNS: new best score = {}", iter, best_score);
                 }
             }
@@ -1485,6 +1533,7 @@ pub fn simulated_annealing(
             if score > best_score {
                 best_score = score;
                 best_antennas = current_antennas.clone();
+                best_serviced = serviced.clone();
                 info!("  SA iter {}: new best score = {}", iter, best_score);
             }
         }
@@ -1515,13 +1564,16 @@ pub fn simulated_annealing(
         }}
     }
 
-    // Recompute serviced building IDs for the best antenna set.
-    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree, samples_per_unit);
+    // Build serviced list from tracked best_serviced vec (avoids expensive recompute).
+    let serviced_ids: Vec<usize> = best_serviced.iter().enumerate()
+        .filter(|(_, &s)| s)
+        .map(|(i, _)| i)
+        .collect();
     info!("SA complete: best score = {}", best_score);
 
     Solution {
         antennas: best_antennas,
-        serviced_buildings: best_serviced,
+        serviced_buildings: serviced_ids,
         service_score: best_score,
     }
 }
@@ -1620,6 +1672,7 @@ pub fn simulated_annealing_timed(
 
     let mut current_antennas = initial.antennas.clone();
     let mut best_antennas = current_antennas.clone();
+    let mut best_serviced = serviced.clone();
     let mut best_score = score;
     let mut temp = initial_temp;
 
@@ -1868,6 +1921,7 @@ pub fn simulated_annealing_timed(
                 if score > best_score {
                     best_score = score;
                     best_antennas = current_antennas.clone();
+                    best_serviced = serviced.clone();
                     info!("  SA-timed iter {} LNS: new best score = {}", iter, best_score);
                 }
             }
@@ -2140,6 +2194,7 @@ pub fn simulated_annealing_timed(
             if score > best_score {
                 best_score = score;
                 best_antennas = current_antennas.clone();
+                best_serviced = serviced.clone();
                 info!("  SA-timed iter {}: new best score = {}", iter, best_score);
             }
         }
@@ -2172,12 +2227,16 @@ pub fn simulated_annealing_timed(
         }}
     }
 
-    let best_serviced = compute_serviced_buildings(&best_antennas, tau, buildings, rtree, samples_per_unit);
+    // Build serviced list from tracked best_serviced vec (avoids expensive recompute).
+    let serviced_ids: Vec<usize> = best_serviced.iter().enumerate()
+        .filter(|(_, &s)| s)
+        .map(|(i, _)| i)
+        .collect();
     info!("SA-timed complete: {} iters, best score = {}", iter, best_score);
 
     Solution {
         antennas: best_antennas,
-        serviced_buildings: best_serviced,
+        serviced_buildings: serviced_ids,
         service_score: best_score,
     }
 }

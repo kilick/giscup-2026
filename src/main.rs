@@ -287,7 +287,21 @@ fn main() {
     // ── Generate candidates ──────────────────────────────────────────────────
     timer.start("Generate candidates");
     info!("Generating candidate antenna positions (spacing = {:.2})...", spacing);
-    let candidates = generate_candidates(&buildings, spacing, &rtree);
+    let mut candidates = generate_candidates(&buildings, spacing, &rtree);
+
+    // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
+    // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
+    // Subsampling keeps every N-th candidate for a uniform spatial distribution.
+    let max_candidates = 10_000;
+    if candidates.len() > max_candidates {
+        let step = (candidates.len() as f64 / max_candidates as f64).ceil() as usize;
+        let before = candidates.len();
+        candidates = candidates.into_iter().step_by(step).collect();
+        info!(
+            "Capped candidates: {} → {} (keep every {}th)",
+            before, candidates.len(), step,
+        );
+    }
 
     // ── Precompute visibility table (tau-independent) ─────────────────────
     // Wrapped in Arc so it can be shared with parallel worker threads.
@@ -302,15 +316,17 @@ fn main() {
         let elapsed_so_far = total_start.elapsed().as_secs_f64();
 
         // Adaptive max_range: tighter for denser/larger datasets.
-        //   n < 50:    no range limit
-        //   n < 1000:  diag / 3
-        //   n < 3000:  diag / 5
-        //   n < 5000:  diag / 7
-        //   n >= 5000: diag / 10
+        //   n < 50:     no range limit
+        //   n < 1000:   diag / 3
+        //   n < 3000:   diag / 5
+        //   n < 5000:   diag / 7
+        //   n < 10000:  diag / 10
+        //   n >= 10000: diag / 20
         let max_range: Option<f64> = if n < 50 {
             None
         } else {
-            let divisor = if n >= 5000 { 10.0 }
+            let divisor = if n >= 10000 { 20.0 }
+                else if n >= 5000 { 10.0 }
                 else if n >= 3000 { 7.0 }
                 else if n >= 1000 { 5.0 }
                 else { 3.0 };
@@ -593,10 +609,12 @@ fn main() {
 
                 // Verification guard: verify both pre-SA and SA solutions with
                 // exact visibility and keep whichever is better.
-                // Skip if deadline is near (< 30s remaining).
+                // Skip if deadline is near (< 30s remaining), or for large datasets
+                // where exact verification of all buildings is too expensive.
                 let skip_sa_guard = global_deadline
                     .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || n >= 5000;
 
                 if skip_sa_guard {
                     info!("  Skipping SA verification guard (< 30s remaining)");
@@ -638,10 +656,12 @@ fn main() {
             );
 
             // ── Verification pass ────────────────────────────────────────────
-            // Skip verification if < 30s remain (SA score is close enough).
+            // Skip verification if < 30s remain, or for large datasets with
+            // a time budget (exact verification of 50K+ buildings is too slow).
             let skip_verification = global_deadline
                 .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || (use_time_budget && n >= 5000);
 
             let (verified_score, verified_ids, verified_coverages);
             if skip_verification {
