@@ -233,6 +233,24 @@ fn main() {
         buildings.iter().map(|b| PolygonEnvelope::from_polygon(b)).collect();
     let rtree = RTree::bulk_load(envelopes);
 
+    // ── Compute bounding box (shared by spacing, range, and precompute logic) ──
+    let (bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, bbox_diag) = {
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for b in &buildings {
+            for v in &b.vertices {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+        }
+        let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+        (min_x, min_y, max_x, max_y, diag)
+    };
+    let _ = (bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y); // suppress unused warnings
+    info!("Bounding box diagonal: {:.1}", bbox_diag);
+
     // ── Auto-scale spacing for large datasets ─────────────────────────────
     // More buildings → more candidates → quadratically more precompute work.
     // Scale spacing up to keep candidate counts manageable (~10K target).
@@ -261,62 +279,139 @@ fn main() {
 
     // ── Precompute visibility table (tau-independent) ─────────────────────
     // Wrapped in Arc so it can be shared with parallel worker threads.
+    //
+    // For large datasets, we estimate the cost and skip precompute if it would
+    // consume too much time or memory, falling back to on-the-fly evaluation.
     let vis_table: Option<Arc<VisibilityTable>> = if args.anneal {
         timer.start("Precompute visibility table");
 
-        // Time-aware check: estimate precompute cost and skip if it would blow budget
         let precompute_start = Instant::now();
         let time_budget_secs = args.time_budget as f64;
         let elapsed_so_far = total_start.elapsed().as_secs_f64();
 
-        // Compute bounding box diagonal for max_range
-        let max_range: Option<f64> = if buildings.len() >= 50 {
-            let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
-            let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
-            for b in &buildings {
-                for v in &b.vertices {
-                    min_x = min_x.min(v.x);
-                    min_y = min_y.min(v.y);
-                    max_x = max_x.max(v.x);
-                    max_y = max_y.max(v.y);
-                }
-            }
-            let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
-            Some(diag / 3.0)
-        } else {
+        // Adaptive max_range: tighter for denser/larger datasets.
+        //   n < 50:    no range limit
+        //   n < 1000:  diag / 3
+        //   n < 3000:  diag / 5
+        //   n < 5000:  diag / 7
+        //   n >= 5000: diag / 10
+        let max_range: Option<f64> = if n < 50 {
             None
+        } else {
+            let divisor = if n >= 5000 { 10.0 }
+                else if n >= 3000 { 7.0 }
+                else if n >= 1000 { 5.0 }
+                else { 3.0 };
+            let range = bbox_diag / divisor;
+            info!("Visibility range limit: {:.1} (diag/{:.0}, diag={:.1})", range, divisor, bbox_diag);
+            Some(range)
         };
 
-        let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
-            .map(|b| SampledBuilding::from_polygon(b, args.greedy_spu))
-            .collect();
-        let vt = VisibilityTable::build(
-            &candidates, &buildings, &sampled_for_table, &rtree, max_range,
-        );
-        let precompute_elapsed = precompute_start.elapsed().as_secs_f64();
-
-        // Time-aware warnings
-        if time_budget_secs > 0.0 {
-            let budget_fraction = precompute_elapsed / time_budget_secs;
-            if budget_fraction > 0.25 {
-                log::warn!(
-                    "Precompute took {:.1}s ({:.0}% of {:.0}s budget) — consider increasing spacing",
-                    precompute_elapsed, budget_fraction * 100.0, time_budget_secs,
-                );
-            }
-            if precompute_elapsed + elapsed_so_far > time_budget_secs * 0.5 {
-                log::warn!(
-                    "Precompute + setup ({:.1}s) exceeds 50% of budget — greedy will use vis_table \
-                     but SA time may be limited",
-                    precompute_elapsed + elapsed_so_far,
-                );
-            }
+        // Adaptive SPU for precompute: fewer samples per unit for large datasets.
+        // SA only needs relative ranking, not fine-grained accuracy.
+        let precompute_spu = if n >= 5000 { (args.greedy_spu * 0.33).max(0.5) }
+            else if n >= 2000 { (args.greedy_spu * 0.5).max(1.0) }
+            else { args.greedy_spu };
+        if (precompute_spu - args.greedy_spu).abs() > 0.01 {
+            info!("Reduced precompute SPU: {:.1} → {:.1} for n={}", args.greedy_spu, precompute_spu, n);
         }
 
-        Some(Arc::new(vt))
+        // Estimate precompute cost using a small pilot run.
+        // Build the sampled buildings first (needed for both pilot and full run).
+        let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+            .collect();
+
+        // Pilot: run precompute on a small sample of candidates to measure throughput.
+        let pilot_n = 50.min(candidates.len());
+        let pilot_start = Instant::now();
+        let _pilot = VisibilityTable::build(
+            &candidates[..pilot_n], &buildings, &sampled_for_table, &rtree, max_range, precompute_spu,
+        );
+        let pilot_secs = pilot_start.elapsed().as_secs_f64().max(0.001);
+        let secs_per_candidate = pilot_secs / pilot_n as f64;
+        let est_time_secs = secs_per_candidate * candidates.len() as f64;
+
+        // Memory estimate from pilot entries
+        let avg_building_perimeter: f64 = buildings.iter()
+            .map(|b| b.perimeter())
+            .sum::<f64>() / n.max(1) as f64;
+        let avg_samples = (avg_building_perimeter * precompute_spu).max(4.0);
+        let avg_buildings_in_range = if let Some(r) = max_range {
+            let area_total = (bbox_max_x - bbox_min_x) * (bbox_max_y - bbox_min_y);
+            let range_area = std::f64::consts::PI * r * r;
+            let ratio = (range_area / area_total.max(1.0)).min(1.0);
+            (n as f64 * ratio).max(1.0)
+        } else {
+            n as f64
+        };
+        let est_memory_mb = (candidates.len() as f64 * avg_buildings_in_range * avg_samples / 8.0)
+            / (1024.0 * 1024.0)
+            + (candidates.len() as f64 * avg_buildings_in_range * 32.0) / (1024.0 * 1024.0);
+
+        info!(
+            "Precompute pilot: {} candidates in {:.2}s → {:.3}s/cand, est total = {:.0}s, ~{:.0} MB",
+            pilot_n, pilot_secs, secs_per_candidate, est_time_secs, est_memory_mb,
+        );
+
+        // Skip precompute if estimated time exceeds 30% of remaining budget or memory > 2GB
+        let skip_precompute = if time_budget_secs > 0.0 {
+            let remaining = time_budget_secs - total_start.elapsed().as_secs_f64();
+            if est_time_secs > remaining * 0.3 {
+                info!(
+                    "Skipping precompute: estimated {:.0}s > 30% of remaining {:.0}s budget",
+                    est_time_secs, remaining,
+                );
+                true
+            } else if est_memory_mb > 2048.0 {
+                info!(
+                    "Skipping precompute: estimated {:.0} MB > 2048 MB memory limit",
+                    est_memory_mb,
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            // No time budget: skip if clearly infeasible
+            est_memory_mb > 2048.0 || est_time_secs > 600.0
+        };
+
+        if skip_precompute {
+            info!("Falling back to on-the-fly visibility evaluation");
+            None
+        } else {
+            let vt = VisibilityTable::build(
+                &candidates, &buildings, &sampled_for_table, &rtree, max_range, precompute_spu,
+            );
+            let precompute_elapsed = precompute_start.elapsed().as_secs_f64();
+
+            // Time-aware warnings
+            if time_budget_secs > 0.0 {
+                let budget_fraction = precompute_elapsed / time_budget_secs;
+                if budget_fraction > 0.25 {
+                    log::warn!(
+                        "Precompute took {:.1}s ({:.0}% of {:.0}s budget) — consider increasing spacing",
+                        precompute_elapsed, budget_fraction * 100.0, time_budget_secs,
+                    );
+                }
+                if precompute_elapsed + elapsed_so_far > time_budget_secs * 0.5 {
+                    log::warn!(
+                        "Precompute + setup ({:.1}s) exceeds 50% of budget — greedy will use vis_table \
+                         but SA time may be limited",
+                        precompute_elapsed + elapsed_so_far,
+                    );
+                }
+            }
+
+            Some(Arc::new(vt))
+        }
     } else {
         None
     };
+
+    // Effective SPU: when vis_table exists, CoverageState must match the table's SPU.
+    let effective_spu = vis_table.as_ref().map(|vt| vt.spu).unwrap_or(args.greedy_spu);
 
     // ── Parse SA restart strategy ───────────────────────────────────────────
     let restart_strategy = match args.sa_restart.as_str() {
@@ -377,7 +472,7 @@ fn main() {
         info!("=== Solving τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?}) ===");
 
         let mut solutions = greedy_placement_with_snapshots_spu(
-            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, args.greedy_spu,
+            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, effective_spu,
             vis_table.as_deref(),
         );
         let greedy_elapsed = greedy_start.elapsed();
@@ -404,14 +499,14 @@ fn main() {
                     let alpha = 0.3; // admit candidates within 30% of best
                     let mut candidate_sol = grasp_construction(
                         k, tau, &buildings, &candidates, &rtree,
-                        args.greedy_spu, alpha, &mut rng,
+                        effective_spu, alpha, &mut rng,
                         vis_table.as_deref(),
                     );
 
                     // Backtracking refinement
                     backtracking_refinement(
                         &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        args.greedy_spu, vis_table.as_deref(),
+                        effective_spu, vis_table.as_deref(),
                     );
 
                     if candidate_sol.service_score > solution.service_score {
@@ -458,7 +553,7 @@ fn main() {
                         sub_deadline,
                         eff_temp,
                         vis_table.as_deref(),
-                        args.greedy_spu,
+                        effective_spu,
                         viz_sender.as_ref(),
                         args.levy_scale,
                     );
@@ -477,7 +572,7 @@ fn main() {
                         eff_temp,
                         args.sa_cooling,
                         vis_table.as_deref(),
-                        args.greedy_spu,
+                        effective_spu,
                         viz_sender.as_ref(),
                         args.levy_scale,
                     );
@@ -671,7 +766,7 @@ fn main() {
                         memetic_search(
                             solution, k, tau, &buildings, &candidates, &rtree,
                             sub_deadline, args.sa_temp, vis_table.as_deref(),
-                            args.greedy_spu, args.levy_scale, pop_size,
+                            effective_spu, args.levy_scale, pop_size,
                             args.mutation_sa, viz_sender.as_ref(),
                         )
                     } else if let Some(sa_secs) = args.iterated_greedy {
@@ -679,7 +774,7 @@ fn main() {
                         iterated_greedy(
                             solution, k, tau, &buildings, &candidates, &rtree,
                             sub_deadline, args.sa_temp, vis_table.as_deref(),
-                            args.greedy_spu, sa_secs, args.levy_scale,
+                            effective_spu, sa_secs, args.levy_scale,
                             viz_sender.as_ref(),
                         )
                     } else {
@@ -687,7 +782,7 @@ fn main() {
                         sa_restart_loop(
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_deref(),
-                            args.greedy_spu, viz_sender.as_ref(), restart_strategy,
+                            effective_spu, viz_sender.as_ref(), restart_strategy,
                             args.levy_scale,
                         )
                     };
@@ -760,7 +855,7 @@ fn main() {
                     for (target_idx, target_k, current_score) in targets {
                         let subset = extract_subset(
                             sol, target_k, tau, &buildings, &candidates, &rtree,
-                            vis_table.as_deref(), args.greedy_spu,
+                            vis_table.as_deref(), effective_spu,
                         );
                         if subset.service_score > current_score {
                             info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
@@ -794,7 +889,7 @@ fn main() {
                 let rt = Arc::clone(&rtree_arc);
                 let vt = vis_table_arc.as_ref().map(|v| Arc::clone(v));
                 let sa_temp = args.sa_temp;
-                let greedy_spu = args.greedy_spu;
+                let greedy_spu = effective_spu;
                 let levy_scale = args.levy_scale;
                 let output = Arc::clone(&output_path);
 

@@ -1031,7 +1031,7 @@ mod scaling {
         let sampled: Vec<SampledBuilding> = buildings.iter()
             .map(|b| SampledBuilding::from_polygon(b, spu))
             .collect();
-        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None, spu);
 
         // Run with vis_table
         let solutions_vt = greedy_placement_with_snapshots_spu(
@@ -1072,7 +1072,7 @@ mod scaling {
         let sampled: Vec<SampledBuilding> = buildings.iter()
             .map(|b| SampledBuilding::from_polygon(b, spu))
             .collect();
-        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None, spu);
 
         // Test both with and without vis_table
         for use_vt in [false, true] {
@@ -1113,7 +1113,7 @@ mod scaling {
         let sampled: Vec<SampledBuilding> = buildings.iter()
             .map(|b| SampledBuilding::from_polygon(b, spu))
             .collect();
-        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None, spu);
 
         let solutions = greedy_placement_with_snapshots_spu(
             10, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
@@ -1136,6 +1136,134 @@ mod scaling {
         assert!(
             solutions[0].service_score > 0,
             "Greedy should service at least some of 100 buildings"
+        );
+    }
+
+    /// 500-building solve with vis_table should complete within 60 seconds.
+    /// Tests scaling behavior of the precompute + greedy pipeline.
+    #[test]
+    fn solve_500_buildings_within_60s() {
+        // 25x20 grid with 3x3 buildings spaced 8 units apart
+        let buildings: Vec<Polygon> = (0..500).map(|i| {
+            let col = i % 25;
+            let row = i / 25;
+            make_rect(i, col as f64 * 8.0, row as f64 * 8.0, 3.0, 3.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 5.0, &rtree);
+        let spu = 1.5;
+
+        let start = Instant::now();
+
+        // Build vis_table with range limit
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, spu))
+            .collect();
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, Some(60.0), spu);
+
+        let solutions = greedy_placement_with_snapshots_spu(
+            25, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+        );
+
+        let elapsed = start.elapsed();
+        println!(
+            "500 buildings: {} candidates, greedy score = {}, elapsed = {:.1}s",
+            candidates.len(), solutions[0].service_score, elapsed.as_secs_f64()
+        );
+
+        assert!(
+            elapsed.as_secs() < 60,
+            "500-building solve took {}s (>60s budget)",
+            elapsed.as_secs()
+        );
+
+        assert!(
+            solutions[0].service_score > 0,
+            "Greedy should service at least some of 500 buildings"
+        );
+    }
+
+    /// Greedy on-the-fly (no vis_table) should produce valid results.
+    /// This is the fallback path for very large datasets.
+    #[test]
+    fn greedy_on_the_fly_produces_valid_results() {
+        // Grid of buildings spaced widely enough that each antenna only covers
+        // a few buildings. Tau=0.7 ensures greedy needs many antennas.
+        let buildings: Vec<Polygon> = (0..100).map(|i| {
+            let col = i % 10;
+            let row = i / 10;
+            make_rect(i, col as f64 * 25.0, row as f64 * 25.0, 5.0, 5.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+        let spu = 2.0;
+
+        // Run greedy WITHOUT vis_table
+        let solutions = greedy_placement_with_snapshots_spu(
+            10, 0.7, &buildings, &candidates, &rtree, &[3, 5], spu, None,
+        );
+
+        // Should produce 3 solutions (k=3, k=5, k=10)
+        assert_eq!(solutions.len(), 3, "Should produce 3 snapshots");
+
+        // Each solution should have at least its snapshot k antennas
+        // (greedy may early-terminate if no further gain, which duplicates)
+        assert!(solutions[0].antennas.len() <= 3);
+        assert!(solutions[1].antennas.len() <= 5);
+        assert!(solutions[2].antennas.len() <= 10);
+
+        // Scores should be monotonically non-decreasing
+        assert!(solutions[1].service_score >= solutions[0].service_score);
+        assert!(solutions[2].service_score >= solutions[1].service_score);
+
+        // Should service at least some buildings with 10 antennas
+        assert!(
+            solutions[2].service_score > 0,
+            "On-the-fly greedy with 10 antennas should service some buildings"
+        );
+
+        // Antennas should lie on building perimeters (within tolerance)
+        for ant in &solutions[2].antennas {
+            let on_perimeter = buildings.iter().any(|b| {
+                b.edges().any(|e| {
+                    let closest = e.closest_point(*ant);
+                    ant.dist(closest) < 1e-6
+                })
+            });
+            assert!(on_perimeter, "Antenna {:?} is not on any building perimeter", ant);
+        }
+    }
+
+    /// Auto-scaling spacing should reduce candidate count for large n.
+    /// With larger buildings (30x30), increasing spacing from 3 to 15 should noticeably
+    /// reduce the number of candidates per building because long edges get fewer samples.
+    #[test]
+    fn auto_scaling_spacing_reduces_candidates() {
+        // Buildings large enough that extra edge samples matter (30x30)
+        let buildings: Vec<Polygon> = (0..20).map(|i| {
+            let col = i % 5;
+            let row = i / 5;
+            make_rect(i, col as f64 * 50.0, row as f64 * 50.0, 30.0, 30.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+
+        let cands_fine = generate_candidates(&buildings, 3.0, &rtree);
+        let cands_coarse = generate_candidates(&buildings, 15.0, &rtree);
+
+        let per_bld_fine = cands_fine.len() as f64 / 20.0;
+        let per_bld_coarse = cands_coarse.len() as f64 / 20.0;
+
+        // With 5x larger spacing, should have significantly fewer candidates per building
+        assert!(
+            per_bld_coarse < per_bld_fine,
+            "Higher spacing ({:.1} cands/bld at spacing 15) should produce fewer candidates than lower spacing ({:.1} cands/bld at spacing 3)",
+            per_bld_coarse, per_bld_fine,
+        );
+
+        println!(
+            "Candidates: fine={} ({:.1}/bld at spacing 3), coarse={} ({:.1}/bld at spacing 15)",
+            cands_fine.len(), per_bld_fine,
+            cands_coarse.len(), per_bld_coarse,
         );
     }
 }

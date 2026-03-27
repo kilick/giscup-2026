@@ -5,7 +5,7 @@
 //! pairs, SA iterations become array lookups instead of geometric computations.
 //!
 //! The table is **range-limited**: for each candidate, only stores visibility for
-//! buildings whose centroid is within `max_range`. Distant buildings are assumed
+//! buildings whose AABB is within `max_range`. Distant buildings are assumed
 //! not visible.
 //!
 //! Storage uses packed u64 bitsets (1 bit per sample) for memory efficiency.
@@ -39,6 +39,47 @@ impl BuildingVis {
 }
 
 // ---------------------------------------------------------------------------
+// Per-building AABB for fast distance checks
+// ---------------------------------------------------------------------------
+
+/// Pre-computed axis-aligned bounding box for distance checks.
+struct BuildingAABB {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl BuildingAABB {
+    fn from_polygon(poly: &Polygon) -> Self {
+        let mut min_x = f64::MAX;
+        let mut min_y = f64::MAX;
+        let mut max_x = f64::MIN;
+        let mut max_y = f64::MIN;
+        for v in &poly.vertices {
+            min_x = min_x.min(v.x);
+            min_y = min_y.min(v.y);
+            max_x = max_x.max(v.x);
+            max_y = max_y.max(v.y);
+        }
+        Self { min_x, min_y, max_x, max_y }
+    }
+
+    /// Minimum squared distance from a point to this AABB.
+    /// Returns 0 if the point is inside the AABB.
+    #[inline]
+    fn dist_sq_to(&self, p: Point) -> f64 {
+        let dx = if p.x < self.min_x { self.min_x - p.x }
+            else if p.x > self.max_x { p.x - self.max_x }
+            else { 0.0 };
+        let dy = if p.y < self.min_y { self.min_y - p.y }
+            else if p.y > self.max_y { p.y - self.max_y }
+            else { 0.0 };
+        dx * dx + dy * dy
+    }
+}
+
+// ---------------------------------------------------------------------------
 // VisibilityTable
 // ---------------------------------------------------------------------------
 
@@ -48,12 +89,14 @@ pub struct VisibilityTable {
     entries: Vec<Vec<BuildingVis>>,
     /// Number of samples per building (for bounds checking).
     pub sample_counts: Vec<usize>,
+    /// Samples-per-unit used to build this table. CoverageState must use the same SPU.
+    pub spu: f64,
 }
 
 impl VisibilityTable {
     /// Build the visibility table in parallel.
     ///
-    /// For each candidate, only buildings whose centroid is within `max_range`
+    /// For each candidate, only buildings whose AABB is within `max_range`
     /// are evaluated. Pass `None` to evaluate all buildings (small datasets).
     pub fn build(
         candidates: &[crate::optimizer::Candidate],
@@ -61,17 +104,21 @@ impl VisibilityTable {
         sampled: &[SampledBuilding],
         rtree: &RTree<PolygonEnvelope>,
         max_range: Option<f64>,
+        spu: f64,
     ) -> Self {
         let n_buildings = buildings.len();
 
-        let centroids: Vec<Point> = buildings.iter().map(|b| b.centroid()).collect();
+        // Pre-compute AABBs for fast distance-to-building checks.
+        // AABB distance is tighter than centroid distance: it never over-estimates
+        // the minimum distance, so we skip fewer reachable buildings.
+        let aabbs: Vec<BuildingAABB> = buildings.iter().map(BuildingAABB::from_polygon).collect();
 
         let sample_counts: Vec<usize> = sampled.iter().map(|sb| sb.samples.len()).collect();
 
         let max_range_sq = max_range.map(|r| r * r);
 
         info!(
-            "Precomputing visibility table: {} candidates × {} buildings (range={:?})",
+            "Precomputing visibility table: {} candidates x {} buildings (range={:?})",
             candidates.len(), n_buildings, max_range
         );
 
@@ -80,11 +127,9 @@ impl VisibilityTable {
             .map(|cand| {
                 let mut bvs = Vec::new();
                 for bid in 0..n_buildings {
-                    // Range check
+                    // Range check using AABB distance (tighter than centroid distance).
                     if let Some(r2) = max_range_sq {
-                        let dx = cand.position.x - centroids[bid].x;
-                        let dy = cand.position.y - centroids[bid].y;
-                        if dx * dx + dy * dy > r2 {
+                        if aabbs[bid].dist_sq_to(cand.position) > r2 {
                             continue;
                         }
                     }
@@ -126,7 +171,7 @@ impl VisibilityTable {
             total_entries as f64 / candidates.len().max(1) as f64,
         );
 
-        Self { entries, sample_counts }
+        Self { entries, sample_counts, spu }
     }
 
     /// Get the list of buildings this candidate can see at least one sample of.

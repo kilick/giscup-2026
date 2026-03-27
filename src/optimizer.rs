@@ -299,7 +299,7 @@ pub fn greedy_placement_with_snapshots_spu(
 
     let use_vis_table = vis_table.is_some();
 
-    // Compute max_range from the bounding box diagonal / 3.
+    // Compute max_range with adaptive scaling based on dataset size.
     // Only needed when vis_table is NOT provided (on-the-fly visibility).
     let max_range: Option<f64> = if !use_vis_table && buildings.len() >= 50 {
         let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
@@ -313,8 +313,13 @@ pub fn greedy_placement_with_snapshots_spu(
             }
         }
         let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
-        let range = diag / 3.0;
-        info!("  Range-limited eval: max_range = {:.1} (bbox diagonal = {:.1})", range, diag);
+        let n = buildings.len();
+        let divisor = if n >= 5000 { 10.0 }
+            else if n >= 3000 { 7.0 }
+            else if n >= 1000 { 5.0 }
+            else { 3.0 };
+        let range = diag / divisor;
+        info!("  Range-limited eval: max_range = {:.1} (diag/{:.0}, diag = {:.1})", range, divisor, diag);
         Some(range)
     } else {
         None // small datasets or vis_table mode
