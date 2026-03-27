@@ -557,7 +557,7 @@ mod edge_cases {
         let candidates = generate_candidates(&buildings, 3.0, &rtree);
 
         let solutions = greedy_placement_with_snapshots_spu(
-            10, 0.7, &buildings, &candidates, &rtree, &[], 2.0,
+            10, 0.7, &buildings, &candidates, &rtree, &[], 2.0, None,
         );
         let final_sol = &solutions[0];
 
@@ -856,7 +856,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -887,7 +887,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -924,7 +924,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -962,7 +962,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -978,6 +978,164 @@ mod brute_force {
         println!(
             "3x3 grid k=3: greedy={greedy_score} optimal={optimal} ({} candidates)",
             cand_points.len()
+        );
+    }
+}
+
+// ======================================================================
+// Scaling and vis_table consistency tests
+// ======================================================================
+
+#[cfg(test)]
+mod scaling {
+    use crate::coverage::SampledBuilding;
+    use crate::geometry::*;
+    use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
+    use crate::precompute::VisibilityTable;
+    use rstar::RTree;
+    use std::time::Instant;
+
+    fn make_rect(id: usize, x: f64, y: f64, w: f64, h: f64) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(x,     y),
+            Point::new(x + w, y),
+            Point::new(x + w, y + h),
+            Point::new(x,     y + h),
+        ])
+    }
+
+    fn build_rtree(buildings: &[Polygon]) -> RTree<PolygonEnvelope> {
+        RTree::bulk_load(buildings.iter().map(PolygonEnvelope::from_polygon).collect())
+    }
+
+    /// Greedy with vis_table should produce identical results to greedy without vis_table
+    /// on a small dataset where both are feasible.
+    #[test]
+    fn greedy_vis_table_matches_on_the_fly() {
+        // 4 buildings in a 2x2 grid, well separated
+        let buildings: Vec<Polygon> = (0..4).map(|i| {
+            let col = i % 2;
+            let row = i / 2;
+            make_rect(i, col as f64 * 20.0, row as f64 * 20.0, 5.0, 5.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+        let spu = 2.0;
+
+        // Run without vis_table (on-the-fly)
+        let solutions_otf = greedy_placement_with_snapshots_spu(
+            5, 0.3, &buildings, &candidates, &rtree, &[], spu, None,
+        );
+
+        // Build vis_table
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, spu))
+            .collect();
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+
+        // Run with vis_table
+        let solutions_vt = greedy_placement_with_snapshots_spu(
+            5, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+        );
+
+        // Both should produce the same service score
+        assert_eq!(
+            solutions_otf[0].service_score,
+            solutions_vt[0].service_score,
+            "vis_table greedy score ({}) should match on-the-fly greedy score ({})",
+            solutions_vt[0].service_score,
+            solutions_otf[0].service_score,
+        );
+
+        // Both should place the same number of antennas
+        assert_eq!(
+            solutions_otf[0].antennas.len(),
+            solutions_vt[0].antennas.len(),
+            "vis_table greedy antenna count should match on-the-fly greedy",
+        );
+    }
+
+    /// Verify that lazy evaluation (heap-based) produces the same result as the
+    /// implied exhaustive evaluation on round 1 (which is exhaustive by design).
+    /// We do this by running with k=1 (pure exhaustive) then k=2 (second round
+    /// uses lazy eval) and checking that k=2 score >= k=1 score.
+    #[test]
+    fn lazy_eval_monotonically_improves() {
+        let buildings: Vec<Polygon> = (0..6).map(|i| {
+            make_rect(i, (i % 3) as f64 * 15.0, (i / 3) as f64 * 15.0, 5.0, 5.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+        let spu = 2.0;
+
+        // Build vis_table for the vis_table path
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, spu))
+            .collect();
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+
+        // Test both with and without vis_table
+        for use_vt in [false, true] {
+            let vt_opt = if use_vt { Some(&vt) } else { None };
+            let solutions = greedy_placement_with_snapshots_spu(
+                5, 0.3, &buildings, &candidates, &rtree, &[1, 2, 3, 4], spu, vt_opt,
+            );
+
+            // Service score must be monotonically non-decreasing
+            for i in 1..solutions.len() {
+                assert!(
+                    solutions[i].service_score >= solutions[i - 1].service_score,
+                    "Score decreased from k={} (score {}) to k={} (score {}) [vis_table={}]",
+                    i, solutions[i - 1].service_score,
+                    i + 1, solutions[i].service_score,
+                    use_vt,
+                );
+            }
+        }
+    }
+
+    /// Medium-scale test: 100 buildings should complete greedy in under 30 seconds.
+    #[test]
+    fn greedy_100_buildings_completes_quickly() {
+        // 10x10 grid of 3x3 buildings with 8-unit spacing
+        let buildings: Vec<Polygon> = (0..100).map(|i| {
+            let col = i % 10;
+            let row = i / 10;
+            make_rect(i, col as f64 * 8.0, row as f64 * 8.0, 3.0, 3.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+        let spu = 2.0;
+
+        let start = Instant::now();
+
+        // Build vis_table and use it for greedy
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, spu))
+            .collect();
+        let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None);
+
+        let solutions = greedy_placement_with_snapshots_spu(
+            10, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+        );
+
+        let elapsed = start.elapsed();
+        println!(
+            "100 buildings: {} candidates, greedy score = {}, elapsed = {:.1}s",
+            candidates.len(), solutions[0].service_score, elapsed.as_secs_f64()
+        );
+
+        // Should complete in well under 30 seconds
+        assert!(
+            elapsed.as_secs() < 30,
+            "100-building greedy took {}s (>30s budget)",
+            elapsed.as_secs()
+        );
+
+        // Should service at least some buildings
+        assert!(
+            solutions[0].service_score > 0,
+            "Greedy should service at least some of 100 buildings"
         );
     }
 }

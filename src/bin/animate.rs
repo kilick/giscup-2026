@@ -419,6 +419,7 @@ fn main() {
         &rtree,
         &snapshot_ks,
         2.0,
+        None,
     );
 
     // Build frame list: frame 0 is the empty state

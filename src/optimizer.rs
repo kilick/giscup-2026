@@ -277,6 +277,12 @@ fn deduplicate_candidates(mut candidates: Vec<Candidate>, radius: f64) -> Vec<Ca
 
 /// Run greedy up to `k` antennas, capturing snapshots at the given `snapshot_ks`.
 /// Lower values (e.g. 0.5) run ~4x faster with slightly less accurate candidate ranking.
+///
+/// When `vis_table` is provided, uses the precomputed visibility table for gain
+/// evaluation (O(reachable_buildings) per candidate instead of O(all_buildings)
+/// with geometric ray-casting). Combined with lazy evaluation via BinaryHeap,
+/// this reduces greedy from O(k * candidates * buildings) to approximately
+/// O(k * reeval_count * avg_reachable) where reeval_count << candidates.
 pub fn greedy_placement_with_snapshots_spu(
     k: usize,
     tau: f64,
@@ -285,15 +291,17 @@ pub fn greedy_placement_with_snapshots_spu(
     rtree: &RTree<PolygonEnvelope>,
     snapshot_ks: &[usize],
     samples_per_unit: f64,
+    vis_table: Option<&VisibilityTable>,
 ) -> Vec<Solution> {
     let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
     let mut solutions: Vec<Solution> = Vec::new();
 
+    let use_vis_table = vis_table.is_some();
+
     // Compute max_range from the bounding box diagonal / 3.
-    // Buildings farther than this from a candidate antenna are very unlikely
-    // to have any visible samples (too many occluders in between).
-    let max_range: Option<f64> = if buildings.len() >= 50 {
+    // Only needed when vis_table is NOT provided (on-the-fly visibility).
+    let max_range: Option<f64> = if !use_vis_table && buildings.len() >= 50 {
         let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
         let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
         for b in buildings {
@@ -309,7 +317,7 @@ pub fn greedy_placement_with_snapshots_spu(
         info!("  Range-limited eval: max_range = {:.1} (bbox diagonal = {:.1})", range, diag);
         Some(range)
     } else {
-        None // small datasets: evaluate all buildings
+        None // small datasets or vis_table mode
     };
 
     // snapshot_ks sorted ascending; track which we've emitted
@@ -317,21 +325,33 @@ pub fn greedy_placement_with_snapshots_spu(
 
     // --- Round 1: evaluate ALL candidates in parallel to seed the heap ---
     info!(
-        "Greedy round 1/{}: evaluating all {} candidates ({} unserviced buildings)",
+        "Greedy round 1/{}: evaluating all {} candidates ({} unserviced buildings){}",
         k, candidates.len(),
-        buildings.len() - state.service_score()
+        buildings.len() - state.service_score(),
+        if use_vis_table { " [vis_table]" } else { "" },
     );
 
     // Heap entries: (binary_gain, fractional_gain, candidate_index)
     // BinaryHeap is a max-heap with lexicographic ordering on tuples.
-    let mut heap: BinaryHeap<(usize, OrderedFloat<f64>, usize)> = candidates
-        .par_iter()
-        .enumerate()
-        .map(|(cand_idx, cand)| {
-            let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
-            (bg, fg, cand_idx)
-        })
-        .collect();
+    let mut heap: BinaryHeap<(usize, OrderedFloat<f64>, usize)> = if let Some(vt) = vis_table {
+        candidates
+            .par_iter()
+            .enumerate()
+            .map(|(cand_idx, _)| {
+                let (bg, fg) = state.marginal_gain_from_table(cand_idx, tau, vt);
+                (bg, fg, cand_idx)
+            })
+            .collect()
+    } else {
+        candidates
+            .par_iter()
+            .enumerate()
+            .map(|(cand_idx, cand)| {
+                let (bg, fg) = state.marginal_gain_ranged(cand.position, tau, max_range);
+                (bg, fg, cand_idx)
+            })
+            .collect()
+    };
 
     for round in 0..k {
         let unserviced = buildings.len() - state.service_score();
@@ -356,7 +376,11 @@ pub fn greedy_placement_with_snapshots_spu(
             }
 
             // Re-evaluate this candidate's gain with current state
-            let (fresh_bg, fresh_fg) = state.marginal_gain_ranged(candidates[cand_idx].position, tau, max_range);
+            let (fresh_bg, fresh_fg) = if let Some(vt) = vis_table {
+                state.marginal_gain_from_table(cand_idx, tau, vt)
+            } else {
+                state.marginal_gain_ranged(candidates[cand_idx].position, tau, max_range)
+            };
             reeval_count += 1;
 
             // If fresh gain is still >= the next best stale gain, it's the true best
@@ -388,7 +412,11 @@ pub fn greedy_placement_with_snapshots_spu(
             best_fg.into_inner(),
         );
 
-        state.place_antenna_ranged(best_candidate.position, tau, max_range);
+        if let Some(vt) = vis_table {
+            state.place_antenna_from_table(best_idx, tau, vt);
+        } else {
+            state.place_antenna_ranged(best_candidate.position, tau, max_range);
+        }
 
         info!(
             "  Service score after round {}: {}",
@@ -3130,7 +3158,7 @@ mod tests {
 
         // Run up to k=2 with a snapshot at k=1
         let solutions = greedy_placement_with_snapshots_spu(
-            2, 0.20, &buildings, &candidates, &rtree, &[1], 2.0,
+            2, 0.20, &buildings, &candidates, &rtree, &[1], 2.0, None,
         );
 
         // Should return 2 solutions: snapshot at k=1 and final at k=2
@@ -3158,7 +3186,7 @@ mod tests {
         let candidates = generate_candidates(&buildings, 3.0, &rtree);
 
         let mut greedy_solutions =
-            greedy_placement_with_snapshots_spu(5, 0.3, &buildings, &candidates, &rtree, &[], 2.0);
+            greedy_placement_with_snapshots_spu(5, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None);
         let greedy = greedy_solutions.pop().unwrap();
         let greedy_score = greedy.service_score;
         let greedy_k = greedy.antennas.len(); // may be < 5 if greedy stops early

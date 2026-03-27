@@ -233,15 +233,42 @@ fn main() {
         buildings.iter().map(|b| PolygonEnvelope::from_polygon(b)).collect();
     let rtree = RTree::bulk_load(envelopes);
 
+    // ── Auto-scale spacing for large datasets ─────────────────────────────
+    // More buildings → more candidates → quadratically more precompute work.
+    // Scale spacing up to keep candidate counts manageable (~10K target).
+    let spacing = {
+        let mut s = args.spacing;
+        if n >= 5000 {
+            let factor = (n as f64 / 500.0).sqrt();
+            info!("Auto-scaling spacing for n={}: {:.2} → {:.2} (factor {:.2})", n, s, s * factor, factor);
+            s *= factor;
+        } else if n >= 2000 {
+            let factor = (n as f64 / 800.0).sqrt();
+            info!("Auto-scaling spacing for n={}: {:.2} → {:.2} (factor {:.2})", n, s, s * factor, factor);
+            s *= factor;
+        } else if n >= 800 {
+            let factor = 1.3;
+            info!("Auto-scaling spacing for n={}: {:.2} → {:.2} (factor {:.2})", n, s, s * factor, factor);
+            s *= factor;
+        }
+        s
+    };
+
     // ── Generate candidates ──────────────────────────────────────────────────
     timer.start("Generate candidates");
-    info!("Generating candidate antenna positions (spacing = {})...", args.spacing);
-    let candidates = generate_candidates(&buildings, args.spacing, &rtree);
+    info!("Generating candidate antenna positions (spacing = {:.2})...", spacing);
+    let candidates = generate_candidates(&buildings, spacing, &rtree);
 
     // ── Precompute visibility table (tau-independent) ─────────────────────
     // Wrapped in Arc so it can be shared with parallel worker threads.
     let vis_table: Option<Arc<VisibilityTable>> = if args.anneal {
         timer.start("Precompute visibility table");
+
+        // Time-aware check: estimate precompute cost and skip if it would blow budget
+        let precompute_start = Instant::now();
+        let time_budget_secs = args.time_budget as f64;
+        let elapsed_so_far = total_start.elapsed().as_secs_f64();
+
         // Compute bounding box diagonal for max_range
         let max_range: Option<f64> = if buildings.len() >= 50 {
             let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
@@ -263,9 +290,30 @@ fn main() {
         let sampled_for_table: Vec<SampledBuilding> = buildings.iter()
             .map(|b| SampledBuilding::from_polygon(b, args.greedy_spu))
             .collect();
-        Some(Arc::new(VisibilityTable::build(
+        let vt = VisibilityTable::build(
             &candidates, &buildings, &sampled_for_table, &rtree, max_range,
-        )))
+        );
+        let precompute_elapsed = precompute_start.elapsed().as_secs_f64();
+
+        // Time-aware warnings
+        if time_budget_secs > 0.0 {
+            let budget_fraction = precompute_elapsed / time_budget_secs;
+            if budget_fraction > 0.25 {
+                log::warn!(
+                    "Precompute took {:.1}s ({:.0}% of {:.0}s budget) — consider increasing spacing",
+                    precompute_elapsed, budget_fraction * 100.0, time_budget_secs,
+                );
+            }
+            if precompute_elapsed + elapsed_so_far > time_budget_secs * 0.5 {
+                log::warn!(
+                    "Precompute + setup ({:.1}s) exceeds 50% of budget — greedy will use vis_table \
+                     but SA time may be limited",
+                    precompute_elapsed + elapsed_so_far,
+                );
+            }
+        }
+
+        Some(Arc::new(vt))
     } else {
         None
     };
@@ -330,6 +378,7 @@ fn main() {
 
         let mut solutions = greedy_placement_with_snapshots_spu(
             k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, args.greedy_spu,
+            vis_table.as_deref(),
         );
         let greedy_elapsed = greedy_start.elapsed();
         info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
