@@ -6,6 +6,9 @@
 
 mod coverage;
 mod geometry;
+mod gpu_grid;
+#[cfg(feature = "cuda")]
+mod gpu_precompute;
 mod io;
 mod live_viz;
 mod optimizer;
@@ -149,6 +152,11 @@ struct Args {
     /// SA seconds per generation for memetic/iterated-greedy mutation phase.
     #[arg(long, default_value = "15")]
     mutation_sa: f64,
+
+    /// Use GPU (CUDA) for visibility precompute. Requires NVIDIA GPU + driver.
+    /// Build with: cargo build --release --features cuda
+    #[arg(long, default_value = "false")]
+    gpu: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -405,9 +413,40 @@ fn main() {
             est_memory_mb > 2048.0 || est_time_secs > 600.0
         };
 
-        if skip_precompute {
+        if skip_precompute && !args.gpu {
             info!("Falling back to on-the-fly visibility evaluation");
             None
+        } else if args.gpu {
+            // GPU path: always attempt (GPU is fast enough even for large datasets)
+            #[cfg(feature = "cuda")]
+            {
+                info!("Using GPU (CUDA) for visibility precompute");
+                match gpu_precompute::gpu_build_visibility_table(
+                    &candidates, &buildings, &sampled_for_table, max_range, precompute_spu,
+                ) {
+                    Ok(vt) => Some(Arc::new(vt)),
+                    Err(e) => {
+                        log::warn!("GPU precompute failed: {}. Falling back to CPU.", e);
+                        if skip_precompute {
+                            None
+                        } else {
+                            Some(Arc::new(VisibilityTable::build(
+                                &candidates, &buildings, &sampled_for_table, &rtree, max_range, precompute_spu,
+                            )))
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                log::warn!("--gpu requires `cuda` feature: cargo build --release --features cuda");
+                log::warn!("Falling back to CPU precompute");
+                if skip_precompute { None } else {
+                    Some(Arc::new(VisibilityTable::build(
+                        &candidates, &buildings, &sampled_for_table, &rtree, max_range, precompute_spu,
+                    )))
+                }
+            }
         } else {
             let vt = VisibilityTable::build(
                 &candidates, &buildings, &sampled_for_table, &rtree, max_range, precompute_spu,

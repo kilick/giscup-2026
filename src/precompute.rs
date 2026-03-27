@@ -94,6 +94,15 @@ pub struct VisibilityTable {
 }
 
 impl VisibilityTable {
+    /// Construct from pre-built entries (used by GPU precompute path).
+    pub fn from_entries(
+        entries: Vec<Vec<BuildingVis>>,
+        sample_counts: Vec<usize>,
+        spu: f64,
+    ) -> Self {
+        Self { entries, sample_counts, spu }
+    }
+
     /// Build the visibility table in parallel.
     ///
     /// For each candidate, only buildings whose AABB is within `max_range`

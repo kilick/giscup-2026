@@ -31,6 +31,13 @@ ordered-float = "4"
 log = "0.4"
 env_logger = "0.11"
 
+# GPU acceleration (optional, requires NVIDIA driver)
+cudarc = { version = "0.12", optional = true }
+
+[features]
+default = []
+cuda = ["cudarc"]
+
 [dev-dependencies]
 # Micro-benchmarks (run with: cargo bench)
 criterion = { version = "0.5", features = ["html_reports"] }

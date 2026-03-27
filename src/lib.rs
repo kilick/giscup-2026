@@ -6,6 +6,9 @@
 
 pub mod coverage;
 pub mod geometry;
+pub mod gpu_grid;
+#[cfg(feature = "cuda")]
+pub mod gpu_precompute;
 pub mod io;
 pub mod live_viz;
 pub mod optimizer;
