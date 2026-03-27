@@ -557,7 +557,7 @@ mod edge_cases {
         let candidates = generate_candidates(&buildings, 3.0, &rtree);
 
         let solutions = greedy_placement_with_snapshots_spu(
-            10, 0.7, &buildings, &candidates, &rtree, &[], 2.0, None,
+            10, 0.7, &buildings, &candidates, &rtree, &[], 2.0, None, None,
         );
         let final_sol = &solutions[0];
 
@@ -856,7 +856,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -887,7 +887,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -924,7 +924,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -962,7 +962,7 @@ mod brute_force {
 
         let optimal = brute_force_optimal(&cand_points, k, &buildings, &rtree, tau);
         let greedy_solutions = greedy_placement_with_snapshots_spu(
-            k, tau, &buildings, &cands, &rtree, &[], 2.0, None,
+            k, tau, &buildings, &cands, &rtree, &[], 2.0, None, None,
         );
         let greedy_score = count_serviced(
             &greedy_solutions[0].antennas, &buildings, &rtree, tau,
@@ -1024,7 +1024,7 @@ mod scaling {
 
         // Run without vis_table (on-the-fly)
         let solutions_otf = greedy_placement_with_snapshots_spu(
-            5, 0.3, &buildings, &candidates, &rtree, &[], spu, None,
+            5, 0.3, &buildings, &candidates, &rtree, &[], spu, None, None,
         );
 
         // Build vis_table
@@ -1035,7 +1035,7 @@ mod scaling {
 
         // Run with vis_table
         let solutions_vt = greedy_placement_with_snapshots_spu(
-            5, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+            5, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt), None,
         );
 
         // Both should produce the same service score
@@ -1078,7 +1078,7 @@ mod scaling {
         for use_vt in [false, true] {
             let vt_opt = if use_vt { Some(&vt) } else { None };
             let solutions = greedy_placement_with_snapshots_spu(
-                5, 0.3, &buildings, &candidates, &rtree, &[1, 2, 3, 4], spu, vt_opt,
+                5, 0.3, &buildings, &candidates, &rtree, &[1, 2, 3, 4], spu, vt_opt, None,
             );
 
             // Service score must be monotonically non-decreasing
@@ -1116,7 +1116,7 @@ mod scaling {
         let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, None, spu);
 
         let solutions = greedy_placement_with_snapshots_spu(
-            10, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+            10, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt), None,
         );
 
         let elapsed = start.elapsed();
@@ -1162,7 +1162,7 @@ mod scaling {
         let vt = VisibilityTable::build(&candidates, &buildings, &sampled, &rtree, Some(60.0), spu);
 
         let solutions = greedy_placement_with_snapshots_spu(
-            25, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt),
+            25, 0.3, &buildings, &candidates, &rtree, &[], spu, Some(&vt), None,
         );
 
         let elapsed = start.elapsed();
@@ -1200,7 +1200,7 @@ mod scaling {
 
         // Run greedy WITHOUT vis_table
         let solutions = greedy_placement_with_snapshots_spu(
-            10, 0.7, &buildings, &candidates, &rtree, &[3, 5], spu, None,
+            10, 0.7, &buildings, &candidates, &rtree, &[3, 5], spu, None, None,
         );
 
         // Should produce 3 solutions (k=3, k=5, k=10)

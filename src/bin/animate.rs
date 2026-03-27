@@ -420,6 +420,7 @@ fn main() {
         &snapshot_ks,
         2.0,
         None,
+        None,
     );
 
     // Build frame list: frame 0 is the empty state

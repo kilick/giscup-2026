@@ -292,6 +292,7 @@ pub fn greedy_placement_with_snapshots_spu(
     snapshot_ks: &[usize],
     samples_per_unit: f64,
     vis_table: Option<&VisibilityTable>,
+    deadline: Option<Instant>,
 ) -> Vec<Solution> {
     let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
@@ -359,6 +360,23 @@ pub fn greedy_placement_with_snapshots_spu(
     };
 
     for round in 0..k {
+        // Deadline check: return partial solution if time is up
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                info!("  Greedy: deadline reached at round {}/{}, returning partial solution", round, k);
+                // Emit snapshots for all remaining snapshot_ks we haven't reached
+                while snap_iter.peek().is_some() {
+                    snap_iter.next();
+                    solutions.push(Solution {
+                        antennas: placed_antennas.clone(),
+                        serviced_buildings: state.serviced_ids(),
+                        service_score: state.service_score(),
+                    });
+                }
+                break;
+            }
+        }
+
         let unserviced = buildings.len() - state.service_score();
         if round > 0 {
             info!(
@@ -488,6 +506,7 @@ pub fn grasp_construction(
     alpha: f64,
     rng: &mut impl Rng,
     vis_table: Option<&VisibilityTable>,
+    deadline: Option<Instant>,
 ) -> Solution {
     let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
     let mut placed_antennas: Vec<Point> = Vec::with_capacity(k);
@@ -511,6 +530,13 @@ pub fn grasp_construction(
     };
 
     for _round in 0..k {
+        // Deadline check: return partial solution if time is up
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+
         // Evaluate all candidates — use vis_table if available
         let gains: Vec<(usize, OrderedFloat<f64>, usize)> = if let Some(vt) = vis_table {
             candidates.par_iter().enumerate()
@@ -585,6 +611,7 @@ pub fn backtracking_refinement(
     rtree: &RTree<PolygonEnvelope>,
     samples_per_unit: f64,
     vis_table: Option<&VisibilityTable>,
+    deadline: Option<Instant>,
 ) {
     let k = solution.antennas.len();
     if k == 0 || candidates.is_empty() {
@@ -624,6 +651,15 @@ pub fn backtracking_refinement(
     while improved {
         improved = false;
         pass += 1;
+
+        // Deadline check: stop refinement if time is up
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                info!("  Backtracking: deadline reached at pass {}, stopping", pass);
+                return;
+            }
+        }
+
         for i in 0..k {
             // Rebuild state WITHOUT antenna i
             let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
@@ -2343,7 +2379,7 @@ pub fn sa_restart_loop(
                 info!("  Restart {}: fresh GRASP construction", restart_count);
                 grasp_construction(
                     global_best.antennas.len(), tau, buildings, candidates, rtree,
-                    samples_per_unit, 0.3, &mut rng, vis_table,
+                    samples_per_unit, 0.3, &mut rng, vis_table, Some(deadline),
                 )
             }
         };
@@ -2472,10 +2508,10 @@ pub fn memetic_search(
         let alpha = 0.15 + (i as f64 / pop_size as f64) * 0.4; // spread alpha 0.15-0.55
         let mut sol = grasp_construction(
             k, tau, buildings, candidates, rtree,
-            samples_per_unit, alpha, &mut rng, vis_table,
+            samples_per_unit, alpha, &mut rng, vis_table, Some(deadline),
         );
         backtracking_refinement(&mut sol, tau, buildings, candidates, rtree,
-            samples_per_unit, vis_table);
+            samples_per_unit, vis_table, Some(deadline));
         info!("  Pop init #{}: score={} (alpha={:.2})", i, sol.service_score, alpha);
         population.push(sol);
     }
@@ -3163,7 +3199,7 @@ mod tests {
 
         // Run up to k=2 with a snapshot at k=1
         let solutions = greedy_placement_with_snapshots_spu(
-            2, 0.20, &buildings, &candidates, &rtree, &[1], 2.0, None,
+            2, 0.20, &buildings, &candidates, &rtree, &[1], 2.0, None, None,
         );
 
         // Should return 2 solutions: snapshot at k=1 and final at k=2
@@ -3191,7 +3227,7 @@ mod tests {
         let candidates = generate_candidates(&buildings, 3.0, &rtree);
 
         let mut greedy_solutions =
-            greedy_placement_with_snapshots_spu(5, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None);
+            greedy_placement_with_snapshots_spu(5, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None, None);
         let greedy = greedy_solutions.pop().unwrap();
         let greedy_score = greedy.service_score;
         let greedy_k = greedy.antennas.len(); // may be < 5 if greedy stops early

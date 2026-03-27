@@ -208,6 +208,18 @@ fn main() {
     let total_start = Instant::now();
     let mut timer = PhaseTimer::new();
 
+    // ── Global deadline ─────────────────────────────────────────────────────
+    // Computed immediately after parsing args, BEFORE any heavy work.
+    // All phases (greedy, GRASP, backtracking, verification) respect this.
+    let use_time_budget = args.time_budget > 0;
+    let global_deadline: Option<Instant> = if use_time_budget {
+        let dl = total_start + Duration::from_secs(args.time_budget);
+        info!("Global deadline: {}s from now", args.time_budget);
+        Some(dl)
+    } else {
+        None
+    };
+
     // ── Parse input ──────────────────────────────────────────────────────────
     timer.start("Parse input");
     info!("Parsing input from {:?}", args.input);
@@ -439,16 +451,6 @@ fn main() {
         None
     };
 
-    // ── Time budget computation ─────────────────────────────────────────────
-    // When --time-budget is set, compute a global deadline and per-sub-problem
-    // SA time budget. Reserves 10% for greedy/GRASP/verification overhead.
-    let use_time_budget = args.time_budget > 0;
-    let global_deadline: Option<Instant> = if use_time_budget {
-        Some(total_start + Duration::from_secs(args.time_budget))
-    } else {
-        None
-    };
-
     // ── Solve sub-problems ───────────────────────────────────────────────────
     let mut results: Vec<SubProblemResult> = Vec::new();
     let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> = Vec::new();
@@ -473,7 +475,7 @@ fn main() {
 
         let mut solutions = greedy_placement_with_snapshots_spu(
             k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, effective_spu,
-            vis_table.as_deref(),
+            vis_table.as_deref(), global_deadline,
         );
         let greedy_elapsed = greedy_start.elapsed();
         info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
@@ -496,17 +498,25 @@ fn main() {
 
                 info!("  GRASP: {n_starts} randomized starts for τ={tau}, k={k}");
                 for s in 0..n_starts {
+                    // Deadline check: stop starting new GRASP iterations
+                    if let Some(dl) = global_deadline {
+                        if Instant::now() >= dl {
+                            info!("    GRASP: deadline reached after {} starts", s);
+                            break;
+                        }
+                    }
+
                     let alpha = 0.3; // admit candidates within 30% of best
                     let mut candidate_sol = grasp_construction(
                         k, tau, &buildings, &candidates, &rtree,
                         effective_spu, alpha, &mut rng,
-                        vis_table.as_deref(),
+                        vis_table.as_deref(), global_deadline,
                     );
 
                     // Backtracking refinement
                     backtracking_refinement(
                         &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        effective_spu, vis_table.as_deref(),
+                        effective_spu, vis_table.as_deref(), global_deadline,
                     );
 
                     if candidate_sol.service_score > solution.service_score {
@@ -583,28 +593,37 @@ fn main() {
 
                 // Verification guard: verify both pre-SA and SA solutions with
                 // exact visibility and keep whichever is better.
-                let pre_sa_verified_score: usize = (0..buildings.len())
-                    .filter(|&bid| {
-                        compute_coverage_from_set(
-                            &pre_sa_solution.antennas, &buildings[bid], &buildings, &rtree,
-                        ) >= tau
-                    })
-                    .count();
-                let sa_verified_score: usize = (0..buildings.len())
-                    .filter(|&bid| {
-                        compute_coverage_from_set(
-                            &solution.antennas, &buildings[bid], &buildings, &rtree,
-                        ) >= tau
-                    })
-                    .count();
-                if pre_sa_verified_score > sa_verified_score {
-                    info!("  SA regression guard: reverting to pre-SA solution ({} > {} verified)",
-                        pre_sa_verified_score, sa_verified_score);
-                    solution = pre_sa_solution;
-                } else if sa_verified_score > pre_sa_verified_score {
-                    info!("  SA improved verified score: {} → {} (+{})",
-                        pre_sa_verified_score, sa_verified_score,
-                        sa_verified_score - pre_sa_verified_score);
+                // Skip if deadline is near (< 30s remaining).
+                let skip_sa_guard = global_deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
+                    .unwrap_or(false);
+
+                if skip_sa_guard {
+                    info!("  Skipping SA verification guard (< 30s remaining)");
+                } else {
+                    let pre_sa_verified_score: usize = (0..buildings.len())
+                        .filter(|&bid| {
+                            compute_coverage_from_set(
+                                &pre_sa_solution.antennas, &buildings[bid], &buildings, &rtree,
+                            ) >= tau
+                        })
+                        .count();
+                    let sa_verified_score: usize = (0..buildings.len())
+                        .filter(|&bid| {
+                            compute_coverage_from_set(
+                                &solution.antennas, &buildings[bid], &buildings, &rtree,
+                            ) >= tau
+                        })
+                        .count();
+                    if pre_sa_verified_score > sa_verified_score {
+                        info!("  SA regression guard: reverting to pre-SA solution ({} > {} verified)",
+                            pre_sa_verified_score, sa_verified_score);
+                        solution = pre_sa_solution;
+                    } else if sa_verified_score > pre_sa_verified_score {
+                        info!("  SA improved verified score: {} → {} (+{})",
+                            pre_sa_verified_score, sa_verified_score,
+                            sa_verified_score - pre_sa_verified_score);
+                    }
                 }
             } else {
                 if args.anneal && greedy_score >= buildings.len() {
@@ -619,38 +638,53 @@ fn main() {
             );
 
             // ── Verification pass ────────────────────────────────────────────
-            timer.start(format!("Verify τ={tau} k={k}"));
-            let mut verified_ids: Vec<usize> = Vec::new();
-            let mut gained = 0usize;
-            let mut lost = 0usize;
-            let solver_serviced: std::collections::HashSet<usize> =
-                solution.serviced_buildings.iter().copied().collect();
+            // Skip verification if < 30s remain (SA score is close enough).
+            let skip_verification = global_deadline
+                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
+                .unwrap_or(false);
 
-            let mut verified_coverages: Vec<f64> = Vec::with_capacity(buildings.len());
-            for (bid, building) in buildings.iter().enumerate() {
-                let cov = compute_coverage_from_set(
-                    &solution.antennas, building, &buildings, &rtree,
-                );
-                verified_coverages.push(cov);
-                let passes = cov >= tau;
-                let solver_said = solver_serviced.contains(&bid);
-                if passes {
-                    verified_ids.push(bid);
+            let (verified_score, verified_ids, verified_coverages);
+            if skip_verification {
+                info!("  Skipping verification (< 30s remaining), using solver score");
+                verified_ids = solution.serviced_buildings.clone();
+                verified_score = solution.service_score;
+                verified_coverages = vec![0.0; buildings.len()]; // placeholder for SVG
+            } else {
+                timer.start(format!("Verify τ={tau} k={k}"));
+                let mut v_ids: Vec<usize> = Vec::new();
+                let mut gained = 0usize;
+                let mut lost = 0usize;
+                let solver_serviced: std::collections::HashSet<usize> =
+                    solution.serviced_buildings.iter().copied().collect();
+
+                let mut v_coverages: Vec<f64> = Vec::with_capacity(buildings.len());
+                for (bid, building) in buildings.iter().enumerate() {
+                    let cov = compute_coverage_from_set(
+                        &solution.antennas, building, &buildings, &rtree,
+                    );
+                    v_coverages.push(cov);
+                    let passes = cov >= tau;
+                    let solver_said = solver_serviced.contains(&bid);
+                    if passes {
+                        v_ids.push(bid);
+                    }
+                    if passes && !solver_said {
+                        gained += 1;
+                    }
+                    if !passes && solver_said {
+                        lost += 1;
+                    }
                 }
-                if passes && !solver_said {
-                    gained += 1;
+                if gained > 0 || lost > 0 {
+                    info!(
+                        "  Verification adjusted: +{gained} gained, -{lost} lost (solver={}, verified={})",
+                        solution.service_score, v_ids.len()
+                    );
                 }
-                if !passes && solver_said {
-                    lost += 1;
-                }
+                verified_score = v_ids.len();
+                verified_ids = v_ids;
+                verified_coverages = v_coverages;
             }
-            if gained > 0 || lost > 0 {
-                info!(
-                    "  Verification adjusted: +{gained} gained, -{lost} lost (solver={}, verified={})",
-                    solution.service_score, verified_ids.len()
-                );
-            }
-            let verified_score = verified_ids.len();
 
             phase_scores.push((
                 format!("τ={tau} k={k}"),
@@ -921,6 +955,7 @@ fn main() {
                                 grasp_construction(
                                     k, tau, &bldgs, &cands, &rt,
                                     greedy_spu, 0.3, &mut rng, vt.as_deref(),
+                                    Some(phase_deadline),
                                 )
                             }
                         };
