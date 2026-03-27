@@ -152,6 +152,7 @@ All phases respect `--time-budget` via global deadline. Candidate count capped a
 | Candidate cap at 10K | Subsample for datasets > 10K buildings | — |
 | Global deadline | All phases bail early when time budget exhausted | — |
 | Interruptible batched greedy | Deadline checks between 2K-candidate chunks | — |
+| GPU visibility precompute | CUDA kernel, 9x faster on 1K buildings (26s→2.9s) | — |
 | Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
 | Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
 | Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |
@@ -188,7 +189,7 @@ SA can regress solution quality due to approximate scoring via sampled coverage 
 
 ### Test coverage
 
-72 tests covering:
+78 tests covering:
 - Visibility edge cases (tangent touches, vertex grazes, collinear segments)
 - Convex self-occlusion (Phase 2 midpoint check)
 - Concave polygon containment, visibility, coverage

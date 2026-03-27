@@ -53,7 +53,8 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Large dataset scaling** — candidate cap at 10K, interruptible batched greedy, skip verification for n≥5K
 - [x] **Autoresearch framework** — autonomous solver parameter tuning
 - [x] **Animate binary** — HTML convergence animation with interactive playback
-- [x] 72 tests passing
+- [x] **GPU precompute** — CUDA kernel for parallel visibility testing (`--gpu`, `--features cuda`)
+- [x] 78 tests passing
 
 ## Current Performance (March 27 2026)
 

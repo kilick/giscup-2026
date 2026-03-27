@@ -150,6 +150,23 @@ cargo run --release --bin gen_dataset -- \
 
 The solver runs a quick greedy+SA pass (~30s per sub-problem), then spends the remaining time running parallel SA workers that continuously improve the hardest sub-problems. Progress is printed every 60s, and `submission.txt` is updated periodically for crash safety.
 
+### GPU Acceleration (optional)
+
+With an NVIDIA GPU and CUDA Toolkit installed, the visibility precompute runs ~9x faster:
+
+```bash
+# Build with CUDA support
+cargo build --release --features cuda
+
+# Run with GPU precompute
+RUST_LOG=info ./target/release/giscup-2026 \
+  --input data/test.json --output submission.txt \
+  --tau 0.3,0.5,0.7 --k 50,100,200 --spacing 5.0 \
+  --time-budget 3600 --gpu
+```
+
+Requires: NVIDIA driver + CUDA Toolkit. Falls back to CPU automatically if GPU fails.
+
 ## Building and Running
 
 **Prerequisites:** Rust 1.70+, MSYS2/MinGW64 on Windows (for the GNU toolchain linker).
@@ -219,6 +236,7 @@ cargo test
 | `--profile` | `false` | Print detailed phase timing breakdown |
 | `--visualize-dir` | *(none)* | Directory for SVG visualizations (created automatically) |
 | `--live-viz` | *(none)* | Start real-time browser dashboard on localhost (optional port, default 9876) |
+| `--gpu` | `false` | Use GPU (CUDA) for visibility precompute. Build with `--features cuda` |
 
 ## Input Format
 
