@@ -118,15 +118,16 @@ With `--time-budget`, total runtime is exactly the budget. The SA restart loop f
 
 ### Scaling
 
-| Buildings | Total (9 sub) | Bottleneck |
-|-----------|--------------|------------|
-| 200 | ~1 min | SA |
-| 500 | ~3 min | SA + greedy |
-| 750 | ~5 min | Greedy τ=0.3 (57s) |
-| 2000 (est.) | ~15 min | Greedy + precompute |
-| 5000 (est.) | ~45 min | Greedy + precompute |
+| Buildings | Total (1 sub) | Notes |
+|-----------|--------------|-------|
+| 200 | 17s | Full precompute + SA |
+| 1,000 | ~5 min | Full precompute, lazy greedy |
+| 5,000 | <15 min | Candidates capped at 10K, adaptive SPU |
+| 10,000 | 23 min | Adaptive range diag/20, reduced SPU |
+| 50,000 | 5 min | Precompute auto-skipped or capped candidates |
+| 100,000 | 6 min | Same, all phases respect deadline |
 
-Well within the 24-hour competition window for any realistic dataset size.
+All phases respect `--time-budget` via global deadline. Candidate count capped at 10K for large datasets. Precompute auto-skipped when pilot estimate exceeds budget.
 
 ### Key optimizations and their impact
 
@@ -146,6 +147,11 @@ Well within the 24-hour competition window for any realistic dataset size.
 | Spatial hash grid | O(1) nearest-candidate for gradient | #35+ |
 | Swap + gap + chain moves | Structured multi-antenna moves | #35+ |
 | Large Neighborhood Search | Destroy-and-repair for escaping local optima | #35+ |
+| Lazy greedy with vis_table | Priority queue + O(1) bitset eval, 1000x on 2K | — |
+| Adaptive precompute | AABB filter, shadow map, pilot skip, adaptive SPU | — |
+| Candidate cap at 10K | Subsample for datasets > 10K buildings | — |
+| Global deadline | All phases bail early when time budget exhausted | — |
+| Interruptible batched greedy | Deadline checks between 2K-candidate chunks | — |
 | Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
 | Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
 | Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |
@@ -182,7 +188,7 @@ SA can regress solution quality due to approximate scoring via sampled coverage 
 
 ### Test coverage
 
-70 tests covering:
+72 tests covering:
 - Visibility edge cases (tangent touches, vertex grazes, collinear segments)
 - Convex self-occlusion (Phase 2 midpoint check)
 - Concave polygon containment, visibility, coverage

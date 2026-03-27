@@ -45,11 +45,17 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Gap analysis move** — target building with largest τ-coverage gap (5%)
 - [x] **Chain relocation** — after accepting a move, also relocate most-overlapping antenna (10% of accepts)
 - [x] **Large Neighborhood Search** — destroy-and-repair local regions every 5000 iters
+- [x] **Iterated greedy** — destroy-rebuild with configurable SA refinement (`--iterated-greedy`)
+- [x] **Memetic search** — population-based with surgical crossover (`--memetic N`)
+- [x] **Lazy greedy with vis_table** — priority queue + O(1) bitset lookups, 1000x faster on 2K buildings
+- [x] **Adaptive precompute** — AABB distance, shadow map pre-filter, pilot-based skip, adaptive SPU/range
+- [x] **Global deadline** — all phases (greedy, GRASP, backtracking, verification) respect `--time-budget`
+- [x] **Large dataset scaling** — candidate cap at 10K, interruptible batched greedy, skip verification for n≥5K
 - [x] **Autoresearch framework** — autonomous solver parameter tuning
 - [x] **Animate binary** — HTML convergence animation with interactive playback
-- [x] 66 tests passing
+- [x] 72 tests passing
 
-## Current Performance (synthetic benchmarks, March 26 2026)
+## Current Performance (March 27 2026)
 
 ### Solution quality
 
@@ -64,19 +70,20 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - τ=0.7 k=25 on 750 buildings: 463/750 (62%) with gradient+Levy+LNS, up from 446 (59%) with uniform random.
 - SA move improvements (5 min, sequential): uniform 446 → +Levy 454 → +gradient 460 → +swap/gap/chain/LNS 463.
 
-### Runtime (500 buildings, spacing=5.0, with precomputed visibility table)
+### Scaling (single sub-problem, τ=0.3 k=50, 5-min budget)
 
-| Phase | Time | Notes |
-|-------|------|-------|
-| Parse + R-tree | <0.1s | serde + rstar bulk load |
-| Generate candidates | <0.1s | ~10K candidates at spacing=5.0 |
-| Precompute visibility table | ~20s | Exact `is_visible()` per candidate-sample pair, parallel (Rayon) |
-| Greedy (all τ) | <30s | Lazy eval, range-limited, tau-aware early termination |
-| GRASP + backtracking (per k≤25) | 5-10s | Uses precomputed table, 10-20 randomized starts |
-| SA (per sub-problem) | 35-70s | 300K iters with precomputed table O(1) lookups |
-| **Total (9 sub-problems)** | **~3-5 min** | |
+| Buildings | Candidates | Precompute | Greedy | Total |
+|-----------|-----------|-----------|--------|-------|
+| 200 | 2.4K | 0.2s | 0.6s | 17s |
+| 500 | 18K | 22s | 0.1s | 5 min |
+| 1,000 | 17K | 26s | 0.1s | 5 min |
+| 2,000 | 33K | 31s | 0.4s | 5 min |
+| 5,000 | ~10K (capped) | 21s | 0.3s | <15 min |
+| 10,000 | ~10K (capped) | 106s | 1.3s | 23 min |
+| 50,000 | ~10K (capped) | 20s | 0.2s | 5 min |
+| 100,000 | ~10K (capped) | 61s | 0.4s | 6 min |
 
-With `--time-budget`, SA runs as restart loop — more time = more restarts = better solutions.
+All phases respect `--time-budget` via global deadline. Precompute auto-skipped when estimated time exceeds 30% of budget.
 
 ### Key bottleneck
 

@@ -36,7 +36,7 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/io.rs` | JSON/CSV input parsing (with CCW normalization); submission output formatting |
 | `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
 | `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler |
-| `src/tests.rs` | 53 edge-case tests — run these before committing anything |
+| `src/tests.rs` | 72 edge-case + scaling tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
 | `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |
 | `src/bin/animate.rs` | HTML convergence animation with interactive playback |
