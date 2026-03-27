@@ -315,10 +315,10 @@ pub fn greedy_placement_with_snapshots_spu(
         }
         let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
         let n = buildings.len();
-        let divisor = if n >= 10000 { 20.0 }
-            else if n >= 5000 { 10.0 }
-            else if n >= 3000 { 7.0 }
-            else if n >= 1000 { 5.0 }
+        let divisor = if n >= 10000 { 15.0 }
+            else if n >= 5000 { 8.0 }
+            else if n >= 3000 { 6.0 }
+            else if n >= 1000 { 4.0 }
             else { 3.0 };
         let range = diag / divisor;
         info!("  Range-limited eval: max_range = {:.1} (diag/{:.0}, diag = {:.1})", range, divisor, diag);
@@ -3176,6 +3176,108 @@ pub fn extract_subset(
 
     Solution {
         antennas: remaining_antennas,
+        serviced_buildings: serviced,
+        service_score: score,
+    }
+}
+
+/// Extend a smaller-k solution to target_k by greedy-filling the remaining slots.
+/// Used to enforce monotonicity: if k_small scores better than k_large, we extend
+/// k_small's solution to k_large antennas, guaranteeing score(k_large) >= score(k_small).
+pub fn extend_solution(
+    solution: &Solution,
+    target_k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+) -> Solution {
+    let current_k = solution.antennas.len();
+    if target_k <= current_k {
+        return solution.clone();
+    }
+
+    // Warm-start a CoverageState with the existing antennas
+    let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+    for (i, &ant) in solution.antennas.iter().enumerate() {
+        if let Some(vt) = vis_table {
+            // Find the candidate index for this antenna position
+            let ci = candidates.iter().enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (a.position.x - ant.x).powi(2) + (a.position.y - ant.y).powi(2);
+                    let db = (b.position.x - ant.x).powi(2) + (b.position.y - ant.y).powi(2);
+                    da.partial_cmp(&db).unwrap()
+                })
+                .map_or(0, |(idx, _)| idx);
+            state.place_antenna_from_table(ci, tau, vt);
+        } else {
+            state.place_antenna(ant, tau);
+        }
+        let _ = i; // suppress unused warning
+    }
+
+    let mut placed_antennas = solution.antennas.clone();
+    let existing_positions: std::collections::HashSet<usize> = if let Some(vt) = vis_table {
+        solution.antennas.iter().map(|ant| {
+            candidates.iter().enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (a.position.x - ant.x).powi(2) + (a.position.y - ant.y).powi(2);
+                    let db = (b.position.x - ant.x).powi(2) + (b.position.y - ant.y).powi(2);
+                    da.partial_cmp(&db).unwrap()
+                })
+                .map_or(0, |(idx, _)| idx)
+        }).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    let slots_to_fill = target_k - current_k;
+    for _round in 0..slots_to_fill {
+        // Find the best candidate (greedy: highest marginal gain)
+        let best = if let Some(vt) = vis_table {
+            candidates.par_iter().enumerate()
+                .filter(|(ci, _)| !existing_positions.contains(ci))
+                .map(|(ci, _)| {
+                    let (bg, fg) = state.marginal_gain_from_table(ci, tau, vt);
+                    (bg, fg, ci)
+                })
+                .max()
+        } else {
+            candidates.par_iter().enumerate()
+                .map(|(ci, c)| {
+                    let (bg, fg) = state.marginal_gain_ranged(c.position, tau, None);
+                    (bg, fg, ci)
+                })
+                .max()
+        };
+
+        if let Some((bg, fg, ci)) = best {
+            let pos = candidates[ci].position;
+            placed_antennas.push(pos);
+            if let Some(vt) = vis_table {
+                state.place_antenna_from_table(ci, tau, vt);
+            } else {
+                state.place_antenna(pos, tau);
+            }
+            if bg == 0 && fg.into_inner() < 1e-9 {
+                break; // No further gain possible
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Pad with duplicate of last antenna if we ran out of gain early
+    while placed_antennas.len() < target_k {
+        placed_antennas.push(*placed_antennas.last().unwrap());
+    }
+
+    let serviced = state.serviced_ids();
+    let score = serviced.len();
+    Solution {
+        antennas: placed_antennas,
         serviced_buildings: serviced,
         service_score: score,
     }

@@ -27,7 +27,7 @@ use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
     simulated_annealing_timed, perturb_solution, extract_subset,
-    iterated_greedy, memetic_search,
+    iterated_greedy, memetic_search, extend_solution,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -326,17 +326,17 @@ fn main() {
         // Adaptive max_range: tighter for denser/larger datasets.
         //   n < 50:     no range limit
         //   n < 1000:   diag / 3
-        //   n < 3000:   diag / 5
-        //   n < 5000:   diag / 7
-        //   n < 10000:  diag / 10
-        //   n >= 10000: diag / 20
+        //   n < 3000:   diag / 4
+        //   n < 5000:   diag / 6
+        //   n < 10000:  diag / 8
+        //   n >= 10000: diag / 15
         let max_range: Option<f64> = if n < 50 {
             None
         } else {
-            let divisor = if n >= 10000 { 20.0 }
-                else if n >= 5000 { 10.0 }
-                else if n >= 3000 { 7.0 }
-                else if n >= 1000 { 5.0 }
+            let divisor = if n >= 10000 { 15.0 }
+                else if n >= 5000 { 8.0 }
+                else if n >= 3000 { 6.0 }
+                else if n >= 1000 { 4.0 }
                 else { 3.0 };
             let range = bbox_diag / divisor;
             info!("Visibility range limit: {:.1} (diag/{:.0}, diag={:.1})", range, divisor, bbox_diag);
@@ -653,7 +653,7 @@ fn main() {
                 let skip_sa_guard = global_deadline
                     .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
                     .unwrap_or(false)
-                    || n >= 5000;
+                    || (use_time_budget && n >= 5000);
 
                 if skip_sa_guard {
                     info!("  Skipping SA verification guard (< 30s remaining)");
@@ -1130,6 +1130,84 @@ fn main() {
             info!("  Skipping parallel phase — only {:.0}s remaining", remaining);
         }
     }
+
+    // ── Monotonicity enforcement ────────────────────────────────────────────
+    // For each τ, ensure score(k_large) >= score(k_small). If a larger-k
+    // solution scores lower, extend the smaller-k solution to k_large antennas.
+    timer.start("Monotonicity enforcement");
+    for &tau in &tau_values {
+        // Collect indices of results for this tau, sorted by k ascending
+        let mut tau_indices: Vec<usize> = results.iter().enumerate()
+            .filter(|(_, r)| (r.tau - tau).abs() < 1e-9)
+            .map(|(i, _)| i)
+            .collect();
+        tau_indices.sort_by_key(|&i| results[i].k);
+
+        // Track the best score seen so far (from smaller k values)
+        let mut best_score_so_far = 0usize;
+        let mut best_idx_so_far: Option<usize> = None;
+
+        for &idx in &tau_indices {
+            let current_score = results[idx].serviced_building_ids.len();
+            if current_score < best_score_so_far {
+                // Monotonicity violation: larger k scores lower than smaller k.
+                // Extend the smaller-k solution to this k.
+                let source_idx = best_idx_so_far.unwrap();
+                let target_k = results[idx].k;
+                let source_antennas = &results[source_idx].antennas;
+
+                info!("  Monotonicity fix: τ={} k={} scored {} < k={} scored {} — extending smaller-k solution",
+                    tau, target_k, current_score,
+                    results[source_idx].k, best_score_so_far);
+
+                // Build a Solution from the source result
+                let source_serviced: Vec<usize> = (0..n)
+                    .filter(|&bid| results[source_idx].serviced_building_ids.contains(&original_ids[bid]))
+                    .collect();
+                let source_solution = crate::optimizer::Solution {
+                    antennas: source_antennas.clone(),
+                    serviced_buildings: source_serviced,
+                    service_score: best_score_so_far,
+                };
+
+                let extended = extend_solution(
+                    &source_solution, target_k, tau,
+                    &buildings, &candidates, &rtree,
+                    vis_table.as_deref(), effective_spu,
+                );
+
+                let new_score = extended.service_score;
+                info!("    Extended solution: {} antennas, score = {} (was {})",
+                    extended.antennas.len(), new_score, current_score);
+
+                // Update the result
+                let serviced_orig: Vec<String> = extended.serviced_buildings.iter()
+                    .map(|&bid| original_ids[bid].clone())
+                    .collect();
+                results[idx] = SubProblemResult {
+                    tau, k: target_k,
+                    antennas: extended.antennas,
+                    serviced_building_ids: serviced_orig,
+                };
+
+                // Update phase_scores if present
+                if let Some(ps) = phase_scores.iter_mut().find(|(label, _, _, _, _)| {
+                    label.contains(&format!("τ={tau}")) && label.contains(&format!("k={target_k}"))
+                }) {
+                    ps.2 = new_score;
+                }
+
+                if new_score > best_score_so_far {
+                    best_score_so_far = new_score;
+                    best_idx_so_far = Some(idx);
+                }
+            } else {
+                best_score_so_far = current_score;
+                best_idx_so_far = Some(idx);
+            }
+        }
+    }
+    timer.finish();
 
     // ── Write final submission ────────────────────────────────────────────────
     timer.start("Write output");
