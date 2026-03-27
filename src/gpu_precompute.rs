@@ -1,27 +1,19 @@
-//! GPU-accelerated visibility precompute using CUDA.
+//! GPU-accelerated visibility precompute using CUDA driver API.
 //!
-//! Replaces the CPU `VisibilityTable::build()` with a GPU kernel that
-//! tests all (candidate, sample) visibility pairs in parallel.
-//!
-//! Requires the `cuda` cargo feature and an NVIDIA GPU with driver installed.
-//! The CUDA kernel is loaded from pre-compiled PTX embedded at compile time.
+//! Uses cudarc's low-level driver bindings to load pre-compiled PTX
+//! and launch the visibility kernel.  Does NOT require nvrtc DLL.
 
 use crate::coverage::SampledBuilding;
 use crate::geometry::Polygon;
 use crate::gpu_grid::{FlatAABBs, FlatEdges, FlatSamples, FlatSpatialGrid, FlatVertices};
 use crate::precompute::{BuildingVis, VisibilityTable};
-use cudarc::driver::*;
+use cudarc::driver::{CudaContext, CudaSlice};
 use log::info;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Pre-compiled PTX kernel (embedded at compile time).
-/// If kernels/visibility.ptx doesn't exist, build.rs should have created it.
 const PTX_SRC: &str = include_str!("../kernels/visibility.ptx");
 
-/// Build a VisibilityTable using the GPU.
-///
-/// This is a drop-in replacement for `VisibilityTable::build()`.
 pub fn gpu_build_visibility_table(
     candidates: &[crate::optimizer::Candidate],
     buildings: &[Polygon],
@@ -33,7 +25,6 @@ pub fn gpu_build_visibility_table(
     let n_buildings = buildings.len();
     let n_candidates = candidates.len();
 
-    // ── Flatten data for GPU upload ──────────────────────────────────────
     let flat_edges = FlatEdges::from_buildings(buildings);
     let flat_verts = FlatVertices::from_buildings(buildings);
     let flat_samples = FlatSamples::from_sampled(sampled);
@@ -42,174 +33,200 @@ pub fn gpu_build_visibility_table(
 
     let n_samples = flat_samples.n_samples;
     let words_per_cand = (n_samples + 31) / 32;
-    let max_range_sq = max_range.map_or(-1.0, |r| r * r);
+    let max_range_sq: f64 = max_range.map_or(-1.0, |r| r * r);
 
     info!(
         "GPU precompute: {} candidates × {} samples ({} buildings, {} edges, grid {}×{})",
         n_candidates, n_samples, n_buildings, flat_edges.n_edges, grid.nx, grid.ny
     );
 
-    // ── Initialize CUDA ──────────────────────────────────────────────────
-    let device = CudaDevice::new(0)?;
-    device.load_ptx(PTX_SRC.into(), "visibility", &["visibility_kernel"])?;
-    let func = device.get_func("visibility", "visibility_kernel")
-        .ok_or("Failed to find visibility_kernel in PTX")?;
+    // Initialize CUDA context
+    let ctx = CudaContext::new(0)?;
+    let stream = ctx.default_stream();
 
-    // ── Upload constant data ─────────────────────────────────────────────
+    // Load PTX via raw driver API (avoids nvrtc DLL dependency)
+    let cu_module = {
+        use std::ffi::CString;
+        ctx.bind_to_thread()?;
+        let ptx_cstr = CString::new(PTX_SRC)?;
+        unsafe { cudarc::driver::result::module::load_data(ptx_cstr.as_ptr() as *const _) }?
+    };
+    let cu_function = {
+        use std::ffi::CString;
+        let name = CString::new("visibility_kernel")?;
+        unsafe { cudarc::driver::result::module::get_function(cu_module, name) }?
+    };
+
+    // Upload data
     let upload_start = Instant::now();
 
-    // Candidates: [x,y] interleaved
     let cand_flat: Vec<f64> = candidates.iter()
-        .flat_map(|c| [c.position.x, c.position.y])
-        .collect();
-    let d_candidates = device.htod_copy(cand_flat)?;
+        .flat_map(|c| [c.position.x, c.position.y]).collect();
+    let d_candidates = stream.clone_htod(&cand_flat)?;
 
-    // Samples
-    let d_samples = device.htod_copy(flat_samples.coords)?;
-    let d_sample_bids: CudaSlice<i32> = device.htod_copy(
-        flat_samples.building_ids.iter().map(|&b| b as i32).collect::<Vec<_>>()
+    let d_samples = stream.clone_htod(&flat_samples.coords)?;
+    let d_sample_bids = stream.clone_htod(
+        &flat_samples.building_ids.iter().map(|&b| b as i32).collect::<Vec<_>>()
     )?;
 
-    // Edges
-    let d_edges = device.htod_copy(flat_edges.coords)?;
+    let d_edges = stream.clone_htod(&flat_edges.coords)?;
 
-    // Spatial grid
-    let d_cell_offsets: CudaSlice<i32> = device.htod_copy(
-        grid.cell_offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
+    let d_cell_offsets = stream.clone_htod(
+        &grid.cell_offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
     )?;
-    let d_grid_edges: CudaSlice<i32> = device.htod_copy(
-        grid.edge_indices.iter().map(|&e| e as i32).collect::<Vec<_>>()
+    let d_grid_edges = stream.clone_htod(
+        &grid.edge_indices.iter().map(|&e| e as i32).collect::<Vec<_>>()
     )?;
 
-    // Building vertices (Phase 2)
-    let d_bld_verts = device.htod_copy(flat_verts.coords)?;
-    let d_bld_voff: CudaSlice<i32> = device.htod_copy(
-        flat_verts.offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
+    let d_bld_verts = stream.clone_htod(&flat_verts.coords)?;
+    let d_bld_voff = stream.clone_htod(
+        &flat_verts.offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
     )?;
-
-    // Building edge offsets
-    let d_bld_eoff: CudaSlice<i32> = device.htod_copy(
-        flat_edges.building_edge_offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
+    let d_bld_eoff = stream.clone_htod(
+        &flat_edges.building_edge_offsets.iter().map(|&o| o as i32).collect::<Vec<_>>()
     )?;
+    let d_bld_aabbs = stream.clone_htod(&flat_aabbs.data)?;
 
-    // Building AABBs
-    let d_bld_aabbs = device.htod_copy(flat_aabbs.data)?;
+    info!("  GPU upload: {:.3}s", upload_start.elapsed().as_secs_f64());
 
-    let upload_secs = upload_start.elapsed().as_secs_f64();
-    info!("  GPU upload: {:.3}s", upload_secs);
+    // Helper to get raw device pointer from CudaSlice
+    fn dev_ptr<T>(slice: &CudaSlice<T>, stream: &Arc<cudarc::driver::CudaStream>) -> cudarc::driver::sys::CUdeviceptr {
+        use cudarc::driver::DevicePtr;
+        let (ptr, _guard) = slice.device_ptr(stream);
+        ptr
+    }
+    fn dev_ptr_mut<T>(slice: &CudaSlice<T>, stream: &Arc<cudarc::driver::CudaStream>) -> cudarc::driver::sys::CUdeviceptr {
+        use cudarc::driver::DevicePtrMut;
+        // For output we need mutable, but CUdeviceptr is just a u64 address
+        use cudarc::driver::DevicePtr;
+        let (ptr, _guard) = slice.device_ptr(stream);
+        ptr
+    }
 
-    // ── Process candidates in batches ────────────────────────────────────
+    // Get all device pointers
+    let ptr_candidates = dev_ptr(&d_candidates, &stream);
+    let ptr_samples = dev_ptr(&d_samples, &stream);
+    let ptr_sample_bids = dev_ptr(&d_sample_bids, &stream);
+    let ptr_edges = dev_ptr(&d_edges, &stream);
+    let ptr_cell_offsets = dev_ptr(&d_cell_offsets, &stream);
+    let ptr_grid_edges = dev_ptr(&d_grid_edges, &stream);
+    let ptr_bld_verts = dev_ptr(&d_bld_verts, &stream);
+    let ptr_bld_voff = dev_ptr(&d_bld_voff, &stream);
+    let ptr_bld_eoff = dev_ptr(&d_bld_eoff, &stream);
+    let ptr_bld_aabbs = dev_ptr(&d_bld_aabbs, &stream);
+
     let batch_size = 2000usize;
     let mut all_entries: Vec<Vec<BuildingVis>> = Vec::with_capacity(n_candidates);
-
     let kernel_start = Instant::now();
+
+    let n_cand_total_i = n_candidates as i32;
+    let n_samples_i = n_samples as i32;
+    let n_edges_i = flat_edges.n_edges as i32;
+    let grid_nx_i = grid.nx as i32;
+    let grid_ny_i = grid.ny as i32;
+    let origin_x = grid.origin_x;
+    let origin_y = grid.origin_y;
+    let cell_size_v = grid.cell_size;
+    let words_per_cand_i = words_per_cand as i32;
 
     for batch_start in (0..n_candidates).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(n_candidates);
         let batch_n = batch_end - batch_start;
 
-        // Allocate zeroed output buffer
         let output_size = batch_n * words_per_cand;
-        let d_output: CudaSlice<u32> = device.alloc_zeros(output_size)?;
+        let d_output: CudaSlice<u32> = stream.alloc_zeros(output_size)?;
+        let ptr_output = dev_ptr_mut(&d_output, &stream);
 
-        // Launch kernel
         let total_threads = (batch_n * n_samples) as u32;
         let block_size = 256u32;
-        let grid_size = (total_threads + block_size - 1) / block_size;
+        let grid_dim = (total_threads + block_size - 1) / block_size;
 
-        let config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let batch_start_i = batch_start as i32;
+        let batch_n_i = batch_n as i32;
 
         unsafe {
-            func.clone().launch(config, (
-                &d_candidates,
-                n_candidates as i32,      // n_cand_total
-                batch_start as i32,        // cand_offset
-                batch_n as i32,            // n_cand_batch
-                &d_samples,
-                n_samples as i32,
-                &d_sample_bids,
-                &d_edges,
-                flat_edges.n_edges as i32,
-                &d_cell_offsets,
-                &d_grid_edges,
-                grid.nx as i32,
-                grid.ny as i32,
-                grid.origin_x,
-                grid.origin_y,
-                grid.cell_size,
-                &d_bld_verts,
-                &d_bld_voff,
-                &d_bld_eoff,
-                &d_bld_aabbs,
-                max_range_sq,
-                &d_output,
-                words_per_cand as i32,
-            ))?;
+            let params: &mut [*mut std::ffi::c_void] = &mut [
+                &ptr_candidates as *const _ as *mut _,
+                &n_cand_total_i as *const _ as *mut _,
+                &batch_start_i as *const _ as *mut _,
+                &batch_n_i as *const _ as *mut _,
+                &ptr_samples as *const _ as *mut _,
+                &n_samples_i as *const _ as *mut _,
+                &ptr_sample_bids as *const _ as *mut _,
+                &ptr_edges as *const _ as *mut _,
+                &n_edges_i as *const _ as *mut _,
+                &ptr_cell_offsets as *const _ as *mut _,
+                &ptr_grid_edges as *const _ as *mut _,
+                &grid_nx_i as *const _ as *mut _,
+                &grid_ny_i as *const _ as *mut _,
+                &origin_x as *const _ as *mut _,
+                &origin_y as *const _ as *mut _,
+                &cell_size_v as *const _ as *mut _,
+                &ptr_bld_verts as *const _ as *mut _,
+                &ptr_bld_voff as *const _ as *mut _,
+                &ptr_bld_eoff as *const _ as *mut _,
+                &ptr_bld_aabbs as *const _ as *mut _,
+                &max_range_sq as *const _ as *mut _,
+                &ptr_output as *const _ as *mut _,
+                &words_per_cand_i as *const _ as *mut _,
+            ];
+
+            cudarc::driver::result::launch_kernel(
+                cu_function,
+                (grid_dim, 1, 1),
+                (block_size, 1, 1),
+                0,
+                stream.cu_stream(),
+                params,
+            )?;
+            cudarc::driver::result::stream::synchronize(stream.cu_stream())?;
         }
 
-        // Download results
-        let output_host = device.dtoh_sync_copy(&d_output)?;
+        let output_host = stream.clone_dtoh(&d_output)?;
 
-        // Convert u32 bitset → Vec<BuildingVis> per candidate
         for local_ci in 0..batch_n {
             let offset = local_ci * words_per_cand;
             let bits_u32 = &output_host[offset..offset + words_per_cand];
-            let entries = convert_to_building_vis(bits_u32, sampled, n_samples);
+            let entries = convert_to_building_vis(bits_u32, sampled);
             all_entries.push(entries);
         }
     }
 
+    // Clean up module
+    unsafe { cudarc::driver::result::module::unload(cu_module).ok(); }
+
     let kernel_secs = kernel_start.elapsed().as_secs_f64();
     let total_secs = total_start.elapsed().as_secs_f64();
-
-    // Count total entries
     let total_entries: usize = all_entries.iter().map(|e| e.len()).sum();
-    let avg_per_cand = total_entries as f64 / n_candidates.max(1) as f64;
     info!(
         "  GPU kernel: {:.3}s, total: {:.3}s ({} entries, avg {:.1}/cand)",
-        kernel_secs, total_secs, total_entries, avg_per_cand,
+        kernel_secs, total_secs, total_entries,
+        total_entries as f64 / n_candidates.max(1) as f64,
     );
 
-    // ── Build VisibilityTable ────────────────────────────────────────────
     let sample_counts: Vec<usize> = sampled.iter().map(|sb| sb.samples.len()).collect();
     Ok(VisibilityTable::from_entries(all_entries, sample_counts, spu))
 }
 
-/// Convert a flat u32 bitset (one per candidate) into Vec<BuildingVis>.
-fn convert_to_building_vis(
-    bits_u32: &[u32],
-    sampled: &[SampledBuilding],
-    _n_samples: usize,
-) -> Vec<BuildingVis> {
+fn convert_to_building_vis(bits_u32: &[u32], sampled: &[SampledBuilding]) -> Vec<BuildingVis> {
     let mut result = Vec::new();
     let mut sample_offset = 0;
-
     for sb in sampled {
         let n = sb.samples.len();
         let n_words_64 = (n + 63) / 64;
         let mut bits64 = vec![0u64; n_words_64];
-        let mut visible_weight = 0.0f64;
-
+        let mut any = false;
         for s in 0..n {
-            let global_s = sample_offset + s;
-            let word32 = global_s / 32;
-            let bit32 = global_s % 32;
-            if word32 < bits_u32.len() && (bits_u32[word32] >> bit32) & 1 == 1 {
+            let gs = sample_offset + s;
+            let w32 = gs / 32;
+            let b32 = gs % 32;
+            if w32 < bits_u32.len() && (bits_u32[w32] >> b32) & 1 == 1 {
                 bits64[s / 64] |= 1u64 << (s % 64);
-                visible_weight += sb.samples[s].1; // perimeter weight
+                any = true;
             }
         }
-
-        if visible_weight > 0.0 {
-            result.push(BuildingVis {
-                building_idx: sb.id,
-                bits: bits64,
-                visible_weight,
-            });
+        if any {
+            result.push(BuildingVis { building_idx: sb.id, bits: bits64 });
         }
         sample_offset += n;
     }
