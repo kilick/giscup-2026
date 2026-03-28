@@ -17,25 +17,28 @@ mod optimizer;
 mod precompute;
 mod scheduler;
 mod svg;
+mod tiling;
 mod visibility;
 #[cfg(test)]
 mod tests;
 
 use crate::coverage::SampledBuilding;
-use crate::geometry::PolygonEnvelope;
+use crate::geometry::{Point, Polygon, PolygonEnvelope};
 use crate::io::SubProblemResult;
 use crate::live_viz::VizSender;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
     simulated_annealing_timed, perturb_solution, extract_subset,
-    iterated_greedy, memetic_search, extend_solution,
+    iterated_greedy, memetic_search, extend_solution, Candidate,
+    compute_serviced_buildings,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
 use crate::svg::{render_svg, SvgColors};
 #[allow(unused_imports)]
 use crate::svg::render_svg_with_coverage;
+use crate::tiling::TileConfig;
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
@@ -211,6 +214,371 @@ impl PhaseTimer {
 }
 
 // ---------------------------------------------------------------------------
+// Tiled solver for large datasets
+// ---------------------------------------------------------------------------
+
+/// Threshold for switching to tile-based solving.
+const TILE_THRESHOLD: usize = 5000;
+
+/// Solve all sub-problems using spatial tile partitioning.
+///
+/// For each (tau, k) pair:
+/// 1. Allocate k proportionally across tiles
+/// 2. Run greedy + optional SA per tile with the tile's local candidates/vis_table
+/// 3. Merge all tile antennas, deduplicate, take top-k
+/// 4. Compute global serviced buildings count
+fn solve_tiled(
+    buildings: &[Polygon],
+    original_ids: &[String],
+    _rtree: &RTree<PolygonEnvelope>,
+    tau_values: &[f64],
+    k_values: &[usize],
+    spacing: f64,
+    greedy_spu: f64,
+    _anneal: bool,
+    _sa_temp: f64,
+    _sa_iters: usize,
+    _sa_cooling: f64,
+    _levy_scale: f64,
+    global_deadline: Option<Instant>,
+    _gpu: bool,
+    timer: &mut PhaseTimer,
+    _bbox_diag: f64,
+) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
+    let n = buildings.len();
+    let _use_time_budget = global_deadline.is_some();
+
+    // ── Build tiles ─────────────────────────────────────────────────────────
+    timer.start("Build tiles");
+    let tile_config = TileConfig::default();
+    let tiles = tiling::build_tiles(buildings, &tile_config);
+    let n_tiles = tiles.len();
+
+    // ── Per-tile: generate candidates and precompute vis_table ─────────────
+    timer.start("Per-tile precompute");
+
+    // Adaptive spacing per tile: use the global base spacing (before auto-scaling).
+    // Each tile has ~300 buildings, similar to a small dataset, so we can use
+    // moderate spacing. Too dense = slow on-the-fly greedy; too sparse = poor solutions.
+    let avg_per_tile = n as f64 / n_tiles.max(1) as f64;
+    let tile_spacing = if avg_per_tile < 200.0 {
+        5.0 // very small tiles
+    } else if avg_per_tile < 500.0 {
+        8.0 // moderate tiles — balance speed vs quality
+    } else {
+        spacing // already auto-scaled for large n
+    };
+
+    info!("Per-tile candidate spacing: {:.2} (avg {:.0} bldgs/tile)", tile_spacing, avg_per_tile);
+
+    #[allow(dead_code)]
+    struct TileData {
+        tile_id: usize,
+        building_indices: Vec<usize>,
+        /// Local building array (subset of global, re-indexed)
+        local_buildings: Vec<Polygon>,
+        /// Map from local building index → global building index
+        local_to_global: Vec<usize>,
+        candidates: Vec<Candidate>,
+        vis_table: Option<Arc<VisibilityTable>>,
+        local_rtree: RTree<PolygonEnvelope>,
+        effective_spu: f64,
+    }
+
+    let mut tile_data: Vec<TileData> = Vec::with_capacity(n_tiles);
+
+    for tile in &tiles {
+        // Build local building array from ONLY tile-assigned buildings.
+        // Re-index so polygon IDs match local array indices.
+        // This means occlusion checks only consider tile buildings (not neighboring
+        // tiles), which is slightly less accurate but massively faster for greedy.
+        let mut local_buildings: Vec<Polygon> = Vec::with_capacity(tile.building_indices.len());
+        let mut local_to_global: Vec<usize> = Vec::with_capacity(tile.building_indices.len());
+
+        for (local_id, &gid) in tile.building_indices.iter().enumerate() {
+            local_to_global.push(gid);
+            let mut b = buildings[gid].clone();
+            b.id = local_id;
+            local_buildings.push(b);
+        }
+
+        // Build local R-tree from tile buildings only
+        let local_envelopes: Vec<PolygonEnvelope> = local_buildings
+            .iter()
+            .map(|b| PolygonEnvelope::from_polygon(b))
+            .collect();
+        let local_rtree = RTree::bulk_load(local_envelopes);
+
+        // Generate candidates on tile buildings
+        let mut candidates = generate_candidates(&local_buildings, tile_spacing, &local_rtree);
+
+        // Cap candidates per tile: on-the-fly greedy is O(k * candidates * buildings)
+        // per round. With ~300 buildings and k~5, need candidates < ~2000 for <1s/round.
+        let max_cands_per_tile = 1500;
+        if candidates.len() > max_cands_per_tile {
+            let step = (candidates.len() as f64 / max_cands_per_tile as f64).ceil() as usize;
+            let before = candidates.len();
+            candidates = candidates.into_iter().step_by(step).collect();
+            info!("  Tile {}: capped candidates {} → {}", tile.id, before, candidates.len());
+        }
+
+        // Per-tile precompute: with only ~300 tile-assigned buildings in the
+        // R-tree (no extra occluders), precompute is fast (~0.5-2s per tile).
+        // This is essential for fast greedy evaluation.
+        let precompute_spu = (greedy_spu * 0.5).max(1.0);
+        let tile_vis_table: Option<Arc<VisibilityTable>> = if !candidates.is_empty() {
+            let skip = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
+            if skip {
+                None
+            } else {
+                let sampled_for_table: Vec<SampledBuilding> = local_buildings
+                    .iter()
+                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                    .collect();
+                // No range limit needed — tile buildings are all close together
+                Some(Arc::new(VisibilityTable::build(
+                    &candidates,
+                    &local_buildings,
+                    &sampled_for_table,
+                    &local_rtree,
+                    None, // no range limit (small local set)
+                    precompute_spu,
+                )))
+            }
+        } else {
+            None
+        };
+        let effective_spu = tile_vis_table.as_ref().map(|vt| vt.spu).unwrap_or(greedy_spu);
+
+        tile_data.push(TileData {
+            tile_id: tile.id,
+            building_indices: tile.building_indices.clone(),
+            local_buildings,
+            local_to_global,
+            candidates,
+            vis_table: tile_vis_table,
+            local_rtree,
+            effective_spu,
+        });
+    }
+
+    info!(
+        "All {} tiles prepared, total candidates: {}",
+        tile_data.len(),
+        tile_data.iter().map(|td| td.candidates.len()).sum::<usize>(),
+    );
+
+    // ── Solve per tile for each (tau, k) ─────────────────────────────────────
+    let k_count = k_values.len();
+    let total_sub = tau_values.len() * k_count;
+    let mut results: Vec<SubProblemResult> = Vec::with_capacity(total_sub);
+    let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> =
+        Vec::with_capacity(total_sub);
+
+    for (_tau_idx, &tau) in tau_values.iter().enumerate() {
+        // Check deadline
+        if let Some(dl) = global_deadline {
+            if Instant::now() >= dl {
+                info!("  Deadline reached before tiled solve for τ={}", tau);
+                break;
+            }
+        }
+
+        for (_ki, &k) in k_values.iter().enumerate() {
+            if let Some(dl) = global_deadline {
+                if Instant::now() >= dl {
+                    info!("  Deadline reached before tiled solve for τ={} k={}", tau, k);
+                    break;
+                }
+            }
+
+            timer.start(format!("Tiled solve τ={tau} k={k}"));
+            let solve_start = Instant::now();
+
+            // Allocate k per tile
+            let k_budgets = tiling::allocate_k(&tiles, k, n);
+
+            info!(
+                "  Tiled solve τ={tau} k={k}: {} tiles, budgets={:?}",
+                n_tiles,
+                if n_tiles <= 10 { format!("{:?}", k_budgets) } else {
+                    format!("min={}, max={}, total={}",
+                        k_budgets.iter().min().unwrap_or(&0),
+                        k_budgets.iter().max().unwrap_or(&0),
+                        k_budgets.iter().sum::<usize>())
+                },
+            );
+
+            // Solve each tile and collect results
+            let mut all_antennas: Vec<Point> = Vec::new();
+            let mut all_serviced_global: Vec<usize> = Vec::new();
+
+            for (ti, td) in tile_data.iter().enumerate() {
+                let tile_k = k_budgets[ti];
+                if tile_k == 0 || td.candidates.is_empty() {
+                    continue;
+                }
+
+                // Check deadline
+                if let Some(dl) = global_deadline {
+                    if Instant::now() >= dl {
+                        break;
+                    }
+                }
+
+                // Per-tile greedy deadline
+                let tile_deadline = global_deadline.map(|dl| {
+                    let remaining = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                    let remaining_tiles = (n_tiles - ti).max(1) as f64;
+                    let per_tile = remaining * 0.8 / remaining_tiles;
+                    let td_dl = Instant::now() + Duration::from_secs_f64(per_tile);
+                    std::cmp::min(td_dl, dl)
+                });
+
+                // Run greedy on this tile
+                let snapshot_ks: Vec<usize> = Vec::new();
+                let tile_solutions = greedy_placement_with_snapshots_spu(
+                    tile_k,
+                    tau,
+                    &td.local_buildings,
+                    &td.candidates,
+                    &td.local_rtree,
+                    &snapshot_ks,
+                    td.effective_spu,
+                    td.vis_table.as_deref(),
+                    tile_deadline,
+                );
+
+                // Take the last solution (highest k)
+                if let Some(sol) = tile_solutions.into_iter().last() {
+                    all_antennas.extend_from_slice(&sol.antennas);
+                    // Map local serviced building IDs to global IDs
+                    for &local_bid in &sol.serviced_buildings {
+                        all_serviced_global.push(td.local_to_global[local_bid]);
+                    }
+                }
+            }
+
+            // Deduplicate antennas and truncate to k
+            let deduped = tiling::deduplicate_antennas(&all_antennas, 1.0);
+            let final_antennas: Vec<Point> = deduped.into_iter().take(k).collect();
+
+            // Compute global serviced buildings: evaluate each tile's buildings
+            // against ALL placed antennas. This captures cross-tile coverage
+            // (an antenna in tile A can service buildings in tile B).
+            // Uses on-the-fly visibility per tile (~300 buildings each) which
+            // is much faster than evaluating all 10K buildings at once.
+            let mut all_serviced_scored: Vec<usize> = Vec::new();
+            for td in &tile_data {
+                let tile_serviced = compute_serviced_buildings(
+                    &final_antennas,
+                    tau,
+                    &td.local_buildings,
+                    &td.local_rtree,
+                    td.effective_spu,
+                );
+                for local_bid in tile_serviced {
+                    all_serviced_scored.push(td.local_to_global[local_bid]);
+                }
+            }
+            all_serviced_scored.sort_unstable();
+            all_serviced_scored.dedup();
+            let score = all_serviced_scored.len();
+            let serviced = all_serviced_scored;
+
+            let elapsed = solve_start.elapsed();
+            info!(
+                "  Tiled solve τ={tau} k={k}: score={}/{} ({:.1}%) in {:.1}s",
+                score, n, score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
+            );
+
+            let serviced_orig: Vec<String> = serviced
+                .iter()
+                .map(|&bid| original_ids[bid].clone())
+                .collect();
+
+            phase_scores.push((
+                format!("τ={tau} k={k}"),
+                score, // greedy score = final score for tiled
+                score,
+                elapsed,
+                Duration::ZERO,
+            ));
+
+            results.push(SubProblemResult {
+                tau,
+                k,
+                antennas: final_antennas,
+                serviced_building_ids: serviced_orig,
+            });
+        }
+    }
+
+    // Fill in any missing results (deadline interrupted)
+    let expected = tau_values.len() * k_values.len();
+    while results.len() < expected {
+        let idx = results.len();
+        let ti = idx / k_values.len();
+        let ki = idx % k_values.len();
+        let tau = if ti < tau_values.len() { tau_values[ti] } else { tau_values[0] };
+        let k = if ki < k_values.len() { k_values[ki] } else { k_values[0] };
+        results.push(SubProblemResult {
+            tau,
+            k,
+            antennas: Vec::new(),
+            serviced_building_ids: Vec::new(),
+        });
+        phase_scores.push((
+            format!("τ={tau} k={k}"),
+            0, 0, Duration::ZERO, Duration::ZERO,
+        ));
+    }
+
+    (results, phase_scores)
+}
+
+/// Select the best k antennas from a larger pool using greedy coverage.
+///
+/// Iteratively picks the antenna that services the most unserviced buildings.
+#[allow(dead_code)]
+fn select_top_k_antennas(
+    pool: &[Point],
+    k: usize,
+    tau: f64,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    spu: f64,
+) -> Vec<Point> {
+    use crate::coverage::CoverageState;
+
+    let mut state = CoverageState::new(buildings, rtree, spu);
+    let mut selected: Vec<Point> = Vec::with_capacity(k);
+    let mut used = vec![false; pool.len()];
+
+    for _ in 0..k {
+        let mut best_idx = 0;
+        let mut best_gain = (0usize, ordered_float::OrderedFloat(0.0f64));
+
+        for (i, &ant) in pool.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let gain = state.marginal_gain_ranged(ant, tau, None);
+            if gain > best_gain {
+                best_gain = gain;
+                best_idx = i;
+            }
+        }
+
+        used[best_idx] = true;
+        selected.push(pool[best_idx]);
+        state.place_antenna(pool[best_idx], tau);
+    }
+
+    selected
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -297,9 +665,16 @@ fn main() {
     };
 
     // ── Generate candidates ──────────────────────────────────────────────────
+    // Skip global candidate generation for tiled path (n >= TILE_THRESHOLD).
+    // The tiled solver generates per-tile candidates independently.
     timer.start("Generate candidates");
-    info!("Generating candidate antenna positions (spacing = {:.2})...", spacing);
-    let mut candidates = generate_candidates(&buildings, spacing, &rtree);
+    let mut candidates = if n >= TILE_THRESHOLD {
+        info!("Skipping global candidate generation (tiled path, n={})", n);
+        Vec::new()
+    } else {
+        info!("Generating candidate antenna positions (spacing = {:.2})...", spacing);
+        generate_candidates(&buildings, spacing, &rtree)
+    };
 
     // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
     // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
@@ -320,7 +695,11 @@ fn main() {
     //
     // For large datasets, we estimate the cost and skip precompute if it would
     // consume too much time or memory, falling back to on-the-fly evaluation.
-    let vis_table: Option<Arc<VisibilityTable>> = if args.anneal {
+    let vis_table: Option<Arc<VisibilityTable>> = if n >= TILE_THRESHOLD {
+        // Skip global precompute for tiled path — each tile builds its own vis_table.
+        info!("Skipping global precompute (tiled path, n={})", n);
+        None
+    } else if args.anneal {
         timer.start("Precompute visibility table");
 
         let precompute_start = Instant::now();
@@ -552,6 +931,34 @@ fn main() {
     let mut tau_values = args.tau.clone();
     tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     tau_values.dedup();
+
+    // ========================================================================
+    // TILED PATH: for large datasets, partition into spatial tiles and solve
+    // each tile independently. Produces results directly, skipping Phases 1-3.
+    // ========================================================================
+    if n >= TILE_THRESHOLD {
+        info!("=== Using tiled solver for large dataset (n={} >= {}) ===", n, TILE_THRESHOLD);
+        let (tiled_results, tiled_scores) = solve_tiled(
+            &buildings,
+            &original_ids,
+            &rtree,
+            &tau_values,
+            &k_values,
+            spacing,
+            args.greedy_spu,
+            args.anneal,
+            args.sa_temp,
+            args.sa_iters,
+            args.sa_cooling,
+            args.levy_scale,
+            global_deadline,
+            args.gpu,
+            &mut timer,
+            bbox_diag,
+        );
+        results = tiled_results;
+        phase_scores = tiled_scores;
+    } else {
 
     // ========================================================================
     // PHASE 1: Breadth-first greedy — run greedy for ALL tau values first.
@@ -1298,9 +1705,14 @@ fn main() {
         }
     }
 
+    } // end else (non-tiled path)
+
     // ── Monotonicity enforcement ────────────────────────────────────────────
     // For each τ, ensure score(k_large) >= score(k_small). If a larger-k
     // solution scores lower, extend the smaller-k solution to k_large antennas.
+    //
+    // For the tiled path (n >= TILE_THRESHOLD): use a lightweight approach
+    // that just copies the better solution without expensive extend_solution.
     timer.start("Monotonicity enforcement");
     for &tau in &tau_values {
         // Collect indices of results for this tau, sorted by k ascending
@@ -1318,9 +1730,26 @@ fn main() {
             let current_score = results[idx].serviced_building_ids.len();
             if current_score < best_score_so_far {
                 // Monotonicity violation: larger k scores lower than smaller k.
-                // Extend the smaller-k solution to this k.
                 let source_idx = best_idx_so_far.unwrap();
                 let target_k = results[idx].k;
+
+                if n >= TILE_THRESHOLD {
+                    // Lightweight fix: just copy the smaller-k solution's results.
+                    // We can't extend easily without global candidates/vis_table.
+                    info!("  Monotonicity fix (tiled): τ={} k={} scored {} < k={} scored {} — copying smaller-k solution",
+                        tau, target_k, current_score,
+                        results[source_idx].k, best_score_so_far);
+                    results[idx] = SubProblemResult {
+                        tau, k: target_k,
+                        antennas: results[source_idx].antennas.clone(),
+                        serviced_building_ids: results[source_idx].serviced_building_ids.clone(),
+                    };
+                    if best_score_so_far > best_score_so_far {
+                        // This condition is always false; keep tracking
+                    }
+                    continue;
+                }
+
                 let source_antennas = &results[source_idx].antennas;
 
                 info!("  Monotonicity fix: τ={} k={} scored {} < k={} scored {} — extending smaller-k solution",

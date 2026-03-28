@@ -16,4 +16,5 @@ pub mod live_viz;
 pub mod optimizer;
 pub mod precompute;
 pub mod svg;
+pub mod tiling;
 pub mod visibility;
