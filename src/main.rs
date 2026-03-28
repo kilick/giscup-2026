@@ -31,7 +31,9 @@ use crate::optimizer::{
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
-use crate::svg::{render_svg, render_svg_with_coverage, SvgColors};
+use crate::svg::{render_svg, SvgColors};
+#[allow(unused_imports)]
+use crate::svg::render_svg_with_coverage;
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
@@ -427,7 +429,17 @@ fn main() {
                     Ok(vt) => Some(Arc::new(vt)),
                     Err(e) => {
                         log::warn!("GPU precompute failed: {}. Falling back to CPU.", e);
-                        if skip_precompute {
+                        // Re-check time budget: GPU failure may have consumed time,
+                        // and the CPU fallback could exceed the remaining budget.
+                        let remaining_after_gpu_fail = if time_budget_secs > 0.0 {
+                            time_budget_secs - total_start.elapsed().as_secs_f64()
+                        } else {
+                            f64::MAX
+                        };
+                        let should_skip = skip_precompute
+                            || est_time_secs > remaining_after_gpu_fail * 0.3;
+                        if should_skip {
+                            log::warn!("Skipping CPU fallback (est {:.0}s, {:.0}s remaining)", est_time_secs, remaining_after_gpu_fail);
                             None
                         } else {
                             Some(Arc::new(VisibilityTable::build(
@@ -477,6 +489,27 @@ fn main() {
         None
     };
 
+    // When vis_table is unavailable for large datasets, further reduce candidates
+    // to make on-the-fly greedy tractable. With vis_table, 10K candidates is fine
+    // since table lookups are O(1). Without it, each greedy round is O(candidates * n * samples).
+    if vis_table.is_none() && n >= 10000 {
+        // Without vis_table, each greedy evaluation is O(candidates * n * samples_in_range).
+        // Scale candidates down so total work per round stays tractable.
+        // Target: ~5 seconds per greedy round on modern hardware.
+        let reduced_max = if n >= 100000 { 200 }
+            else if n >= 50000 { 500 }
+            else { 2000 };
+        if candidates.len() > reduced_max {
+            let step = (candidates.len() as f64 / reduced_max as f64).ceil() as usize;
+            let before = candidates.len();
+            candidates = candidates.into_iter().step_by(step).collect();
+            info!(
+                "Reduced candidates for on-the-fly mode: {} → {} (n={}, no vis_table)",
+                before, candidates.len(), n,
+            );
+        }
+    }
+
     // Effective SPU: when vis_table exists, CoverageState must match the table's SPU.
     let effective_spu = vis_table.as_ref().map(|vt| vt.spu).unwrap_or(args.greedy_spu);
 
@@ -518,19 +551,54 @@ fn main() {
     tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     tau_values.dedup();
 
-    // For each τ, run greedy once up to k_max and snapshot at smaller k values.
-    for &tau in &tau_values {
+    // ========================================================================
+    // PHASE 1: Breadth-first greedy — run greedy for ALL tau values first.
+    // This guarantees every (tau, k) sub-problem has at least a greedy result
+    // even if the time budget is tight.
+    // ========================================================================
+
+    // Solutions indexed by (tau_idx, k_idx) — flattened as tau_idx * k_count + k_idx
+    let k_count = k_values.len();
+    let total_sub = tau_values.len() * k_count;
+    let mut sub_solutions: Vec<Option<crate::optimizer::Solution>> = vec![None; total_sub];
+    let mut sub_greedy_scores: Vec<usize> = vec![0; total_sub];
+
+    info!("=== Phase 1: Breadth-first greedy for all {} tau values ===", tau_values.len());
+
+    for (tau_idx, &tau) in tau_values.iter().enumerate() {
+        // Check global deadline before starting each tau
+        if let Some(dl) = global_deadline {
+            if Instant::now() >= dl {
+                info!("  Deadline reached before greedy for τ={} — skipping remaining", tau);
+                break;
+            }
+        }
+
         let k_max = *k_values.last().expect("at least one k value");
         let snapshot_ks: Vec<usize> = k_values[..k_values.len() - 1].to_vec();
 
-        // ── Greedy ───────────────────────────────────────────────────────────
+        // Per-tau greedy deadline: divide remaining time equally among remaining tau values
+        // plus reserve time for SA (when vis_table exists).
+        let greedy_deadline = if let Some(dl) = global_deadline {
+            let remaining = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            let remaining_taus = (tau_values.len() - tau_idx) as f64;
+            // Reserve 60% for SA/parallel when vis_table exists, 10% when not
+            let reserve_frac = if vis_table.is_some() { 0.6 } else { 0.1 };
+            let greedy_total = remaining * (1.0 - reserve_frac);
+            let per_tau = greedy_total / remaining_taus;
+            let tau_deadline = Instant::now() + Duration::from_secs_f64(per_tau);
+            Some(std::cmp::min(tau_deadline, dl))
+        } else {
+            global_deadline
+        };
+
         timer.start(format!("Greedy τ={tau} k={k_max}"));
         let greedy_start = Instant::now();
-        info!("=== Solving τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?}) ===");
+        info!("  Greedy τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?})");
 
         let mut solutions = greedy_placement_with_snapshots_spu(
             k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, effective_spu,
-            vis_table.as_deref(), global_deadline,
+            vis_table.as_deref(), greedy_deadline,
         );
         let greedy_elapsed = greedy_start.elapsed();
         info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
@@ -538,282 +606,336 @@ fn main() {
         let all_ks: Vec<usize> =
             snapshot_ks.iter().cloned().chain(std::iter::once(k_max)).collect();
 
-        for (k, mut solution) in all_ks.into_iter().zip(solutions.drain(..)) {
-            let greedy_score = solution.service_score;
-            let sa_elapsed;
+        for (sol_idx, (k, solution)) in all_ks.into_iter().zip(solutions.drain(..)).enumerate() {
+            let flat_idx = tau_idx * k_count + sol_idx;
+            let score = solution.service_score;
+            info!("    τ={tau} k={k}: greedy score = {}/{}", score, n);
+            sub_greedy_scores[flat_idx] = score;
+            sub_solutions[flat_idx] = Some(solution);
+        }
 
-            // ── GRASP multi-start for low k ────────────────────────────────
-            // When k is small, every antenna matters. Run multiple randomized
-            // greedy constructions + backtracking and keep the best.
-            if k <= 25 && greedy_score < buildings.len() {
+        // Write partial results after each tau's greedy pass for crash safety
+        if use_time_budget {
+            let partial: Vec<SubProblemResult> = sub_solutions.iter().enumerate()
+                .filter_map(|(idx, sol_opt)| {
+                    let sol = sol_opt.as_ref()?;
+                    let ti = idx / k_count;
+                    let ki = idx % k_count;
+                    let serviced_orig: Vec<String> = sol.serviced_buildings.iter()
+                        .map(|&bid| original_ids[bid].clone())
+                        .collect();
+                    Some(SubProblemResult {
+                        tau: tau_values[ti],
+                        k: k_values[ki],
+                        antennas: sol.antennas.clone(),
+                        serviced_building_ids: serviced_orig,
+                    })
+                })
+                .collect();
+            if !partial.is_empty() {
+                io::write_submission_file(&args.output, &partial)
+                    .expect("Failed to write partial output");
+                info!("  Wrote partial submission ({}/{} sub-problems) after greedy τ={}",
+                    partial.len(), total_sub, tau);
+            }
+        }
+    }
+
+    // Fill in empty sub-problems (deadline interrupted) with empty solutions
+    for idx in 0..total_sub {
+        if sub_solutions[idx].is_none() {
+            let ti = idx / k_count;
+            let ki = idx % k_count;
+            info!("  Warning: no greedy result for τ={} k={}, using empty solution",
+                tau_values[ti], k_values[ki]);
+            sub_solutions[idx] = Some(crate::optimizer::Solution {
+                antennas: Vec::new(),
+                serviced_buildings: Vec::new(),
+                service_score: 0,
+            });
+        }
+    }
+
+    // ========================================================================
+    // PHASE 2: GRASP for small k (with deadline checking)
+    // Skip for large datasets where GRASP is too slow to be useful.
+    // ========================================================================
+
+    let skip_grasp = n >= 5000;
+    if skip_grasp {
+        info!("=== Phase 2: Skipping GRASP (n={} >= 5000, too slow for large datasets) ===", n);
+    }
+
+    if !skip_grasp && (!use_time_budget || global_deadline.map(|dl| Instant::now() < dl).unwrap_or(true)) {
+        info!("=== Phase 2: GRASP multi-start for small k ===");
+        for (tau_idx, &tau) in tau_values.iter().enumerate() {
+            for (ki, &k) in k_values.iter().enumerate() {
+                if k > 25 { continue; }
+                let flat_idx = tau_idx * k_count + ki;
+                let solution = sub_solutions[flat_idx].as_ref().unwrap();
+                if solution.service_score >= n { continue; }
+
+                // Deadline check
+                if let Some(dl) = global_deadline {
+                    if Instant::now() >= dl {
+                        info!("  Deadline reached during GRASP phase");
+                        break;
+                    }
+                }
+
+                // Limit GRASP time with a sub-deadline when time-budgeted
+                let grasp_deadline = if use_time_budget {
+                    let remaining = global_deadline.unwrap()
+                        .saturating_duration_since(Instant::now()).as_secs_f64();
+                    // GRASP gets at most 10% of remaining time or 30s, whichever is less
+                    let budget = (remaining * 0.1).min(30.0).max(5.0);
+                    Some(std::cmp::min(
+                        Instant::now() + Duration::from_secs_f64(budget),
+                        global_deadline.unwrap(),
+                    ))
+                } else {
+                    global_deadline
+                };
+
                 timer.start(format!("GRASP τ={tau} k={k}"));
                 let grasp_start = Instant::now();
                 let n_starts = if k <= 10 { 20 } else { 10 };
                 let mut rng = rand::thread_rng();
+                let mut best = solution.clone();
 
-                info!("  GRASP: {n_starts} randomized starts for τ={tau}, k={k}");
+                info!("  GRASP: {n_starts} starts for τ={tau}, k={k}");
                 for s in 0..n_starts {
-                    // Deadline check: stop starting new GRASP iterations
-                    if let Some(dl) = global_deadline {
-                        if Instant::now() >= dl {
-                            info!("    GRASP: deadline reached after {} starts", s);
-                            break;
-                        }
+                    if let Some(dl) = grasp_deadline {
+                        if Instant::now() >= dl { break; }
                     }
-
-                    let alpha = 0.3; // admit candidates within 30% of best
+                    let alpha = 0.3;
                     let mut candidate_sol = grasp_construction(
                         k, tau, &buildings, &candidates, &rtree,
                         effective_spu, alpha, &mut rng,
-                        vis_table.as_deref(), global_deadline,
+                        vis_table.as_deref(), grasp_deadline,
                     );
-
-                    // Backtracking refinement
                     backtracking_refinement(
                         &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        effective_spu, vis_table.as_deref(), global_deadline,
+                        effective_spu, vis_table.as_deref(), grasp_deadline,
                     );
-
-                    if candidate_sol.service_score > solution.service_score {
-                        info!("    GRASP start {}: score {} → {} (improved)",
-                            s + 1, solution.service_score, candidate_sol.service_score);
-                        solution = candidate_sol;
+                    if candidate_sol.service_score > best.service_score {
+                        info!("    GRASP start {}: {} → {}", s + 1, best.service_score, candidate_sol.service_score);
+                        best = candidate_sol;
                     }
                 }
                 let grasp_elapsed = grasp_start.elapsed();
-                info!("  GRASP done in {:.1}s, best score = {}",
-                    grasp_elapsed.as_secs_f64(), solution.service_score);
+                info!("  GRASP done in {:.1}s, score = {}", grasp_elapsed.as_secs_f64(), best.service_score);
+                sub_solutions[flat_idx] = Some(best);
+            }
+        }
+    }
+
+    // ========================================================================
+    // PHASE 3: Quick-pass SA (time-budgeted) or fixed-iteration SA
+    // For time-budgeted mode: short SA to establish baselines before parallel phase.
+    // For non-time-budgeted mode: full SA run.
+    // ========================================================================
+
+    let deadline_expired = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
+
+    // Skip SA entirely when vis_table is unavailable for large datasets.
+    // SA needs fast candidate evaluation (vis_table lookups) to be effective.
+    // On-the-fly SA on 50K+ buildings takes minutes per iteration.
+    let skip_sa = vis_table.is_none() && n >= 10000;
+    if skip_sa {
+        info!("=== Phase 3: Skipping SA (no vis_table, n={} too large for on-the-fly SA) ===", n);
+    }
+
+    if args.anneal && !deadline_expired && !skip_sa {
+        info!("=== Phase 3: SA refinement ===");
+
+        // Sort sub-problems by difficulty: easy first (low tau, high k)
+        // This ensures easy wins are locked in before time runs out.
+        let mut sub_order: Vec<(usize, usize)> = Vec::new(); // (flat_idx, priority_key)
+        for tau_idx in 0..tau_values.len() {
+            for ki in 0..k_count {
+                let flat_idx = tau_idx * k_count + ki;
+                let sol = sub_solutions[flat_idx].as_ref().unwrap();
+                if sol.service_score >= n { continue; } // already perfect
+                sub_order.push((flat_idx, flat_idx));
+            }
+        }
+        // Sort: low tau first, then high k first (easy sub-problems first)
+        sub_order.sort_by(|a, b| {
+            let (ai, _) = a;
+            let (bi, _) = b;
+            let a_tau_idx = ai / k_count;
+            let b_tau_idx = bi / k_count;
+            let a_k_idx = ai % k_count;
+            let b_k_idx = bi % k_count;
+            a_tau_idx.cmp(&b_tau_idx)
+                .then(b_k_idx.cmp(&a_k_idx)) // higher k first (easier)
+        });
+
+        for &(flat_idx, _) in &sub_order {
+            let tau_idx = flat_idx / k_count;
+            let ki = flat_idx % k_count;
+            let tau = tau_values[tau_idx];
+            let k = k_values[ki];
+
+            // Deadline check
+            if let Some(dl) = global_deadline {
+                if Instant::now() >= dl {
+                    info!("  Deadline reached during SA phase");
+                    break;
+                }
             }
 
-            let post_grasp_score = solution.service_score;
+            let solution = sub_solutions[flat_idx].take().unwrap();
+            if solution.service_score >= n {
+                sub_solutions[flat_idx] = Some(solution);
+                continue;
+            }
 
-            if args.anneal && solution.service_score < buildings.len() {
-                // ── Simulated annealing ───────────────────────────────────────
-                // Skip SA when greedy already services all buildings — nothing to improve.
-                timer.start(format!("SA τ={tau} k={k}"));
-                let sa_start = Instant::now();
+            timer.start(format!("SA τ={tau} k={k}"));
+            let sa_start = Instant::now();
+            let pre_sa_solution = solution.clone();
 
-                // Save pre-SA solution as fallback (SA uses vis_table approximation
-                // which may undercount visibility vs exact greedy scoring).
-                let pre_sa_solution = solution.clone();
+            let sa_result = if use_time_budget {
+                // Quick-pass SA: allocate a fair share of remaining time.
+                // Remaining sub-problems share the remaining pre-parallel budget.
+                let remaining_subs = sub_order.iter()
+                    .filter(|&&(fi, _)| sub_solutions[fi].as_ref().map(|s| s.service_score < n).unwrap_or(true))
+                    .count()
+                    .max(1);
+                let remaining_time = global_deadline.unwrap()
+                    .saturating_duration_since(Instant::now()).as_secs_f64();
+                // Reserve 60% for parallel phase, use 40% for quick-pass SA
+                let sa_budget = remaining_time * 0.4 / remaining_subs as f64;
+                let sub_budget_secs = sa_budget.max(3.0).min(30.0);
+                let sub_deadline = Instant::now() + Duration::from_secs_f64(sub_budget_secs);
+                let sub_deadline = std::cmp::min(sub_deadline, global_deadline.unwrap());
+                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
 
-                if use_time_budget {
-                    // Quick-pass SA: one short SA phase to establish a baseline.
-                    // Reserve most time for the parallel improvement phase.
-                    // Quick pass gets ~20% of total budget divided among sub-problems.
-                    let total_sub = tau_values.len() * k_values.len();
-                    let quick_budget = args.time_budget as f64 * 0.2 / total_sub as f64;
-                    let sub_budget_secs = quick_budget.max(5.0);
-                    let sub_deadline = Instant::now() + Duration::from_secs_f64(sub_budget_secs);
-                    let sub_deadline = std::cmp::min(sub_deadline, global_deadline.unwrap());
-                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
-
-                    info!("Quick-pass SA for τ={tau}, k={k} (budget={sub_budget_secs:.0}s, temp={eff_temp:.1})...");
-                    solution = simulated_annealing_timed(
-                        solution,
-                        tau,
-                        &buildings,
-                        &candidates,
-                        &rtree,
-                        sub_deadline,
-                        eff_temp,
-                        vis_table.as_deref(),
-                        effective_spu,
-                        viz_sender.as_ref(),
-                        args.levy_scale,
-                    );
-                } else {
-                    // Fixed-iteration SA (legacy mode)
-                    let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
-                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
-                    info!("Running simulated annealing for τ={tau}, k={k} (iters={eff_iters}, temp={eff_temp:.1})...");
-                    solution = simulated_annealing(
-                        solution,
-                        tau,
-                        &buildings,
-                        &candidates,
-                        &rtree,
-                        eff_iters,
-                        eff_temp,
-                        args.sa_cooling,
-                        vis_table.as_deref(),
-                        effective_spu,
-                        viz_sender.as_ref(),
-                        args.levy_scale,
-                    );
-                }
-
-                sa_elapsed = sa_start.elapsed();
-                info!("  SA done in {:.1}s", sa_elapsed.as_secs_f64());
-
-                // Verification guard: verify both pre-SA and SA solutions with
-                // exact visibility and keep whichever is better.
-                // Skip if deadline is near (< 30s remaining), or for large datasets
-                // where exact verification of all buildings is too expensive.
-                let skip_sa_guard = global_deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
-                    .unwrap_or(false)
-                    || (use_time_budget && n >= 5000);
-
-                if skip_sa_guard {
-                    info!("  Skipping SA verification guard (< 30s remaining)");
-                } else {
-                    let pre_sa_verified_score: usize = (0..buildings.len())
-                        .filter(|&bid| {
-                            compute_coverage_from_set(
-                                &pre_sa_solution.antennas, &buildings[bid], &buildings, &rtree,
-                            ) >= tau
-                        })
-                        .count();
-                    let sa_verified_score: usize = (0..buildings.len())
-                        .filter(|&bid| {
-                            compute_coverage_from_set(
-                                &solution.antennas, &buildings[bid], &buildings, &rtree,
-                            ) >= tau
-                        })
-                        .count();
-                    if pre_sa_verified_score > sa_verified_score {
-                        info!("  SA regression guard: reverting to pre-SA solution ({} > {} verified)",
-                            pre_sa_verified_score, sa_verified_score);
-                        solution = pre_sa_solution;
-                    } else if sa_verified_score > pre_sa_verified_score {
-                        info!("  SA improved verified score: {} → {} (+{})",
-                            pre_sa_verified_score, sa_verified_score,
-                            sa_verified_score - pre_sa_verified_score);
-                    }
-                }
+                info!("  Quick SA τ={tau} k={k} ({sub_budget_secs:.0}s budget)");
+                simulated_annealing_timed(
+                    solution, tau, &buildings, &candidates, &rtree,
+                    sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
+                    viz_sender.as_ref(), args.levy_scale,
+                )
             } else {
-                if args.anneal && greedy_score >= buildings.len() {
-                    info!("  Skipping SA — greedy already services all {} buildings", buildings.len());
+                // Fixed-iteration SA (legacy mode)
+                let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
+                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+                info!("  SA τ={tau} k={k} (iters={eff_iters}, temp={eff_temp:.1})");
+                simulated_annealing(
+                    solution, tau, &buildings, &candidates, &rtree,
+                    eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
+                    effective_spu, viz_sender.as_ref(), args.levy_scale,
+                )
+            };
+
+            let sa_elapsed = sa_start.elapsed();
+            info!("  SA done in {:.1}s, score: {} → {}",
+                sa_elapsed.as_secs_f64(), pre_sa_solution.service_score, sa_result.service_score);
+
+            // SA verification guard (skip for large datasets or tight deadline)
+            let mut final_solution = sa_result;
+            let skip_sa_guard = global_deadline
+                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
+                .unwrap_or(false)
+                || (use_time_budget && n >= 5000);
+
+            if !skip_sa_guard {
+                let pre_sa_verified: usize = (0..n)
+                    .filter(|&bid| {
+                        compute_coverage_from_set(
+                            &pre_sa_solution.antennas, &buildings[bid], &buildings, &rtree,
+                        ) >= tau
+                    })
+                    .count();
+                let sa_verified: usize = (0..n)
+                    .filter(|&bid| {
+                        compute_coverage_from_set(
+                            &final_solution.antennas, &buildings[bid], &buildings, &rtree,
+                        ) >= tau
+                    })
+                    .count();
+                if pre_sa_verified > sa_verified {
+                    info!("  SA regression guard: reverting ({} > {} verified)", pre_sa_verified, sa_verified);
+                    final_solution = pre_sa_solution;
                 }
-                sa_elapsed = Duration::ZERO;
             }
 
-            info!(
-                "  Sub-problem (τ={tau}, k={k}): greedy={greedy_score}  grasp={post_grasp_score}  final={}",
-                solution.service_score
-            );
+            sub_solutions[flat_idx] = Some(final_solution);
+        }
+    }
 
-            // ── Verification pass ────────────────────────────────────────────
-            // Skip verification if < 30s remain, or for large datasets with
-            // a time budget (exact verification of 50K+ buildings is too slow).
+    // ========================================================================
+    // Build results from sub_solutions
+    // ========================================================================
+
+    for tau_idx in 0..tau_values.len() {
+        for ki in 0..k_count {
+            let flat_idx = tau_idx * k_count + ki;
+            let tau = tau_values[tau_idx];
+            let k = k_values[ki];
+            let solution = sub_solutions[flat_idx].as_ref().unwrap();
+
+            let greedy_score = sub_greedy_scores[flat_idx];
+
+            // Verification pass — skip for large datasets or tight deadlines
             let skip_verification = global_deadline
                 .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
                 .unwrap_or(false)
                 || (use_time_budget && n >= 5000);
 
-            let (verified_score, verified_ids, verified_coverages);
+            let (verified_score, verified_ids);
             if skip_verification {
-                info!("  Skipping verification (< 30s remaining), using solver score");
                 verified_ids = solution.serviced_buildings.clone();
                 verified_score = solution.service_score;
-                verified_coverages = vec![0.0; buildings.len()]; // placeholder for SVG
             } else {
                 timer.start(format!("Verify τ={tau} k={k}"));
                 let mut v_ids: Vec<usize> = Vec::new();
-                let mut gained = 0usize;
-                let mut lost = 0usize;
-                let solver_serviced: std::collections::HashSet<usize> =
-                    solution.serviced_buildings.iter().copied().collect();
-
-                let mut v_coverages: Vec<f64> = Vec::with_capacity(buildings.len());
                 for (bid, building) in buildings.iter().enumerate() {
                     let cov = compute_coverage_from_set(
                         &solution.antennas, building, &buildings, &rtree,
                     );
-                    v_coverages.push(cov);
-                    let passes = cov >= tau;
-                    let solver_said = solver_serviced.contains(&bid);
-                    if passes {
+                    if cov >= tau {
                         v_ids.push(bid);
                     }
-                    if passes && !solver_said {
-                        gained += 1;
-                    }
-                    if !passes && solver_said {
-                        lost += 1;
-                    }
-                }
-                if gained > 0 || lost > 0 {
-                    info!(
-                        "  Verification adjusted: +{gained} gained, -{lost} lost (solver={}, verified={})",
-                        solution.service_score, v_ids.len()
-                    );
                 }
                 verified_score = v_ids.len();
                 verified_ids = v_ids;
-                verified_coverages = v_coverages;
             }
 
             phase_scores.push((
                 format!("τ={tau} k={k}"),
                 greedy_score,
                 verified_score,
-                greedy_elapsed,
-                sa_elapsed,
+                Duration::ZERO,
+                Duration::ZERO,
             ));
 
-            // Map internal indices → original IDs for output
-            let serviced_orig_ids: Vec<String> = verified_ids
-                .iter()
+            let serviced_orig_ids: Vec<String> = verified_ids.iter()
                 .map(|&idx| original_ids[idx].clone())
                 .collect();
 
-            let result = SubProblemResult {
-                tau,
-                k,
-                antennas: solution.antennas,
+            results.push(SubProblemResult {
+                tau, k,
+                antennas: solution.antennas.clone(),
                 serviced_building_ids: serviced_orig_ids,
-            };
-
-            // ── Optional: write per-subproblem SVG with edge visibility ──────
-            if let Some(ref vis_dir) = args.visualize_dir {
-                use crate::visibility::compute_edge_visibility;
-
-                let colors = SvgColors::default();
-                let tau_str = format!("{}", tau).replace('.', "p");
-                let title = format!("τ={tau} k={k}  serviced={}/{}", verified_ids.len(), n);
-
-                // Compute per-building edge visibility for the illumination overlay
-                let edge_vis: Vec<_> = buildings.iter()
-                    .map(|b| compute_edge_visibility(&result.antennas, b, &buildings, &rtree))
-                    .collect();
-
-                let svg = render_svg_with_coverage(
-                    &buildings,
-                    &result.antennas,
-                    &verified_ids,
-                    &edge_vis,
-                    &verified_coverages,
-                    tau,
-                    900,
-                    30.0,
-                    &colors,
-                    &title,
-                );
-                let filename = format!("result_tau{}_k{}.svg", tau_str, k);
-                let path = vis_dir.join(&filename);
-                fs::write(&path, &svg).expect("Failed to write result SVG");
-                info!("Wrote {:?}", path);
-            }
-
-            results.push(result);
-
-            // Periodic write: save partial results after each sub-problem so a
-            // valid submission always exists on disk, even if the process crashes.
-            if use_time_budget {
-                io::write_submission_file(&args.output, &results)
-                    .expect("Failed to write partial output");
-                info!("  Wrote partial submission ({}/{} sub-problems) to {:?}",
-                    results.len(), tau_values.len() * k_values.len(), args.output);
-            }
+            });
         }
+    }
+
+    // Write all results after building them
+    if use_time_budget {
+        io::write_submission_file(&args.output, &results)
+            .expect("Failed to write output after quick pass");
+        info!("  Wrote submission ({} sub-problems) after quick pass", results.len());
     }
 
     // ── Parallel improvement pass ────────────────────────────────────────────
     // When time-budget is active and time remains, spawn worker threads that
     // run SA restarts on the sub-problems with the most room for improvement.
-    if use_time_budget {
+    // Skip when vis_table is unavailable (SA is too slow without it on large datasets).
+    if use_time_budget && !skip_sa {
         let global_dl = global_deadline.unwrap();
         let remaining = global_dl.saturating_duration_since(Instant::now()).as_secs_f64();
 
@@ -933,19 +1055,20 @@ fn main() {
 
             // Initial cross-pollination: extract subsets from larger-k solutions
             // to seed smaller-k sub-problems before workers start.
-            {
+            // Skip for large datasets (extract_subset is O(k*n*samples) per call).
+            if n < 5000 {
                 let states = sched.states.lock().unwrap();
-                // Collect (tau, k, solution, score) for all sub-problems
                 let snapshots: Vec<(f64, usize, crate::optimizer::Solution, usize)> = states
                     .iter()
                     .map(|s| (s.tau, s.k, s.best_solution.clone(), s.best_score))
                     .collect();
                 drop(states);
 
-                // For each larger-k sub-problem, try to seed smaller-k ones
                 for &(tau, k_large, ref sol, _score) in &snapshots {
+                    if Instant::now() >= global_dl { break; }
                     let targets = sched.cross_pollinate_targets(tau, k_large);
                     for (target_idx, target_k, current_score) in targets {
+                        if Instant::now() >= global_dl { break; }
                         let subset = extract_subset(
                             sol, target_k, tau, &buildings, &candidates, &rtree,
                             vis_table.as_deref(), effective_spu,
@@ -958,6 +1081,8 @@ fn main() {
                         }
                     }
                 }
+            } else {
+                info!("  Skipping initial cross-pollination (n={} >= 5000)", n);
             }
             sched.print_progress();
 
@@ -997,9 +1122,11 @@ fn main() {
                         };
                         let phase_deadline = sched.phase_deadline();
 
-                        // Choose restart strategy: perturb-best (60%) or fresh GRASP (40%)
-                        let start_solution = if phases_run == 0 {
-                            // First phase for this worker: use the existing best directly
+                        // Choose restart strategy:
+                        // For large datasets (n >= 5000), skip GRASP/perturb
+                        // (they use CoverageState which is O(n*k) and too slow).
+                        // Just run SA from the existing best each time.
+                        let start_solution = if bldgs.len() >= 5000 || phases_run == 0 {
                             solution
                         } else {
                             use rand::Rng;
@@ -1045,7 +1172,8 @@ fn main() {
 
                         // Cross-pollination: if this solution improved, extract
                         // subsets for same-tau, smaller-k sub-problems.
-                        if improved {
+                        // Skip for large datasets where extract_subset is too slow.
+                        if improved && bldgs.len() < 5000 {
                             let targets = sched.cross_pollinate_targets(tau, k);
                             for (target_idx, target_k, current_score) in targets {
                                 let subset = extract_subset(
