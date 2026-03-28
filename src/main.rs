@@ -42,6 +42,7 @@ use crate::tiling::TileConfig;
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
+use rayon::prelude::*;
 use rstar::RTree;
 use std::fs;
 use std::path::PathBuf;
@@ -285,9 +286,27 @@ fn solve_tiled(
         effective_spu: f64,
     }
 
-    let mut tile_data: Vec<TileData> = Vec::with_capacity(n_tiles);
+    // Build all tiles in PARALLEL — each tile is independent (own buildings,
+    // R-tree, candidates, vis_table). With 16 cores and 333 tiles this turns
+    // a multi-hour sequential precompute into minutes.
+    //
+    // Adaptive SPU: fewer samples for larger datasets to keep precompute fast.
+    // SA/greedy only need relative ranking, not fine-grained accuracy.
+    let precompute_spu = if n >= 50_000 {
+        (greedy_spu * 0.25).max(0.5)  // very aggressive for 50K+ buildings
+    } else if n >= 20_000 {
+        (greedy_spu * 0.33).max(0.5)
+    } else {
+        (greedy_spu * 0.5).max(1.0)
+    };
+    // Also scale down candidate cap for very large datasets
+    let max_cands_per_tile = if n >= 50_000 { 800 } else { 1500 };
 
-    for tile in &tiles {
+    info!("Tile precompute SPU: {:.2}, max candidates/tile: {}", precompute_spu, max_cands_per_tile);
+
+    let deadline_exceeded = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
+
+    let tile_data: Vec<TileData> = tiles.par_iter().map(|tile| {
         // Build local building array from ONLY tile-assigned buildings.
         // Re-index so polygon IDs match local array indices.
         // This means occlusion checks only consider tile buildings (not neighboring
@@ -314,43 +333,38 @@ fn solve_tiled(
 
         // Cap candidates per tile: on-the-fly greedy is O(k * candidates * buildings)
         // per round. With ~300 buildings and k~5, need candidates < ~2000 for <1s/round.
-        let max_cands_per_tile = 1500;
         if candidates.len() > max_cands_per_tile {
             let step = (candidates.len() as f64 / max_cands_per_tile as f64).ceil() as usize;
-            let before = candidates.len();
             candidates = candidates.into_iter().step_by(step).collect();
-            info!("  Tile {}: capped candidates {} → {}", tile.id, before, candidates.len());
         }
 
         // Per-tile precompute: with only ~300 tile-assigned buildings in the
         // R-tree (no extra occluders), precompute is fast (~0.5-2s per tile).
         // This is essential for fast greedy evaluation.
-        let precompute_spu = (greedy_spu * 0.5).max(1.0);
-        let tile_vis_table: Option<Arc<VisibilityTable>> = if !candidates.is_empty() {
-            let skip = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
-            if skip {
-                None
-            } else {
-                let sampled_for_table: Vec<SampledBuilding> = local_buildings
-                    .iter()
-                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
-                    .collect();
-                // No range limit needed — tile buildings are all close together
-                Some(Arc::new(VisibilityTable::build(
-                    &candidates,
-                    &local_buildings,
-                    &sampled_for_table,
-                    &local_rtree,
-                    None, // no range limit (small local set)
-                    precompute_spu,
-                )))
-            }
+        // Skip if deadline exceeded or nearly so (save time for greedy solve).
+        let skip_precompute = deadline_exceeded || global_deadline.map(|dl| {
+            Instant::now() >= dl
+        }).unwrap_or(false);
+        let tile_vis_table: Option<Arc<VisibilityTable>> = if !candidates.is_empty() && !skip_precompute {
+            let sampled_for_table: Vec<SampledBuilding> = local_buildings
+                .iter()
+                .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                .collect();
+            // No range limit needed — tile buildings are all close together
+            Some(Arc::new(VisibilityTable::build(
+                &candidates,
+                &local_buildings,
+                &sampled_for_table,
+                &local_rtree,
+                None, // no range limit (small local set)
+                precompute_spu,
+            )))
         } else {
             None
         };
         let effective_spu = tile_vis_table.as_ref().map(|vt| vt.spu).unwrap_or(greedy_spu);
 
-        tile_data.push(TileData {
+        TileData {
             tile_id: tile.id,
             building_indices: tile.building_indices.clone(),
             local_buildings,
@@ -359,8 +373,8 @@ fn solve_tiled(
             vis_table: tile_vis_table,
             local_rtree,
             effective_spu,
-        });
-    }
+        }
+    }).collect();
 
     info!(
         "All {} tiles prepared, total candidates: {}",
@@ -409,67 +423,64 @@ fn solve_tiled(
                 },
             );
 
-            // Solve each tile and collect results
+            // Solve each tile in PARALLEL and collect results.
+            // Each tile's greedy is independent (own vis_table, buildings, candidates).
+            let tile_results: Vec<(Vec<Point>, Vec<usize>)> = tile_data.par_iter().enumerate()
+                .map(|(ti, td)| {
+                    let tile_k = k_budgets[ti];
+                    if tile_k == 0 || td.candidates.is_empty() {
+                        return (Vec::new(), Vec::new());
+                    }
+
+                    // Check deadline
+                    if let Some(dl) = global_deadline {
+                        if Instant::now() >= dl {
+                            return (Vec::new(), Vec::new());
+                        }
+                    }
+
+                    // Run greedy on this tile (deadline = global deadline for parallel)
+                    let snapshot_ks: Vec<usize> = Vec::new();
+                    let tile_solutions = greedy_placement_with_snapshots_spu(
+                        tile_k,
+                        tau,
+                        &td.local_buildings,
+                        &td.candidates,
+                        &td.local_rtree,
+                        &snapshot_ks,
+                        td.effective_spu,
+                        td.vis_table.as_deref(),
+                        global_deadline,
+                    );
+
+                    // Take the last solution (highest k)
+                    if let Some(sol) = tile_solutions.into_iter().last() {
+                        let antennas = sol.antennas;
+                        let global_ids: Vec<usize> = sol.serviced_buildings.iter()
+                            .map(|&local_bid| td.local_to_global[local_bid])
+                            .collect();
+                        (antennas, global_ids)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                }).collect();
+
+            // Merge parallel results
             let mut all_antennas: Vec<Point> = Vec::new();
             let mut all_serviced_global: Vec<usize> = Vec::new();
-
-            for (ti, td) in tile_data.iter().enumerate() {
-                let tile_k = k_budgets[ti];
-                if tile_k == 0 || td.candidates.is_empty() {
-                    continue;
-                }
-
-                // Check deadline
-                if let Some(dl) = global_deadline {
-                    if Instant::now() >= dl {
-                        break;
-                    }
-                }
-
-                // Per-tile greedy deadline
-                let tile_deadline = global_deadline.map(|dl| {
-                    let remaining = dl.saturating_duration_since(Instant::now()).as_secs_f64();
-                    let remaining_tiles = (n_tiles - ti).max(1) as f64;
-                    let per_tile = remaining * 0.8 / remaining_tiles;
-                    let td_dl = Instant::now() + Duration::from_secs_f64(per_tile);
-                    std::cmp::min(td_dl, dl)
-                });
-
-                // Run greedy on this tile
-                let snapshot_ks: Vec<usize> = Vec::new();
-                let tile_solutions = greedy_placement_with_snapshots_spu(
-                    tile_k,
-                    tau,
-                    &td.local_buildings,
-                    &td.candidates,
-                    &td.local_rtree,
-                    &snapshot_ks,
-                    td.effective_spu,
-                    td.vis_table.as_deref(),
-                    tile_deadline,
-                );
-
-                // Take the last solution (highest k)
-                if let Some(sol) = tile_solutions.into_iter().last() {
-                    all_antennas.extend_from_slice(&sol.antennas);
-                    // Map local serviced building IDs to global IDs
-                    for &local_bid in &sol.serviced_buildings {
-                        all_serviced_global.push(td.local_to_global[local_bid]);
-                    }
-                }
+            for (antennas, global_ids) in tile_results {
+                all_antennas.extend(antennas);
+                all_serviced_global.extend(global_ids);
             }
 
             // Deduplicate antennas and truncate to k
             let deduped = tiling::deduplicate_antennas(&all_antennas, 1.0);
             let final_antennas: Vec<Point> = deduped.into_iter().take(k).collect();
 
-            // Compute global serviced buildings: evaluate each tile's buildings
-            // against ALL placed antennas. This captures cross-tile coverage
-            // (an antenna in tile A can service buildings in tile B).
-            // Uses on-the-fly visibility per tile (~300 buildings each) which
-            // is much faster than evaluating all 10K buildings at once.
-            let mut all_serviced_scored: Vec<usize> = Vec::new();
-            for td in &tile_data {
+            // Compute global serviced buildings in PARALLEL: evaluate each tile's
+            // buildings against ALL placed antennas. This captures cross-tile
+            // coverage (an antenna in tile A can service buildings in tile B).
+            let per_tile_serviced: Vec<Vec<usize>> = tile_data.par_iter().map(|td| {
                 let tile_serviced = compute_serviced_buildings(
                     &final_antennas,
                     tau,
@@ -477,10 +488,11 @@ fn solve_tiled(
                     &td.local_rtree,
                     td.effective_spu,
                 );
-                for local_bid in tile_serviced {
-                    all_serviced_scored.push(td.local_to_global[local_bid]);
-                }
-            }
+                tile_serviced.into_iter()
+                    .map(|local_bid| td.local_to_global[local_bid])
+                    .collect()
+            }).collect();
+            let mut all_serviced_scored: Vec<usize> = per_tile_serviced.into_iter().flatten().collect();
             all_serviced_scored.sort_unstable();
             all_serviced_scored.dedup();
             let score = all_serviced_scored.len();
