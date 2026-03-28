@@ -1,86 +1,125 @@
-# GPU Acceleration Plan — CUDA Visibility Precompute
+# GPU Acceleration Plan
 
-## Goal
+## Status
 
-Replace the CPU visibility precompute (106s on 10K buildings) with GPU-accelerated computation targeting **sub-10 seconds** on RTX 4090.
+- [x] Phase 1: GPU visibility precompute — DONE (9x speedup on 1K buildings)
+- [ ] **Phase 2: GPU greedy evaluation** — NEXT (unblocks 100K buildings)
+- [ ] Phase 3: GPU SA move evaluation
+- [ ] Phase 4: GPU-accelerated partial precompute for huge datasets
 
-## Architecture
+## Current Problem
 
-```
-CPU: Parse → R-tree → Generate candidates → Build spatial grid
-                                                ↓
-GPU: Upload edges + candidates + samples + grid → Launch kernel → Download bitset
-                                                ↓
-CPU: Construct VisibilityTable → Greedy → SA → Output
-```
+On 100K buildings, greedy runs out of time before placing all k antennas:
+- k=50 places 50 antennas, but k=100/200 get the SAME 50 because greedy deadline hit
+- SA is skipped entirely (no vis_table, on-the-fly too slow)
+- Result: 24.4% for k=50/100/200 — all identical
 
-The GPU replaces only the inner loop of `VisibilityTable::build()`. Everything else stays on CPU.
+Root cause: each greedy round evaluates ~10K candidates × nearby buildings on CPU.
+On 100K buildings, each round takes ~30s. 200 rounds = 100 minutes.
 
-## Approach: `cudarc` + CUDA C kernel
+## Phase 2: GPU Greedy Evaluation (Priority)
 
-- **cudarc** crate: thin Rust bindings to CUDA driver API. No CUDA runtime needed at build time.
-- **CUDA C kernel** (`kernels/visibility.cu`): compiled to PTX by `nvcc` via `build.rs`. Pre-compiled PTX checked into git for machines without `nvcc`.
-- **Feature-gated**: `cargo build --features cuda` enables GPU path. `--gpu` CLI flag activates it. CPU fallback is always available.
+### Concept
 
-## Key Design Decisions
+Each greedy round: "for each candidate, compute marginal gain." This is embarrassingly
+parallel — every candidate's evaluation is independent. Move it to GPU.
 
-### f64 precision
-Use f64 throughout the kernel. The RTX 4090 has 1:64 f64:f32 throughput, but correctness requires matching CPU's `EPS = 1e-9` tolerance exactly. Even at reduced throughput, GPU parallelism still wins (estimated 8s vs 106s CPU for 10K buildings).
-
-### Spatial grid instead of R-tree
-R-trees don't map to GPU. Build a flat uniform grid (CSR layout) on CPU, upload to GPU. Each thread does O(1) cell lookups to find nearby edges. Grid resolution ~256x256, cell_size = bbox_diag/256.
-
-### Batched processing
-Process candidates in batches of 2K to keep VRAM under 2GB. Each batch: allocate output buffer, launch kernel, download results, free buffer.
-
-### Thread mapping
-One CUDA thread per (candidate, sample) pair. Early exit on first blocking edge. `atomicOr` to set visibility bits in output buffer.
-
-## File Structure
+### Kernel design (`kernels/greedy_eval.cu`)
 
 ```
-kernels/
-  visibility.cu          CUDA C kernel source
-  visibility.ptx         Pre-compiled PTX (checked in)
-src/
-  gpu_precompute.rs      Rust: data marshaling, kernel launch, result conversion
-  gpu_grid.rs            Rust: CPU-side flat spatial grid builder
-build.rs                 nvcc compilation (optional, falls back to pre-compiled PTX)
+For each candidate (one thread per candidate):
+  marginal_gain = 0
+  For each building within range:
+    If building already serviced: skip
+    Count samples visible from this candidate (using spatial grid)
+    Compute new coverage = (already_visible + newly_visible) / total_perimeter
+    If new_coverage >= tau and old_coverage < tau:
+      marginal_gain += 1  (binary gain)
+    fractional_gain += (new_coverage - old_coverage) * weight
+  Write (marginal_gain, fractional_gain) to output
 ```
 
-## CUDA Kernel Summary
+### Data flow per greedy round
 
-For each (candidate, sample) pair:
-1. Range check: skip if building centroid beyond max_range
-2. Compute sight-line AABB, find overlapping grid cells
-3. Phase 1: test all edges in those cells for `segment_crosses_interior`
-4. Phase 2: if not blocked, midpoint interior check for self-occlusion
-5. Write visibility bit via `atomicOr`
+```
+CPU: current coverage state (which samples are visible)
+  ↓ upload once, update incrementally
+GPU: launch kernel → each thread evaluates one candidate
+  ↓ download gains array
+CPU: pick best candidate, update coverage state, upload delta
+  ↓ repeat for next round
+```
 
-## Implementation Sequence
+### Key difference from precompute kernel
 
-1. Install CUDA Toolkit (`nvcc`)
-2. `src/gpu_grid.rs` — flat spatial grid (pure Rust, no CUDA dep)
-3. `kernels/visibility.cu` — CUDA kernel (Phase 1 first, then Phase 2)
-4. `src/gpu_precompute.rs` — data upload/download, kernel launch
-5. `build.rs` — nvcc compilation with pre-compiled PTX fallback
-6. Feature gate + CLI integration (`--gpu`, `cuda` cargo feature)
-7. Bit-exact consistency tests (GPU vs CPU on small datasets)
-8. Batching + VRAM management
-9. Performance tuning (grid cell size, batch size, block size)
+The precompute kernel tests ALL (candidate, sample) pairs and stores a full bitset.
+The greedy kernel only needs the SCORE — a single number per candidate. Much less
+output data, and it can skip already-serviced buildings entirely.
 
-## Performance Estimates (RTX 4090)
+### Coverage state on GPU
 
-| Buildings | CPU | GPU (est.) | Speedup |
-|-----------|-----|-----------|---------|
-| 1K | 26s | ~0.3s | 87x |
-| 10K | 106s | ~5s | 21x |
-| 100K | 61s (capped) | ~5s | 12x |
+Keep a GPU-side array: `visible_count[building][sample]` — u8 per sample, counts how
+many placed antennas see this sample. When a new antenna is placed:
+1. CPU tells GPU which candidate was chosen
+2. GPU kernel updates `visible_count` for that candidate's visible samples
+3. Next round's evaluation kernel reads the updated `visible_count`
 
-The real unlock: GPU precompute is fast enough that we **never skip precompute**, so SA always gets O(1) bitset lookups even on 100K buildings.
+This avoids re-uploading the entire coverage state each round.
 
-## Risk Mitigation
+### Expected performance
 
-- **Competition machine has no NVIDIA GPU**: CPU fallback is default, GPU is opt-in
-- **f64 precision mismatch**: disable `--use_fast_math` for f64, validate bit-exact against CPU
-- **VRAM overflow**: batched processing, auto-detect VRAM via device query
+- 10K candidates × 100K buildings: ~100M candidate-building pairs per round
+- GPU processes ~1B pairs/sec (with range filtering, most are skipped)
+- Each round: ~0.1 seconds
+- 200 rounds: ~20 seconds total
+- **100× faster than CPU** for 100K buildings
+
+### Implementation plan
+
+1. Write `kernels/greedy_eval.cu` — marginal gain kernel
+2. Write `kernels/coverage_update.cu` — update visible_count after placement
+3. Add `src/gpu_greedy.rs` — orchestrates rounds: launch eval, pick best, launch update
+4. Integrate in `src/main.rs` — use GPU greedy when `--gpu` and n >= threshold
+5. Test on 100K buildings — all k values should get full antenna count
+
+## Phase 3: GPU SA Move Evaluation (Future)
+
+Each SA iteration proposes moving one antenna. The delta evaluation checks all buildings:
+- Remove old antenna's contribution to visible_count
+- Add new candidate's contribution
+- Count threshold crossings
+
+This is O(buildings × samples) per iteration — parallelizable on GPU. But SA iterations
+are sequential (each depends on the previous accept/reject), so the GPU launch overhead
+per iteration matters. Best for n >= 10K where per-iteration work is high enough to
+amortize the launch cost.
+
+### Approach
+
+Keep all SA state on GPU:
+- `visible_count[b][s]` (u8 array)
+- `coverage[b]` (f64 array)
+- `antenna_positions[k]` and `antenna_cand_idx[k]`
+
+Each iteration:
+1. CPU picks antenna + new candidate (using sa_pick_move)
+2. GPU kernel: compute delta by comparing old vs new visibility
+3. GPU → CPU: single (delta, frac_delta) value
+4. CPU: accept/reject decision
+5. If accepted: GPU kernel updates visible_count + coverage
+
+## Phase 4: Partial Precompute for Huge Datasets (Future)
+
+For 100K+ buildings where full precompute table doesn't fit in VRAM:
+- GPU precomputes visibility for the top ~5K most-promising candidates
+- Remaining candidates use on-the-fly GPU eval during greedy
+- SA uses the partial table for its candidate pool
+
+This hybrid approach gets O(1) lookups for the candidates that matter most (those
+placed by greedy) while keeping memory bounded.
+
+## Hardware
+
+- RTX 4080: 9728 CUDA cores, 16GB VRAM, compute capability 8.9
+- CUDA Toolkit 13.2, driver supports CUDA 13.1
+- PTX compiled with sm_80, ISA version 8.5 for driver compatibility

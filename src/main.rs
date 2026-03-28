@@ -598,8 +598,10 @@ fn main() {
         let greedy_start = Instant::now();
         info!("  Greedy τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?})");
 
+        // Only use GPU greedy when vis_table is unavailable (precompute was skipped).
+        // When vis_table exists, CPU greedy with lazy eval is already fast (<1s/round).
         #[cfg(feature = "cuda")]
-        let use_gpu_greedy = args.gpu && n >= 10000;
+        let use_gpu_greedy = args.gpu && n >= 10000 && vis_table.is_none();
         #[cfg(not(feature = "cuda"))]
         let use_gpu_greedy = false;
 

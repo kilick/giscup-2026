@@ -115,7 +115,18 @@ pub fn gpu_build_visibility_table(
     let ptr_bld_eoff = dev_ptr(&d_bld_eoff, &stream);
     let ptr_bld_aabbs = dev_ptr(&d_bld_aabbs, &stream);
 
-    let batch_size = 2000usize;
+    // Adaptive batch size based on output buffer memory.
+    // Each candidate needs words_per_cand * 4 bytes of output.
+    // Target max ~512 MB per batch output buffer.
+    let max_output_bytes = 512 * 1024 * 1024usize;
+    let bytes_per_cand = words_per_cand * 4;
+    let batch_size = if bytes_per_cand > 0 {
+        (max_output_bytes / bytes_per_cand).max(1).min(2000)
+    } else {
+        2000
+    };
+    info!("  Batch size: {} (output {:.0} MB/batch, {} words/cand)",
+        batch_size, batch_size as f64 * bytes_per_cand as f64 / 1e6, words_per_cand);
     let mut all_entries: Vec<Vec<BuildingVis>> = Vec::with_capacity(n_candidates);
     let kernel_start = Instant::now();
 
@@ -137,7 +148,15 @@ pub fn gpu_build_visibility_table(
         let d_output: CudaSlice<u32> = stream.alloc_zeros(output_size)?;
         let ptr_output = dev_ptr_mut(&d_output, &stream);
 
-        let total_threads = (batch_n * n_samples) as u32;
+        let total_threads_u64 = batch_n as u64 * n_samples as u64;
+        if total_threads_u64 > u32::MAX as u64 {
+            // Too many threads for a single launch — skip this dataset
+            return Err(format!(
+                "GPU precompute: batch too large ({} × {} = {} threads, max {})",
+                batch_n, n_samples, total_threads_u64, u32::MAX
+            ).into());
+        }
+        let total_threads = total_threads_u64 as u32;
         let block_size = 256u32;
         let grid_dim = (total_threads + block_size - 1) / block_size;
 
