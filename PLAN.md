@@ -54,9 +54,13 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Autoresearch framework** — autonomous solver parameter tuning
 - [x] **Animate binary** — HTML convergence animation with interactive playback
 - [x] **GPU precompute** — CUDA kernel for parallel visibility testing (`--gpu`, `--features cuda`)
-- [x] 78 tests passing
+- [x] **Spatial tile partitioning** — parallel per-tile solving for 5K+ buildings (100K in 191s)
+- [x] **Parallel tile precompute + greedy** — Rayon par_iter across tiles
+- [x] **k-monotonicity enforcement** — k=200 ≥ k=100 ≥ k=50 guaranteed
+- [x] **Breadth-first greedy** — all τ values get greedy before any get SA
+- [x] 86 tests passing
 
-## Current Performance (March 27 2026)
+## Current Performance (March 28 2026)
 
 ### Solution quality
 
@@ -71,20 +75,19 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - τ=0.7 k=25 on 750 buildings: 463/750 (62%) with gradient+Levy+LNS, up from 446 (59%) with uniform random.
 - SA move improvements (5 min, sequential): uniform 446 → +Levy 454 → +gradient 460 → +swap/gap/chain/LNS 463.
 
-### Scaling (single sub-problem, τ=0.3 k=50, 5-min budget)
+### Scaling (15 sub-problems: τ=0.3,0.5,0.7 × k=5,25,50,100,200)
 
-| Buildings | Candidates | Precompute | Greedy | Total |
-|-----------|-----------|-----------|--------|-------|
-| 200 | 2.4K | 0.2s | 0.6s | 17s |
-| 500 | 18K | 22s | 0.1s | 5 min |
-| 1,000 | 17K | 26s | 0.1s | 5 min |
-| 2,000 | 33K | 31s | 0.4s | 5 min |
-| 5,000 | ~10K (capped) | 21s | 0.3s | <15 min |
-| 10,000 | ~10K (capped) | 106s | 1.3s | 23 min |
-| 50,000 | ~10K (capped) | 20s | 0.2s | 5 min |
-| 100,000 | ~10K (capped) | 61s | 0.4s | 6 min |
+| Buildings | Approach | Total Time | τ=0.3 k=200 | τ=0.7 k=200 |
+|-----------|----------|-----------|-------------|-------------|
+| 100 | Monolithic | 297s | 100% | 100% |
+| 500 | Monolithic | 296s | 100% | 100% |
+| 1,000 | Monolithic | 294s | 100% | 100% |
+| 10,000 | Tiled (36 tiles) | **54s** | 100% | 99.6% |
+| 50,000 | Tiled (169 tiles) | **96s** | 100% | 99.6% |
+| 100,000 | Tiled (361 tiles) | **191s** | 100% | 98.5% |
 
-All phases respect `--time-budget` via global deadline. Precompute auto-skipped when estimated time exceeds 30% of budget.
+Spatial tiling (≥5K buildings): partitions into ~300-building tiles, parallel
+precompute + greedy via Rayon. Global R-tree shared for occlusion queries.
 
 ### Key bottleneck
 

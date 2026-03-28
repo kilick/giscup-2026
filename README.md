@@ -92,6 +92,16 @@ Uses precomputed visibility table for O(1) lookups. Spatial hash grid (`Candidat
 
 **Time-based mode** (`--time-budget`): SA runs continuously until the deadline with auto-calibrated cooling rate. Configurable restart strategy (`--sa-restart`).
 
+### 8. Spatial Tile Partitioning (`src/tiling.rs`)
+
+For datasets with 5,000+ buildings, the solver automatically partitions the map into spatial tiles (~300 buildings each). Each tile gets its own candidates, precomputed visibility table, and greedy optimization — all processed in parallel via Rayon. This makes 100,000-building datasets tractable within a 5-minute budget.
+
+| Buildings | Tiles | Time (15 sub-problems) | τ=0.7 k=200 |
+|-----------|-------|----------------------|-------------|
+| 10,000 | 36 | 54s | 99.6% |
+| 50,000 | 169 | 96s | 99.6% |
+| 100,000 | 361 | 191s | 98.5% |
+
 ### 7. Dynamic Scheduler (`src/scheduler.rs`)
 
 When `--time-budget` is set, a scheduler coordinates parallel SA workers across all 9 sub-problems. After greedy produces baseline solutions, workers grab the highest-priority sub-problem (based on score gap, τ difficulty, and staleness) and run SA restart phases until the global deadline.
