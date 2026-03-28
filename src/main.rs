@@ -8,6 +8,8 @@ mod coverage;
 mod geometry;
 mod gpu_grid;
 #[cfg(feature = "cuda")]
+mod gpu_greedy;
+#[cfg(feature = "cuda")]
 mod gpu_precompute;
 mod io;
 mod live_viz;
@@ -596,10 +598,45 @@ fn main() {
         let greedy_start = Instant::now();
         info!("  Greedy τ={tau} up to k={k_max} (snapshots at {snapshot_ks:?})");
 
-        let mut solutions = greedy_placement_with_snapshots_spu(
-            k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, effective_spu,
-            vis_table.as_deref(), greedy_deadline,
-        );
+        #[cfg(feature = "cuda")]
+        let use_gpu_greedy = args.gpu && n >= 10000;
+        #[cfg(not(feature = "cuda"))]
+        let use_gpu_greedy = false;
+
+        let mut solutions = if use_gpu_greedy {
+            #[cfg(feature = "cuda")]
+            {
+                info!("  Using GPU greedy for large dataset (n={})", n);
+                // Build sampled buildings for GPU greedy
+                let sampled_gpu: Vec<SampledBuilding> = buildings.iter()
+                    .map(|b| SampledBuilding::from_polygon(b, effective_spu))
+                    .collect();
+                // Compute max_range for GPU greedy (same logic as optimizer.rs)
+                let gpu_max_range: Option<f64> = if n >= 50 {
+                    let divisor = if n >= 10000 { 15.0 }
+                        else if n >= 5000 { 8.0 }
+                        else if n >= 3000 { 6.0 }
+                        else if n >= 1000 { 4.0 }
+                        else { 3.0 };
+                    Some(bbox_diag / divisor)
+                } else {
+                    None
+                };
+                gpu_greedy::gpu_greedy_placement(
+                    k_max, tau, &buildings, &candidates, &sampled_gpu,
+                    &snapshot_ks, gpu_max_range, greedy_deadline,
+                )
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                unreachable!()
+            }
+        } else {
+            greedy_placement_with_snapshots_spu(
+                k_max, tau, &buildings, &candidates, &rtree, &snapshot_ks, effective_spu,
+                vis_table.as_deref(), greedy_deadline,
+            )
+        };
         let greedy_elapsed = greedy_start.elapsed();
         info!("  Greedy (τ={tau}) done in {:.1}s", greedy_elapsed.as_secs_f64());
 
