@@ -89,28 +89,38 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 Spatial tiling (≥5K buildings): partitions into ~300-building tiles, parallel
 precompute + greedy via Rayon. Global R-tree shared for occlusion queries.
 
-### Key bottleneck
+### Architecture summary
 
-SA dominates runtime but is now 43x faster than pre-precompute (bitset lookups vs geometric queries).
-The precomputed visibility table is the main memory cost (~candidates × buildings bits).
+- **< 5K buildings**: Monolithic solver — full precompute (GPU or CPU), lazy greedy
+  with vis_table, GRASP+backtracking, SA with 7 move types (gradient, Levy, swap,
+  gap, chain, LNS), parallel SA workers, k-monotonicity enforcement.
+- **≥ 5K buildings**: Tiled solver — spatial partition into ~300-building tiles,
+  parallel per-tile precompute+greedy via Rayon, global merge+dedup.
 
-### Scaling estimate for competition
+### What works well
+- ≤1K: near-optimal with SA refinement (100% on easy, 99%+ on hard)
+- 10K-100K: excellent with tiling (98.5%+ on τ=0.7 k=200)
+- GPU precompute: 9x speedup on 1K buildings
+- Global deadline: everything respects --time-budget
 
-Competition dataset size unknown. With precomputed table:
-- 500 buildings: ~3-5 min total for 9 sub-problems
-- 2000 buildings (est.): ~15 min
-- 5000 buildings (est.): ~45 min
-- Well within 24h window. `--time-budget` allows using all available time.
+### What needs improvement
+- Per-tile SA refinement (tiles only run greedy, no SA)
+- Cross-tile boundary optimization
+- k=5 performance (inherently limited but could be better)
+- Verification losses (1-2 buildings at SPU boundary)
 
 ## Next Up
 
-1. **Test with sample dataset** (available March 31, 2026)
-2. Scale testing — ensure 9 sub-problems complete well within 24h
-3. Tune SA parameters based on benchmark results
+1. **Sample dataset** (March 31, 2026) — integrate immediately, calibrate parameters
+2. **Per-tile SA** — short SA refinement per tile after greedy
+3. **Cross-tile boundary pass** — optimize buildings near tile edges
+4. **Competition-day auto-tuning** — profile dataset, auto-select solver configuration
+
+See `FUTURE_IDEAS.md` for complete list of potential improvements.
 
 ## Competition Timeline
 
 | Date | Event |
 |------|-------|
-| March 31, 2026 | Sample dataset released |
+| March 31, 2026 | Sample dataset released — **2 DAYS** |
 | August 15–16, 2026 | Competition — 24-hour window |
