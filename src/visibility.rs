@@ -327,6 +327,7 @@ fn visible_length_of_edge_from_set(
 
 /// Visible segment on a building edge, parameterized by t ∈ [0, 1].
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct VisibleSegment {
     pub t_start: f64,
     pub t_end: f64,
@@ -335,6 +336,7 @@ pub struct VisibleSegment {
 /// Per-edge visibility data for a building: which portions of each edge are
 /// visible from the given set of antennas.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct EdgeVisibility {
     /// For each edge (by index), the visible segments as (t_start, t_end) ranges.
     pub edges: Vec<Vec<VisibleSegment>>,
@@ -342,6 +344,7 @@ pub struct EdgeVisibility {
 
 /// Compute per-edge visibility segments for a building from a set of antennas.
 /// Returns the visible t-ranges on each edge for SVG visualization.
+#[allow(dead_code)]
 pub fn compute_edge_visibility(
     antennas: &[Point],
     target: &Polygon,
@@ -357,6 +360,7 @@ pub fn compute_edge_visibility(
 }
 
 /// Compute the visible t-parameter ranges on a single edge.
+#[allow(dead_code)]
 fn visible_segments_of_edge(
     antennas: &[Point],
     edge: Segment,

@@ -95,6 +95,7 @@ pub struct VisibilityTable {
 
 impl VisibilityTable {
     /// Construct from pre-built entries (used by GPU precompute path).
+    #[allow(dead_code)]
     pub fn from_entries(
         entries: Vec<Vec<BuildingVis>>,
         sample_counts: Vec<usize>,

@@ -218,6 +218,7 @@ pub fn render_svg(
 /// * `edge_vis`   — per-building edge visibility (indexed same as `buildings`)
 /// * `coverages`  — per-building coverage fraction (0.0–1.0)
 /// * `tau`        — threshold for "serviced" status
+#[allow(dead_code)]
 pub fn render_svg_with_coverage(
     buildings: &[Polygon],
     antennas: &[Point],

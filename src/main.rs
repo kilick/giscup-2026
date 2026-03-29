@@ -6,6 +6,7 @@
 
 mod coverage;
 mod geometry;
+#[cfg(feature = "cuda")]
 mod gpu_grid;
 #[cfg(feature = "cuda")]
 mod gpu_greedy;

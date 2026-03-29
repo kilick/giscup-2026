@@ -792,11 +792,11 @@ fn sa_pick_move(
     antenna_cand_idx: &[usize],
     near_threshold: &[usize],
     gap_building: Option<usize>,
-    coverage: &[f64],
+    _coverage: &[f64],
     vis_count: &[Vec<u8>],
     antenna_sees: &[Vec<Vec<bool>>],
     sampled: &[SampledBuilding],
-    tau: f64,
+    _tau: f64,
     levy_scale: f64,
     cand_grid: &CandidateGrid,
     rng: &mut impl Rng,
@@ -3222,7 +3222,7 @@ pub fn extend_solution(
     }
 
     let mut placed_antennas = solution.antennas.clone();
-    let existing_positions: std::collections::HashSet<usize> = if let Some(vt) = vis_table {
+    let existing_positions: std::collections::HashSet<usize> = if let Some(_vt) = vis_table {
         solution.antennas.iter().map(|ant| {
             candidates.iter().enumerate()
                 .min_by(|(_, a), (_, b)| {
