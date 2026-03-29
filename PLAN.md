@@ -58,9 +58,10 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Parallel tile precompute + greedy** — Rayon par_iter across tiles
 - [x] **k-monotonicity enforcement** — k=200 ≥ k=100 ≥ k=50 guaranteed
 - [x] **Breadth-first greedy** — all τ values get greedy before any get SA
-- [x] 86 tests passing
+- [x] **Per-tile SA refinement** -- short SA after greedy for imperfect tiles, parallel across tiles
+- [x] 80 tests passing (63 bin + 17 lib)
 
-## Current Performance (March 28 2026)
+## Current Performance (March 29 2026)
 
 ### Solution quality
 
@@ -75,19 +76,19 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - τ=0.7 k=25 on 750 buildings: 463/750 (62%) with gradient+Levy+LNS, up from 446 (59%) with uniform random.
 - SA move improvements (5 min, sequential): uniform 446 → +Levy 454 → +gradient 460 → +swap/gap/chain/LNS 463.
 
-### Scaling (15 sub-problems: τ=0.3,0.5,0.7 × k=5,25,50,100,200)
+### Large-scale results (6 sub-problems: τ=0.3,0.5,0.7 x k=50,200, 300s budget)
 
-| Buildings | Approach | Total Time | τ=0.3 k=200 | τ=0.7 k=200 |
-|-----------|----------|-----------|-------------|-------------|
-| 100 | Monolithic | 297s | 100% | 100% |
-| 500 | Monolithic | 296s | 100% | 100% |
-| 1,000 | Monolithic | 294s | 100% | 100% |
-| 10,000 | Tiled (36 tiles) | **54s** | 100% | 99.6% |
-| 50,000 | Tiled (169 tiles) | **96s** | 100% | 99.6% |
-| 100,000 | Tiled (361 tiles) | **191s** | 100% | 98.5% |
+| Dataset | τ=0.3 k=50 | τ=0.3 k=200 | τ=0.5 k=50 | τ=0.5 k=200 | τ=0.7 k=50 | τ=0.7 k=200 | Time |
+|---------|-----------|------------|-----------|------------|-----------|------------|------|
+| 10K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 98.5% | 99.9% | 122s |
+| 10K dense | 100.0% | 100.0% | 99.8% | 100.0% | 96.4% | 99.5% | 133s |
+| 50K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 97.5% | 99.6% | 158s |
+| 50K dense | 100.0% | 100.0% | 99.9% | 100.0% | 97.4% | 99.6% | 154s |
+| 100K sparse | 100.0% | 100.0% | 99.9% | 100.0% | 96.3% | 98.5% | 253s |
+| 100K dense | 100.0% | 100.0% | 99.9% | 100.0% | 96.0% | 98.6% | 225s |
 
-Spatial tiling (≥5K buildings): partitions into ~300-building tiles, parallel
-precompute + greedy via Rayon. Global R-tree shared for occlusion queries.
+Spatial tiling (>=5K buildings): partitions into ~300-building tiles, parallel
+precompute + greedy + per-tile SA refinement via Rayon.
 
 ### Architecture summary
 
@@ -95,26 +96,25 @@ precompute + greedy via Rayon. Global R-tree shared for occlusion queries.
   with vis_table, GRASP+backtracking, SA with 7 move types (gradient, Levy, swap,
   gap, chain, LNS), parallel SA workers, k-monotonicity enforcement.
 - **≥ 5K buildings**: Tiled solver — spatial partition into ~300-building tiles,
-  parallel per-tile precompute+greedy via Rayon, global merge+dedup.
+  parallel per-tile precompute+greedy+SA via Rayon, global merge+dedup.
 
 ### What works well
-- ≤1K: near-optimal with SA refinement (100% on easy, 99%+ on hard)
-- 10K-100K: excellent with tiling (98.5%+ on τ=0.7 k=200)
+- <=1K: near-optimal with SA refinement (100% on easy, 99%+ on hard)
+- 10K-100K: excellent with tiling + per-tile SA (98.5%+ on τ=0.7 k=200)
 - GPU precompute: 9x speedup on 1K buildings
 - Global deadline: everything respects --time-budget
 
 ### What needs improvement
-- Per-tile SA refinement (tiles only run greedy, no SA)
-- Cross-tile boundary optimization
+- Cross-tile boundary optimization (antennas near edges may miss neighboring buildings)
 - k=5 performance (inherently limited but could be better)
 - Verification losses (1-2 buildings at SPU boundary)
+- 100K τ=0.7 k=50: only 96% -- per-tile SA limited by small per-tile k budgets
 
 ## Next Up
 
 1. **Sample dataset** (March 31, 2026) — integrate immediately, calibrate parameters
-2. **Per-tile SA** — short SA refinement per tile after greedy
-3. **Cross-tile boundary pass** — optimize buildings near tile edges
-4. **Competition-day auto-tuning** — profile dataset, auto-select solver configuration
+2. **Cross-tile boundary pass** — optimize buildings near tile edges
+3. **Competition-day auto-tuning** — profile dataset, auto-select solver configuration
 
 See `FUTURE_IDEAS.md` for complete list of potential improvements.
 

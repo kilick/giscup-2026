@@ -94,13 +94,13 @@ Uses precomputed visibility table for O(1) lookups. Spatial hash grid (`Candidat
 
 ### 8. Spatial Tile Partitioning (`src/tiling.rs`)
 
-For datasets with 5,000+ buildings, the solver automatically partitions the map into spatial tiles (~300 buildings each). Each tile gets its own candidates, precomputed visibility table, and greedy optimization — all processed in parallel via Rayon. This makes 100,000-building datasets tractable within a 5-minute budget.
+For datasets with 5,000+ buildings, the solver automatically partitions the map into spatial tiles (~300 buildings each). Each tile gets its own candidates, precomputed visibility table, greedy optimization, and SA refinement on imperfect tiles -- all processed in parallel via Rayon. This makes 100,000-building datasets tractable within a 5-minute budget.
 
-| Buildings | Tiles | Time (15 sub-problems) | τ=0.7 k=200 |
+| Buildings | Tiles | Time (6 sub-problems) | τ=0.7 k=200 |
 |-----------|-------|----------------------|-------------|
-| 10,000 | 36 | 54s | 99.6% |
-| 50,000 | 169 | 96s | 99.6% |
-| 100,000 | 361 | 191s | 98.5% |
+| 10,000 | 36 | 122-133s | 99.5-99.9% |
+| 50,000 | 169 | 154-158s | 99.6% |
+| 100,000 | 361 | 225-253s | 98.5-98.6% |
 
 ### 7. Dynamic Scheduler (`src/scheduler.rs`)
 

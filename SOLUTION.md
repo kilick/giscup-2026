@@ -43,6 +43,7 @@ Input (buildings JSON)
   │
   ├─ For each τ value:
   │   ├─ PARALLEL per tile: run greedy with tile's k budget
+  │   ├─ Per-tile SA refinement on imperfect tiles (parallel)
   │   ├─ Merge all tile antennas → global solution
   │   └─ Deduplicate near-overlapping antennas
   │
@@ -53,10 +54,10 @@ Input (buildings JSON)
 **Why tiling works:** Visibility is local — an antenna can only see nearby buildings.
 A 100K-building dataset splits into ~330 tiles of ~300 buildings each. Each tile gets
 its own precomputed visibility table (built in parallel), making the problem tractable.
-The per-tile greedy places antennas optimally within each local region, and the global
-merge combines them into a coherent solution.
+The per-tile greedy places antennas optimally within each local region, per-tile SA
+refines imperfect tiles, and the global merge combines them into a coherent solution.
 
-**Scaling:** 10K buildings in 54s, 50K in 96s, 100K in 191s — all within a 5-minute budget.
+**Scaling:** 10K in 122-133s, 50K in 154-158s, 100K in 225-253s — all within a 5-minute budget.
 
 ## Optimality
 
@@ -146,18 +147,21 @@ With `--time-budget`, total runtime is exactly the budget. The SA restart loop f
 
 ### Scaling
 
-| Buildings | Approach | Time (15 subs) | τ=0.3 k=200 | τ=0.7 k=200 |
-|-----------|----------|---------------|-------------|-------------|
-| 100 | Monolithic | 297s | 100% | 100% |
-| 500 | Monolithic | 296s | 100% | 100% |
-| 1,000 | Monolithic | 294s | 100% | 100% |
-| 10,000 | **Tiled (36 tiles)** | **54s** | 100% | 99.6% |
-| 50,000 | **Tiled (169 tiles)** | **96s** | 100% | 99.6% |
-| 100,000 | **Tiled (361 tiles)** | **191s** | 100% | 98.5% |
+Large-scale results (6 sub-problems: τ=0.3,0.5,0.7 x k=50,200, 300s budget):
+
+| Dataset | τ=0.3 k=50 | τ=0.3 k=200 | τ=0.5 k=50 | τ=0.5 k=200 | τ=0.7 k=50 | τ=0.7 k=200 | Time |
+|---------|-----------|------------|-----------|------------|-----------|------------|------|
+| 10K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 98.5% | 99.9% | 122s |
+| 10K dense | 100.0% | 100.0% | 99.8% | 100.0% | 96.4% | 99.5% | 133s |
+| 50K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 97.5% | 99.6% | 158s |
+| 50K dense | 100.0% | 100.0% | 99.9% | 100.0% | 97.4% | 99.6% | 154s |
+| 100K sparse | 100.0% | 100.0% | 99.9% | 100.0% | 96.3% | 98.5% | 253s |
+| 100K dense | 100.0% | 100.0% | 99.9% | 100.0% | 96.0% | 98.6% | 225s |
 
 The tiled solver partitions the map into ~300-building spatial tiles, builds per-tile
-visibility tables in parallel (Rayon), and runs per-tile greedy. This makes 100K
-buildings tractable within a 5-minute budget.
+visibility tables in parallel (Rayon), runs per-tile greedy, then per-tile SA
+refinement on imperfect tiles (also parallel). This makes 100K buildings tractable
+within a 5-minute budget.
 
 For small datasets (< 5K), the monolithic solver with full precompute + SA refinement
 achieves near-optimal results.
@@ -189,6 +193,7 @@ achieves near-optimal results.
 | Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
 | Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
 | Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |
+| Per-tile SA refinement | SA on imperfect tiles after greedy, parallel via Rayon | -- |
 
 ### Visibility computation
 
@@ -222,7 +227,7 @@ SA can regress solution quality due to approximate scoring via sampled coverage 
 
 ### Test coverage
 
-78 tests covering:
+80 tests covering:
 - Visibility edge cases (tangent touches, vertex grazes, collinear segments)
 - Convex self-occlusion (Phase 2 midpoint check)
 - Concave polygon containment, visibility, coverage
