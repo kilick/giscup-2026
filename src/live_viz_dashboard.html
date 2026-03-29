@@ -98,6 +98,8 @@ let latest = null;
 const history = [];
 const events = [];         // {idx, label, color} — markers on convergence chart
 const MAX_HISTORY = 5000;
+let tiles = null;          // tile layout from solver (set once)
+let selectedTile = -1;     // -1 = show all, >= 0 = zoom to tile
 let prevTauK = "";
 let prevPhase = "";
 let prevRestartNum = -1;
@@ -114,6 +116,11 @@ function connect() {
   evtSource.onmessage = (e) => {
     const d = JSON.parse(e.data);
     latest = d;
+
+    // Capture tile layout (sent once)
+    if (d.tiles && d.tiles.length > 0 && !tiles) {
+      tiles = d.tiles;
+    }
 
     // Detect sub-problem change → full reset
     const key = d.tau + "," + d.k;
@@ -201,6 +208,39 @@ function resizeCanvases() {
 resizeCanvases();
 window.addEventListener("resize", resizeCanvases);
 
+// ─── Map click handler: select/deselect tiles ────────────────────────────────
+mapCv.addEventListener("click", (e) => {
+  if (!tiles || tiles.length === 0) return;
+  const rect = mapCv.getBoundingClientRect();
+  const cx = e.clientX - rect.left;
+  const cy = e.clientY - rect.top;
+
+  if (selectedTile >= 0) {
+    // Click again to deselect (zoom out)
+    selectedTile = -1;
+    rebuildBldgPts();
+    return;
+  }
+
+  // Find which tile was clicked
+  for (const t of tiles) {
+    const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]); // note: wy flips Y
+    const x1 = wx(t.bounds[2]), y1 = wy(t.bounds[1]);
+    const left = Math.min(x0, x1), right = Math.max(x0, x1);
+    const top = Math.min(y0, y1), bottom = Math.max(y0, y1);
+    if (cx >= left && cx <= right && cy >= top && cy <= bottom) {
+      selectedTile = t.id;
+      return;
+    }
+  }
+});
+
+// ─── Tile color palette ──────────────────────────────────────────────────────
+const TILE_COLORS = [
+  "rgba(100,150,255,0.08)", "rgba(255,150,100,0.08)", "rgba(100,255,150,0.08)",
+  "rgba(255,100,255,0.08)", "rgba(255,255,100,0.08)", "rgba(100,255,255,0.08)",
+];
+
 // ─── Colors ──────────────────────────────────────────────────────────────────
 function covColor(cov, tau) {
   if (cov >= tau) return "rgba(45, 160, 90, 0.85)";
@@ -254,12 +294,53 @@ function drawMap(d) {
     }
   }
 
-  mapCtx.fillStyle = "rgba(15, 15, 26, 0.6)";
-  mapCtx.fillRect(4, 4, 240, 20);
+  // ─── Tile grid overlay ────────────────────────────────────────────────
+  if (tiles && tiles.length > 0) {
+    for (const t of tiles) {
+      const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]);
+      const x1 = wx(t.bounds[2]), y1 = wy(t.bounds[1]);
+      const left = Math.min(x0, x1), top = Math.min(y0, y1);
+      const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+
+      // Tile fill (alternating colors)
+      mapCtx.fillStyle = TILE_COLORS[t.id % TILE_COLORS.length];
+      mapCtx.fillRect(left, top, w, h);
+
+      // Tile border
+      const isSelected = (t.id === selectedTile);
+      mapCtx.strokeStyle = isSelected ? "#ff0" : "rgba(255,255,255,0.15)";
+      mapCtx.lineWidth = isSelected ? 2 : 0.5;
+      mapCtx.strokeRect(left, top, w, h);
+
+      // Tile label (only if tiles are large enough to read)
+      if (w > 30 && h > 20) {
+        mapCtx.fillStyle = isSelected ? "#ff0" : "rgba(255,255,255,0.3)";
+        mapCtx.font = "9px monospace";
+        mapCtx.textAlign = "left";
+        mapCtx.fillText(`T${t.id}`, left + 2, top + 10);
+        if (isSelected) {
+          mapCtx.fillText(`${t.n} bld, k=${t.k}, score=${t.score}`, left + 2, top + 20);
+        }
+      }
+    }
+  }
+
+  // ─── Overlay text ────────────────────────────────────────────────────
+  mapCtx.fillStyle = "rgba(15, 15, 26, 0.7)";
+  const overlayW = tiles ? 320 : 240;
+  mapCtx.fillRect(4, 4, overlayW, tiles ? 34 : 20);
   mapCtx.fillStyle = "#adf";
   mapCtx.font = "12px monospace";
+  mapCtx.textAlign = "left";
   const nAnt = d.antennas ? d.antennas.length : 0;
   mapCtx.fillText(`Antennas: ${nAnt}/${d.k}  Score: ${d.score}/${d.n}`, 8, 18);
+  if (tiles) {
+    const tileInfo = selectedTile >= 0
+      ? `Tile ${selectedTile} selected (click to deselect)`
+      : `${tiles.length} tiles (click to select)`;
+    mapCtx.fillStyle = "#8af";
+    mapCtx.fillText(tileInfo, 8, 32);
+  }
 }
 
 // ─── Draw: Convergence Chart with Event Markers ──────────────────────────────

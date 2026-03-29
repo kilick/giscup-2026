@@ -244,6 +244,7 @@ fn solve_tiled(
     global_deadline: Option<Instant>,
     _gpu: bool,
     timer: &mut PhaseTimer,
+    viz_sender: &Option<VizSender>,
     _bbox_diag: f64,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
     let n = buildings.len();
@@ -254,6 +255,31 @@ fn solve_tiled(
     let tile_config = TileConfig::default();
     let tiles = tiling::build_tiles(buildings, &tile_config);
     let n_tiles = tiles.len();
+
+    // Send tile layout to live-viz
+    if let Some(viz) = viz_sender {
+        let viz_tiles: Vec<crate::live_viz::VizTile> = tiles.iter().map(|t| {
+            crate::live_viz::VizTile {
+                id: t.id,
+                bounds: [t.bounds.0, t.bounds.1, t.bounds.2, t.bounds.3],
+                n_buildings: t.building_indices.len(),
+                n_candidates: 0,
+                k_budget: 0,
+                score: 0,
+            }
+        }).collect();
+        viz.force_send(crate::live_viz::VizSnapshot {
+            tau: 0.0, k: 0,
+            phase: crate::live_viz::VizPhase::SA,
+            iteration: 0, temperature: 0.0,
+            score: 0, best_score: 0, n_buildings: n,
+            antennas: vec![], coverage: vec![],
+            moves_total: 0, moves_accepted: 0,
+            moves_by_type: [0; 4], accepted_by_type: [0; 4],
+            elapsed_secs: 0.0, levy_scale: 0.0,
+            tiles: Some(viz_tiles),
+        });
+    }
 
     // ── Per-tile: generate candidates and precompute vis_table ─────────────
     timer.start("Per-tile precompute");
@@ -966,6 +992,7 @@ fn main() {
             global_deadline,
             args.gpu,
             &mut timer,
+            &viz_sender,
             bbox_diag,
         );
         results = tiled_results;

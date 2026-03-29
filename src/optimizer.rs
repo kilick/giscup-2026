@@ -1560,6 +1560,7 @@ pub fn simulated_annealing(
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
                 levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
+                tiles: None,
             });
         }}
     }
@@ -2223,6 +2224,7 @@ pub fn simulated_annealing_timed(
                 moves_total, moves_accepted, moves_by_type, accepted_by_type,
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
                 levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
+                tiles: None,
             });
         }}
     }
@@ -2467,6 +2469,7 @@ pub fn sa_restart_loop(
                 moves_by_type: [0, 0, 0, 0], accepted_by_type: [0, 0, 0, 0],
                 elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
                 levy_scale: 0.0,
+                tiles: None,
             });
         }
 

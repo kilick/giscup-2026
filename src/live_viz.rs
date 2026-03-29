@@ -22,6 +22,18 @@ use std::time::{Duration, Instant};
 
 // ─── Snapshot types ──────────────────────────────────────────────────────────
 
+/// Tile info for visualization.
+#[derive(Clone)]
+pub struct VizTile {
+    pub id: usize,
+    /// Tile bounds [min_x, min_y, max_x, max_y]
+    pub bounds: [f64; 4],
+    pub n_buildings: usize,
+    pub n_candidates: usize,
+    pub k_budget: usize,
+    pub score: usize,
+}
+
 /// Lightweight snapshot of solver state, designed for cheap construction.
 /// All coordinates are world-space; the JS dashboard transforms them.
 #[derive(Clone)]
@@ -49,6 +61,8 @@ pub struct VizSnapshot {
     pub elapsed_secs: f64,
     /// Levy flight scale (absolute distance, 0 = uniform random).
     pub levy_scale: f64,
+    /// Tile layout (sent once when tiling is active).
+    pub tiles: Option<Vec<VizTile>>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +130,19 @@ impl VizSnapshot {
             write!(s, "{:.3}", c).unwrap();
         }
         s.push_str("]");
+
+        // Tiles (optional, sent when tiling is active)
+        if let Some(ref tiles) = self.tiles {
+            s.push_str(",\"tiles\":[");
+            for (i, t) in tiles.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                write!(s, "{{\"id\":{},\"bounds\":[{:.2},{:.2},{:.2},{:.2}],\"n\":{},\"cands\":{},\"k\":{},\"score\":{}}}",
+                    t.id, t.bounds[0], t.bounds[1], t.bounds[2], t.bounds[3],
+                    t.n_buildings, t.n_candidates, t.k_budget, t.score
+                ).unwrap();
+            }
+            s.push(']');
+        }
 
         s.push('}');
         s
