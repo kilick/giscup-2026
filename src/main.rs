@@ -449,23 +449,25 @@ fn solve_tiled(
                 },
             );
 
-            // Solve each tile in PARALLEL and collect results.
+            // Solve each tile in PARALLEL: greedy first, then SA refinement.
             // Each tile's greedy is independent (own vis_table, buildings, candidates).
-            let tile_results: Vec<(Vec<Point>, Vec<usize>)> = tile_data.par_iter().enumerate()
+
+            // Phase 1: Parallel greedy — collect local Solutions per tile.
+            let greedy_solutions: Vec<Option<optimizer::Solution>> = tile_data.par_iter().enumerate()
                 .map(|(ti, td)| {
                     let tile_k = k_budgets[ti];
                     if tile_k == 0 || td.candidates.is_empty() {
-                        return (Vec::new(), Vec::new());
+                        return None;
                     }
 
                     // Check deadline
                     if let Some(dl) = global_deadline {
                         if Instant::now() >= dl {
-                            return (Vec::new(), Vec::new());
+                            return None;
                         }
                     }
 
-                    // Run greedy on this tile (deadline = global deadline for parallel)
+                    // Run greedy on this tile
                     let snapshot_ks: Vec<usize> = Vec::new();
                     let tile_solutions = greedy_placement_with_snapshots_spu(
                         tile_k,
@@ -479,15 +481,97 @@ fn solve_tiled(
                         global_deadline,
                     );
 
-                    // Take the last solution (highest k)
-                    if let Some(sol) = tile_solutions.into_iter().last() {
-                        let antennas = sol.antennas;
-                        let global_ids: Vec<usize> = sol.serviced_buildings.iter()
-                            .map(|&local_bid| td.local_to_global[local_bid])
-                            .collect();
-                        (antennas, global_ids)
+                    tile_solutions.into_iter().last()
+                }).collect();
+
+            // Phase 2: Per-tile SA refinement on imperfect tiles.
+            // Only if there's remaining time budget.
+            let tile_solutions: Vec<Option<optimizer::Solution>> = if global_deadline.is_some() {
+                let remaining = global_deadline.unwrap()
+                    .saturating_duration_since(Instant::now()).as_secs_f64();
+                // Reserve 20% of remaining time for final verification; use 80% for SA
+                let sa_budget = remaining * 0.8;
+
+                // Count imperfect tiles (greedy didn't reach 100%)
+                let n_imperfect: usize = greedy_solutions.iter().enumerate().filter(|(ti, sol)| {
+                    if let Some(s) = sol {
+                        s.service_score < tile_data[*ti].local_buildings.len()
                     } else {
-                        (Vec::new(), Vec::new())
+                        false
+                    }
+                }).count();
+
+                if n_imperfect > 0 && sa_budget > 2.0 {
+                    let per_tile_budget = (sa_budget / n_imperfect as f64).max(1.0).min(60.0);
+                    info!(
+                        "  Per-tile SA: {} imperfect tiles, {:.1}s each ({:.1}s total budget)",
+                        n_imperfect, per_tile_budget, sa_budget,
+                    );
+
+                    greedy_solutions.into_par_iter().enumerate().map(|(ti, sol)| {
+                        let td = &tile_data[ti];
+                        match sol {
+                            Some(s) if s.service_score < td.local_buildings.len()
+                                && td.vis_table.is_some() => {
+                                // Check deadline before starting SA
+                                if let Some(dl) = global_deadline {
+                                    if Instant::now() >= dl {
+                                        return Some(s);
+                                    }
+                                }
+
+                                let sa_deadline = Instant::now()
+                                    + Duration::from_secs_f64(per_tile_budget);
+                                let sa_deadline = std::cmp::min(
+                                    sa_deadline,
+                                    global_deadline.unwrap(),
+                                );
+                                let eff_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
+
+                                let sa_result = simulated_annealing_timed(
+                                    s.clone(),
+                                    tau,
+                                    &td.local_buildings,
+                                    &td.candidates,
+                                    &td.local_rtree,
+                                    sa_deadline,
+                                    eff_temp,
+                                    td.vis_table.as_deref(),
+                                    td.effective_spu,
+                                    None, // no live-viz for per-tile SA
+                                    0.1,  // levy_scale
+                                );
+
+                                // Keep better of greedy vs SA
+                                if sa_result.service_score >= s.service_score {
+                                    Some(sa_result)
+                                } else {
+                                    Some(s)
+                                }
+                            }
+                            other => other,
+                        }
+                    }).collect()
+                } else {
+                    greedy_solutions
+                }
+            } else {
+                greedy_solutions
+            };
+
+            // Convert local Solutions → (antennas, global_ids) for merge
+            let tile_results: Vec<(Vec<Point>, Vec<usize>)> = tile_solutions.into_iter()
+                .enumerate()
+                .map(|(ti, sol)| {
+                    match sol {
+                        Some(s) => {
+                            let td = &tile_data[ti];
+                            let global_ids: Vec<usize> = s.serviced_buildings.iter()
+                                .map(|&local_bid| td.local_to_global[local_bid])
+                                .collect();
+                            (s.antennas, global_ids)
+                        }
+                        None => (Vec::new(), Vec::new()),
                     }
                 }).collect();
 
