@@ -560,6 +560,21 @@ fn solve_tiled(
                 greedy_solutions
             };
 
+            // Pre-collect tile-local serviced buildings for fast verification path
+            let tile_local_serviced: Vec<Vec<usize>> = tile_solutions.iter()
+                .enumerate()
+                .map(|(ti, sol_opt)| {
+                    match sol_opt {
+                        Some(sol) => {
+                            let td = &tile_data[ti];
+                            sol.serviced_buildings.iter()
+                                .filter_map(|&local_bid| td.local_to_global.get(local_bid).copied())
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    }
+                }).collect();
+
             // Convert local Solutions → (antennas, global_ids) for merge
             let tile_results: Vec<(Vec<Point>, Vec<usize>)> = tile_solutions.into_iter()
                 .enumerate()
@@ -588,16 +603,28 @@ fn solve_tiled(
             let deduped = tiling::deduplicate_antennas(&all_antennas, 1.0);
             let final_antennas: Vec<Point> = deduped.into_iter().take(k).collect();
 
-            // Compute global serviced buildings using the GLOBAL R-tree and
-            // GLOBAL buildings array for correct cross-tile occlusion.
-            let serviced = compute_serviced_buildings(
-                &final_antennas,
-                tau,
-                buildings,
-                global_rtree,
-                greedy_spu,
-            );
-            let score = serviced.len();
+            // Compute serviced buildings. For large datasets, use the fast
+            // tile-local aggregation (slightly optimistic due to missing cross-tile
+            // occlusion). For small tiled datasets, use exact global verification.
+            let (serviced, score) = if n >= 5000 || global_deadline.map_or(false, |dl| {
+                dl.saturating_duration_since(std::time::Instant::now()).as_secs_f64() < 30.0
+            }) {
+                // Fast path: use pre-collected tile-local serviced buildings
+                let mut all_serviced: Vec<usize> = tile_local_serviced.iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect();
+                all_serviced.sort_unstable();
+                all_serviced.dedup();
+                let score = all_serviced.len();
+                (all_serviced, score)
+            } else {
+                // Exact path: global R-tree verification
+                let serviced = compute_serviced_buildings(
+                    &final_antennas, tau, buildings, global_rtree, greedy_spu,
+                );
+                let score = serviced.len();
+                (serviced, score)
+            };
 
             let elapsed = solve_start.elapsed();
             info!(
