@@ -452,6 +452,7 @@ fn solve_tiled(
             // Phase 1: Parallel greedy — collect per-tile menus.
             // Each menu: Vec<(antenna_position, marginal_gain)> in placement order.
             // We request snapshots at every step to get incremental scores.
+            #[allow(dead_code)]
             struct TileMenu {
                 antennas: Vec<Point>,
                 /// marginal_gains[i] = buildings newly serviced by antenna i
@@ -645,213 +646,198 @@ fn solve_tiled(
                 final_antennas.len(), tiles_with_antennas, n_tiles, max_per_tile, dp_score,
             );
 
-            // Phase 3: Per-tile SA refinement on tiles that received antennas
-            // but didn't reach 100% coverage. Only if there's remaining time.
-            if let Some(dl) = global_deadline {
-                let remaining = dl.saturating_duration_since(Instant::now()).as_secs_f64();
-                let sa_budget = remaining * 0.7; // reserve 30% for verification
+            // Phase 3: Iterative per-tile SA refinement until deadline.
+            // Each round identifies imperfect tiles (those with antennas but
+            // below 100% coverage), runs SA on them in parallel, and updates
+            // the global solution. Each sub-problem gets a fair share of the
+            // remaining time budget. Continues until time runs out, no tiles
+            // improve, or all tiles are perfect.
 
-                if sa_budget > 2.0 {
+            // Make selected mutable so we can update it across SA rounds.
+            let mut selected = selected;
+
+            // Track per-tile scores for identifying imperfect tiles.
+            // Initialize from the greedy/DP results.
+            let mut tile_scores: Vec<usize> = (0..n_tiles).map(|ti| {
+                let tile_ants: Vec<Point> = selected.iter()
+                    .filter(|&&(_, t, _)| t == ti)
+                    .map(|&(p, _, _)| p)
+                    .collect();
+                if tile_ants.is_empty() {
+                    return 0;
+                }
+                let local_serviced = compute_serviced_buildings(
+                    &tile_ants, tau, &tile_data[ti].local_buildings,
+                    &tile_data[ti].local_rtree, tile_data[ti].effective_spu,
+                );
+                local_serviced.len()
+            }).collect();
+
+            let mut sa_round = 0u32;
+            if let Some(dl) = global_deadline {
+                // Compute how many sub-problems remain after this one.
+                let total_subproblems = tau_values.len() * k_values.len();
+                let current_subproblem = _tau_idx * k_values.len() + _ki + 1;
+                let remaining_subproblems = total_subproblems.saturating_sub(current_subproblem);
+
+                // This sub-problem's deadline: allocate a fair share of remaining time.
+                // For the last sub-problem, use (almost) all remaining time.
+                // For earlier sub-problems, use 1/(remaining_count+1) of the time.
+                let sub_deadline = if remaining_subproblems == 0 {
+                    dl // last sub-problem: use all remaining time
+                } else {
+                    let now = Instant::now();
+                    let total_remaining = dl.saturating_duration_since(now).as_secs_f64();
+                    let my_share = total_remaining / (remaining_subproblems + 1) as f64;
+                    // Give this sub-problem its share, but at least 10s
+                    let my_budget = my_share.max(10.0).min(total_remaining * 0.5);
+                    now + Duration::from_secs_f64(my_budget)
+                };
+
+                loop {
+                    let remaining_global = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                    let remaining_local = sub_deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                    let remaining = remaining_local.min(remaining_global);
+                    // Stop if insufficient time remains.
+                    // Need at least 5s per SA round to be worthwhile, plus 10s global reserve.
+                    if remaining < 5.0 || remaining_global < 10.0 { break; }
+
                     // Identify tiles that received antennas and are imperfect
                     let imperfect_tiles: Vec<usize> = (0..n_tiles).filter(|&ti| {
-                        tiles_used[ti] > 0
-                            && tile_menus[ti].full_solution.is_some()
+                        tile_allocations[ti] > 0
                             && tile_data[ti].vis_table.is_some()
-                            && {
-                                let sol = tile_menus[ti].full_solution.as_ref().unwrap();
-                                sol.service_score < tile_data[ti].local_buildings.len()
-                            }
+                            && tile_scores[ti] < tile_data[ti].local_buildings.len()
                     }).collect();
 
-                    if !imperfect_tiles.is_empty() {
-                        let per_tile_budget = (sa_budget / imperfect_tiles.len() as f64)
-                            .max(1.0).min(60.0);
-                        info!(
-                            "  Per-tile SA: {} imperfect tiles with antennas, {:.1}s each",
-                            imperfect_tiles.len(), per_tile_budget,
-                        );
+                    if imperfect_tiles.is_empty() {
+                        info!("  All tiles perfect, stopping SA refinement");
+                        break;
+                    }
 
-                        // Run SA on imperfect tiles in parallel, using only the
-                        // antennas allocated to that tile
-                        let sa_improvements: Vec<(usize, Vec<Point>)> = imperfect_tiles.par_iter()
-                            .filter_map(|&ti| {
-                                let td = &tile_data[ti];
-                                let n_alloc = tiles_used[ti];
-                                if n_alloc == 0 { return None; }
+                    // Allocate remaining time across imperfect tiles.
+                    // Use 80% of remaining time this round, keep 20% for future rounds.
+                    let round_budget = remaining * 0.8;
+                    let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
+                        .max(1.0).min(30.0);
 
-                                // Check deadline
-                                if Instant::now() >= dl { return None; }
+                    info!(
+                        "  SA refinement round {}: {} imperfect tiles, {:.1}s/tile, {:.0}s remaining",
+                        sa_round + 1, imperfect_tiles.len(), per_tile_budget, remaining,
+                    );
 
-                                // Build solution with only the allocated antennas
-                                let tile_ants: Vec<Point> = selected.iter()
-                                    .filter(|&&(_, t, _)| t == ti)
-                                    .map(|&(p, _, _)| p)
-                                    .collect();
+                    // Run SA on imperfect tiles in parallel
+                    let sa_improvements: Vec<(usize, Vec<Point>, usize)> = imperfect_tiles.par_iter()
+                        .filter_map(|&ti| {
+                            let td = &tile_data[ti];
+                            if tile_allocations[ti] == 0 { return None; }
 
-                                let local_serviced = compute_serviced_buildings(
-                                    &tile_ants, tau, &td.local_buildings,
-                                    &td.local_rtree, td.effective_spu,
-                                );
-                                let sa_input = optimizer::Solution {
-                                    antennas: tile_ants,
-                                    serviced_buildings: local_serviced.clone(),
-                                    service_score: local_serviced.len(),
-                                };
+                            // Check deadline (respect both sub-problem and global)
+                            let now = Instant::now();
+                            if now >= dl || now >= sub_deadline { return None; }
 
-                                if sa_input.service_score >= td.local_buildings.len() {
-                                    return None; // already perfect with allocated antennas
-                                }
-
-                                let sa_dl = std::cmp::min(
-                                    Instant::now() + Duration::from_secs_f64(per_tile_budget),
-                                    dl,
-                                );
-                                let eff_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
-
-                                let sa_result = simulated_annealing_timed(
-                                    sa_input.clone(),
-                                    tau,
-                                    &td.local_buildings,
-                                    &td.candidates,
-                                    &td.local_rtree,
-                                    sa_dl,
-                                    eff_temp,
-                                    td.vis_table.as_deref(),
-                                    td.effective_spu,
-                                    None,
-                                    0.1,
-                                );
-
-                                if sa_result.service_score > sa_input.service_score {
-                                    Some((ti, sa_result.antennas))
-                                } else {
-                                    None
-                                }
-                            }).collect();
-
-                        // Apply SA improvements: replace antennas for improved tiles
-                        if !sa_improvements.is_empty() {
-                            info!("  SA improved {} tiles", sa_improvements.len());
-                            // Rebuild selected and final_antennas incorporating SA results
-                            // For simplicity, rebuild the full antenna list
-                            let mut improved_antennas: std::collections::HashMap<usize, Vec<Point>> =
-                                std::collections::HashMap::new();
-                            for (ti, ants) in sa_improvements {
-                                improved_antennas.insert(ti, ants);
-                            }
-
-                            // Rebuild final_antennas: for each tile, use SA antennas
-                            // if available, otherwise use the original selection
-                            let mut new_final: Vec<Point> = Vec::with_capacity(k);
-                            // Group selected by tile
-                            for ti in 0..n_tiles {
-                                if let Some(sa_ants) = improved_antennas.get(&ti) {
-                                    new_final.extend(sa_ants.iter().copied());
-                                } else {
-                                    // Keep original antennas for this tile
-                                    for &(p, t, _) in &selected {
-                                        if t == ti {
-                                            new_final.push(p);
-                                        }
-                                    }
-                                }
-                            }
-                            // Truncate to k (SA might not change count, but be safe)
-                            new_final.truncate(k);
-                            // Replace final_antennas
-                            // (we shadow the variable since it was already used for logging)
-                            let final_antennas = new_final;
-
-                            // Recompute selected for the serviced-building computation below
-                            let selected: Vec<(Point, usize, usize)> = {
-                                let mut sel = Vec::with_capacity(k);
-                                for ti in 0..n_tiles {
-                                    if let Some(sa_ants) = improved_antennas.get(&ti) {
-                                        for (ai, &p) in sa_ants.iter().enumerate() {
-                                            sel.push((p, ti, ai));
-                                        }
-                                    } else {
-                                        for &entry in &selected {
-                                            if entry.1 == ti {
-                                                sel.push(entry);
-                                            }
-                                        }
-                                    }
-                                }
-                                sel.truncate(k);
-                                sel
-                            };
-
-                            // Use the SA-improved antennas for serviced building computation
-                            let mut all_serviced_global: Vec<usize> = Vec::new();
-                            for (ti, td) in tile_data.iter().enumerate() {
-                                let tile_ants: Vec<Point> = selected.iter()
-                                    .filter(|&&(_, t, _)| t == ti)
-                                    .map(|&(p, _, _)| p)
-                                    .collect();
-                                if tile_ants.is_empty() { continue; }
-                                let local_serviced = compute_serviced_buildings(
-                                    &tile_ants, tau, &td.local_buildings,
-                                    &td.local_rtree, td.effective_spu,
-                                );
-                                for &local_bid in &local_serviced {
-                                    if let Some(&gid) = td.local_to_global.get(local_bid) {
-                                        all_serviced_global.push(gid);
-                                    }
-                                }
-                            }
-                            all_serviced_global.sort_unstable();
-                            all_serviced_global.dedup();
-                            let serviced = all_serviced_global;
-                            let score = serviced.len();
-
-                            let elapsed = solve_start.elapsed();
-                            info!(
-                                "  Tiled solve τ={tau} k={k}: score={}/{} ({:.1}%) in {:.1}s (with SA)",
-                                score, n, score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
-                            );
-
-                            let serviced_orig: Vec<String> = serviced
-                                .iter()
-                                .map(|&bid| original_ids[bid].clone())
+                            // Build solution with only the allocated antennas for this tile
+                            let tile_ants: Vec<Point> = selected.iter()
+                                .filter(|&&(_, t, _)| t == ti)
+                                .map(|&(p, _, _)| p)
                                 .collect();
 
-                            phase_scores.push((
-                                format!("τ={tau} k={k}"),
-                                score,
-                                score,
-                                elapsed,
-                                Duration::ZERO,
-                            ));
+                            let local_serviced = compute_serviced_buildings(
+                                &tile_ants, tau, &td.local_buildings,
+                                &td.local_rtree, td.effective_spu,
+                            );
+                            let sa_input = optimizer::Solution {
+                                antennas: tile_ants,
+                                serviced_buildings: local_serviced.clone(),
+                                service_score: local_serviced.len(),
+                            };
 
-                            results.push(SubProblemResult {
+                            if sa_input.service_score >= td.local_buildings.len() {
+                                return None; // already perfect with allocated antennas
+                            }
+
+                            let sa_dl = [
+                                now + Duration::from_secs_f64(per_tile_budget),
+                                sub_deadline,
+                                dl,
+                            ].into_iter().min().unwrap();
+                            // Adaptive temperature: higher for high-tau (harder problems),
+                            // lower in later rounds (exploit more)
+                            let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
+                            let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
+
+                            let sa_result = simulated_annealing_timed(
+                                sa_input.clone(),
                                 tau,
-                                k,
-                                antennas: final_antennas,
-                                serviced_building_ids: serviced_orig,
-                            });
+                                &td.local_buildings,
+                                &td.candidates,
+                                &td.local_rtree,
+                                sa_dl,
+                                eff_temp,
+                                td.vis_table.as_deref(),
+                                td.effective_spu,
+                                None,
+                                0.1,
+                            );
 
-                            continue; // skip the non-SA path below
+                            if sa_result.service_score > sa_input.service_score {
+                                Some((ti, sa_result.antennas, sa_result.service_score))
+                            } else {
+                                // Even if score didn't improve, keep the SA result if it
+                                // equals the input (SA may have found different positions
+                                // that enable better future rounds)
+                                None
+                            }
+                        }).collect();
+
+                    if sa_improvements.is_empty() {
+                        info!("  No SA improvements in round {}, stopping", sa_round + 1);
+                        break;
+                    }
+
+                    // Apply SA improvements: update selected antennas for improved tiles
+                    let n_improved = sa_improvements.len();
+                    let mut improved_antennas: std::collections::HashMap<usize, Vec<Point>> =
+                        std::collections::HashMap::new();
+                    for (ti, ants, new_score) in &sa_improvements {
+                        improved_antennas.insert(*ti, ants.clone());
+                        tile_scores[*ti] = *new_score;
+                    }
+
+                    // Rebuild selected with SA-improved antennas
+                    let mut new_selected: Vec<(Point, usize, usize)> = Vec::with_capacity(k);
+                    for ti in 0..n_tiles {
+                        if let Some(sa_ants) = improved_antennas.get(&ti) {
+                            for (ai, &p) in sa_ants.iter().enumerate() {
+                                new_selected.push((p, ti, ai));
+                            }
+                        } else {
+                            for &entry in &selected {
+                                if entry.1 == ti {
+                                    new_selected.push(entry);
+                                }
+                            }
                         }
                     }
+                    new_selected.truncate(k);
+                    selected = new_selected;
+
+                    let total_score: usize = tile_scores.iter().sum();
+                    let elapsed = solve_start.elapsed();
+                    info!(
+                        "  SA round {} done: improved {} tiles, approx total score ~{}/{} ({:.1}%) at {:.1}s",
+                        sa_round + 1, n_improved, total_score, n,
+                        total_score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
+                    );
+
+                    sa_round += 1;
                 }
             }
 
-            // ── Fast approximate serviced-building count ─────────────────────
-            // For each selected antenna, we know its tile and placement round.
-            // The tile's greedy placed antennas incrementally: after placing
-            // antenna[0..=round], certain buildings became serviced. We can
-            // reconstruct the serviced set by replaying the greedy placement
-            // for just the selected antennas from each tile (using the tile's
-            // local vis_table and buildings).
-            //
-            // Simpler approximation: run greedy on each tile with ONLY the
-            // selected antennas from that tile, collecting serviced buildings.
-            // Then union across all tiles. This is fast and slightly optimistic
-            // (missing cross-tile occlusion, same as old code).
+            // ── Compute final serviced buildings ────────────────────────────
+            let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+
             let mut all_serviced_global: Vec<usize> = Vec::new();
             for (ti, td) in tile_data.iter().enumerate() {
-                // Collect the selected antennas that came from this tile
                 let tile_ants: Vec<Point> = selected.iter()
                     .filter(|&&(_, t, _)| t == ti)
                     .map(|&(p, _, _)| p)
@@ -860,12 +846,10 @@ fn solve_tiled(
                     continue;
                 }
 
-                // Compute serviced buildings within this tile
                 let local_serviced = compute_serviced_buildings(
                     &tile_ants, tau, &td.local_buildings, &td.local_rtree, td.effective_spu,
                 );
 
-                // Map local → global building indices
                 for &local_bid in &local_serviced {
                     if let Some(&gid) = td.local_to_global.get(local_bid) {
                         all_serviced_global.push(gid);
@@ -878,9 +862,14 @@ fn solve_tiled(
             let score = serviced.len();
 
             let elapsed = solve_start.elapsed();
+            let sa_label = if sa_round > 0 {
+                format!(" ({} SA rounds)", sa_round)
+            } else {
+                String::new()
+            };
             info!(
-                "  Tiled solve τ={tau} k={k}: score={}/{} ({:.1}%) in {:.1}s",
-                score, n, score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
+                "  Tiled solve τ={tau} k={k}: score={}/{} ({:.1}%) in {:.1}s{}",
+                score, n, score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(), sa_label,
             );
 
             let serviced_orig: Vec<String> = serviced
@@ -890,7 +879,7 @@ fn solve_tiled(
 
             phase_scores.push((
                 format!("τ={tau} k={k}"),
-                score, // greedy score = final score for tiled
+                score,
                 score,
                 elapsed,
                 Duration::ZERO,
