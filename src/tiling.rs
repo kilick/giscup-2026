@@ -251,6 +251,7 @@ pub fn deduplicate_antennas(antennas: &[Point], min_dist: f64) -> Vec<Point> {
 /// `mask[i]` is true if `antennas[i]` should be kept (not a near-duplicate of
 /// an earlier antenna). This preserves the original indexing so callers can
 /// correlate kept antennas with metadata (tile index, placement round, etc.).
+#[allow(dead_code)]
 pub fn deduplicate_mask(antennas: &[Point], min_dist: f64) -> Vec<bool> {
     let min_dist_sq = min_dist * min_dist;
     let mut kept: Vec<Point> = Vec::with_capacity(antennas.len());
