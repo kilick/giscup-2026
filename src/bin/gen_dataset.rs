@@ -56,6 +56,16 @@ struct Args {
     /// Maximum attempts to place each building without overlapping.
     #[arg(long, default_value = "200")]
     max_attempts: usize,
+
+    /// Number of spatial clusters (0 = uniform random, default).
+    /// Buildings cluster around random centers with Gaussian distribution.
+    /// Each cluster has its own dominant orientation (simulating street grids).
+    #[arg(long, default_value = "0")]
+    clusters: usize,
+
+    /// Cluster spread as fraction of area (0.05 = tight, 0.2 = loose).
+    #[arg(long, default_value = "0.1")]
+    cluster_spread: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,8 +178,44 @@ fn main() {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
 
     let size_dist = Uniform::new(args.min_size, args.max_size);
-    let angle_dist = Uniform::new(0.0_f64, PI / 2.0);
     let pos_dist = Uniform::new(0.0_f64, args.area);
+
+    // Generate cluster centers and per-cluster properties
+    let n_clusters = args.clusters;
+    struct ClusterInfo {
+        cx: f64,
+        cy: f64,
+        spread: f64,
+        angle: f64,         // dominant street grid orientation
+        angle_jitter: f64,  // variation around dominant angle (radians)
+        size_scale: f64,    // buildings in dense clusters tend to be smaller
+    }
+
+    let cluster_infos: Vec<ClusterInfo> = if n_clusters > 0 {
+        (0..n_clusters).map(|_| {
+            let spread = args.area * args.cluster_spread * (0.5 + rng.gen::<f64>());
+            let angle = rng.gen::<f64>() * PI / 2.0; // random street grid orientation
+            let angle_jitter = 0.05 + rng.gen::<f64>() * 0.1; // 3-9 degrees variation
+            let size_scale = 0.5 + rng.gen::<f64>() * 1.0; // 0.5x to 1.5x building size
+            ClusterInfo {
+                cx: pos_dist.sample(&mut rng),
+                cy: pos_dist.sample(&mut rng),
+                spread,
+                angle,
+                angle_jitter,
+                size_scale,
+            }
+        }).collect()
+    } else {
+        vec![]
+    };
+
+    if n_clusters > 0 {
+        println!("Clusters: {} centers, spread={:.0}-{:.0}",
+            n_clusters,
+            cluster_infos.iter().map(|c| c.spread).fold(f64::MAX, f64::min),
+            cluster_infos.iter().map(|c| c.spread).fold(f64::MIN, f64::max));
+    }
 
     let mut placed: Vec<Rect> = Vec::new();
     let mut buildings: Vec<BuildingRecord> = Vec::new();
@@ -181,11 +227,27 @@ fn main() {
 
         for _ in 0..args.max_attempts {
             attempts_total += 1;
-            let w = size_dist.sample(&mut rng);
-            let h = size_dist.sample(&mut rng);
-            let angle = if args.rotate { angle_dist.sample(&mut rng) } else { 0.0 };
-            let cx = pos_dist.sample(&mut rng);
-            let cy = pos_dist.sample(&mut rng);
+
+            let (cx, cy, angle, size_scale) = if n_clusters > 0 {
+                // Pick a random cluster (weighted by spread — larger clusters get more buildings)
+                let cluster = &cluster_infos[rng.gen_range(0..n_clusters)];
+                // Sample position from 2D Gaussian around cluster center
+                let dx: f64 = rng.sample::<f64, _>(rand_distr::StandardNormal) * cluster.spread;
+                let dy: f64 = rng.sample::<f64, _>(rand_distr::StandardNormal) * cluster.spread;
+                let cx = (cluster.cx + dx).clamp(0.0, args.area);
+                let cy = (cluster.cy + dy).clamp(0.0, args.area);
+                // Orientation: cluster's dominant angle + small jitter
+                let angle = cluster.angle
+                    + rng.sample::<f64, _>(rand_distr::StandardNormal) * cluster.angle_jitter;
+                (cx, cy, angle, cluster.size_scale)
+            } else {
+                // Uniform random
+                let angle = if args.rotate { rng.gen::<f64>() * PI / 2.0 } else { 0.0 };
+                (pos_dist.sample(&mut rng), pos_dist.sample(&mut rng), angle, 1.0)
+            };
+
+            let w = size_dist.sample(&mut rng) * size_scale;
+            let h = size_dist.sample(&mut rng) * size_scale;
 
             let rect = Rect::new(cx, cy, w, h, angle);
 
