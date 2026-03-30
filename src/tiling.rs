@@ -167,6 +167,7 @@ pub fn build_tiles(
 ///
 /// If the sum exceeds k (due to rounding up), the largest tiles are decremented.
 /// If the sum is less than k, the largest tiles get the extras.
+#[allow(dead_code)]
 pub fn allocate_k(tiles: &[Tile], k: usize, n_total: usize) -> Vec<usize> {
     if tiles.is_empty() {
         return Vec::new();
@@ -226,6 +227,7 @@ pub fn allocate_k(tiles: &[Tile], k: usize, n_total: usize) -> Vec<usize> {
 ///
 /// Since tiles overlap, nearby antennas from adjacent tiles may cover similar
 /// areas. We keep the first occurrence and drop near-duplicates.
+#[allow(dead_code)]
 pub fn deduplicate_antennas(antennas: &[Point], min_dist: f64) -> Vec<Point> {
     let min_dist_sq = min_dist * min_dist;
     let mut result: Vec<Point> = Vec::with_capacity(antennas.len());
@@ -242,6 +244,31 @@ pub fn deduplicate_antennas(antennas: &[Point], min_dist: f64) -> Vec<Point> {
     }
 
     result
+}
+
+/// Like `deduplicate_antennas` but returns a boolean mask instead of filtered points.
+///
+/// `mask[i]` is true if `antennas[i]` should be kept (not a near-duplicate of
+/// an earlier antenna). This preserves the original indexing so callers can
+/// correlate kept antennas with metadata (tile index, placement round, etc.).
+pub fn deduplicate_mask(antennas: &[Point], min_dist: f64) -> Vec<bool> {
+    let min_dist_sq = min_dist * min_dist;
+    let mut kept: Vec<Point> = Vec::with_capacity(antennas.len());
+    let mut mask = vec![false; antennas.len()];
+
+    for (i, &ant) in antennas.iter().enumerate() {
+        let is_dup = kept.iter().any(|&existing| {
+            let dx = ant.x - existing.x;
+            let dy = ant.y - existing.y;
+            dx * dx + dy * dy < min_dist_sq
+        });
+        if !is_dup {
+            kept.push(ant);
+            mask[i] = true;
+        }
+    }
+
+    mask
 }
 
 /// Get building indices within the extended bounds of a tile (for occluder set).

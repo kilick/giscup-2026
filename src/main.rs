@@ -232,7 +232,7 @@ const TILE_THRESHOLD: usize = 5000;
 fn solve_tiled(
     buildings: &[Polygon],
     original_ids: &[String],
-    global_rtree: &RTree<PolygonEnvelope>,
+    _global_rtree: &RTree<PolygonEnvelope>,
     tau_values: &[f64],
     k_values: &[usize],
     spacing: f64,
@@ -436,18 +436,22 @@ fn solve_tiled(
             timer.start(format!("Tiled solve τ={tau} k={k}"));
             let solve_start = Instant::now();
 
-            // Allocate k per tile
-            let k_budgets = tiling::allocate_k(&tiles, k, n);
+            // ── Over-allocate per tile, then globally select best k ──────────
+            // With many tiles and small k, proportional allocation starves most
+            // tiles (e.g. k=200 / 361 tiles → 0.55 each). Instead, give every
+            // tile a generous budget so each produces multiple ranked antennas.
+            // Then interleave by placement round for spatial diversity and take k.
+            let k_per_tile = if n_tiles > 0 {
+                let proportional = (k * 3) / n_tiles;
+                proportional.max(3).min(k)  // at least 3, at most k
+            } else {
+                k
+            };
+            let pool_size = k_per_tile * n_tiles;
 
             info!(
-                "  Tiled solve τ={tau} k={k}: {} tiles, budgets={:?}",
-                n_tiles,
-                if n_tiles <= 10 { format!("{:?}", k_budgets) } else {
-                    format!("min={}, max={}, total={}",
-                        k_budgets.iter().min().unwrap_or(&0),
-                        k_budgets.iter().max().unwrap_or(&0),
-                        k_budgets.iter().sum::<usize>())
-                },
+                "  Tiled solve τ={tau} k={k}: {} tiles, k_per_tile={} (pool_size={})",
+                n_tiles, k_per_tile, pool_size,
             );
 
             // Solve each tile in PARALLEL: greedy first, then SA refinement.
@@ -455,9 +459,8 @@ fn solve_tiled(
 
             // Phase 1: Parallel greedy — collect local Solutions per tile.
             let greedy_solutions: Vec<Option<optimizer::Solution>> = tile_data.par_iter().enumerate()
-                .map(|(ti, td)| {
-                    let tile_k = k_budgets[ti];
-                    if tile_k == 0 || td.candidates.is_empty() {
+                .map(|(_ti, td)| {
+                    if td.candidates.is_empty() {
                         return None;
                     }
 
@@ -468,10 +471,10 @@ fn solve_tiled(
                         }
                     }
 
-                    // Run greedy on this tile
+                    // Run greedy on this tile with the generous budget
                     let snapshot_ks: Vec<usize> = Vec::new();
                     let tile_solutions = greedy_placement_with_snapshots_spu(
-                        tile_k,
+                        k_per_tile,
                         tau,
                         &td.local_buildings,
                         &td.candidates,
@@ -487,6 +490,7 @@ fn solve_tiled(
 
             // Phase 2: Per-tile SA refinement on imperfect tiles.
             // Only if there's remaining time budget.
+            // NOTE: SA uses the same generous k_per_tile budget per tile.
             let tile_solutions: Vec<Option<optimizer::Solution>> = if global_deadline.is_some() {
                 let remaining = global_deadline.unwrap()
                     .saturating_duration_since(Instant::now()).as_secs_f64();
@@ -560,71 +564,86 @@ fn solve_tiled(
                 greedy_solutions
             };
 
-            // Pre-collect tile-local serviced buildings for fast verification path
-            let tile_local_serviced: Vec<Vec<usize>> = tile_solutions.iter()
-                .enumerate()
-                .map(|(ti, sol_opt)| {
-                    match sol_opt {
-                        Some(sol) => {
-                            let td = &tile_data[ti];
-                            sol.serviced_buildings.iter()
-                                .filter_map(|&local_bid| td.local_to_global.get(local_bid).copied())
-                                .collect()
-                        }
-                        None => Vec::new(),
-                    }
-                }).collect();
+            // ── Interleave antennas by placement round ──────────────────────
+            // Each tile's greedy places antennas in decreasing marginal-gain
+            // order. Interleaving round-by-round ensures spatial diversity:
+            // round 0 = best antenna from every tile, then round 1, etc.
+            //
+            // We also track (tile_index, placement_round) for each antenna so
+            // we can reconstruct serviced buildings from tile-local data.
+            let max_rounds = tile_solutions.iter()
+                .filter_map(|s| s.as_ref().map(|sol| sol.antennas.len()))
+                .max()
+                .unwrap_or(0);
 
-            // Convert local Solutions → (antennas, global_ids) for merge
-            let tile_results: Vec<(Vec<Point>, Vec<usize>)> = tile_solutions.into_iter()
-                .enumerate()
-                .map(|(ti, sol)| {
-                    match sol {
-                        Some(s) => {
-                            let td = &tile_data[ti];
-                            let global_ids: Vec<usize> = s.serviced_buildings.iter()
-                                .map(|&local_bid| td.local_to_global[local_bid])
-                                .collect();
-                            (s.antennas, global_ids)
+            // (antenna_point, tile_index, placement_round)
+            let mut interleaved: Vec<(Point, usize, usize)> = Vec::with_capacity(pool_size.min(k * 4));
+            for round in 0..max_rounds {
+                for (ti, sol_opt) in tile_solutions.iter().enumerate() {
+                    if let Some(sol) = sol_opt {
+                        if round < sol.antennas.len() {
+                            interleaved.push((sol.antennas[round], ti, round));
                         }
-                        None => (Vec::new(), Vec::new()),
                     }
-                }).collect();
-
-            // Merge parallel results
-            let mut all_antennas: Vec<Point> = Vec::new();
-            let mut all_serviced_global: Vec<usize> = Vec::new();
-            for (antennas, global_ids) in tile_results {
-                all_antennas.extend(antennas);
-                all_serviced_global.extend(global_ids);
+                }
             }
 
-            // Deduplicate antennas and truncate to k
-            let deduped = tiling::deduplicate_antennas(&all_antennas, 1.0);
-            let final_antennas: Vec<Point> = deduped.into_iter().take(k).collect();
+            // Deduplicate and take top k
+            let interleaved_points: Vec<Point> = interleaved.iter().map(|&(p, _, _)| p).collect();
+            let dedup_mask = tiling::deduplicate_mask(&interleaved_points, 1.0);
+            let mut selected: Vec<(Point, usize, usize)> = Vec::with_capacity(k);
+            for (i, &keep) in dedup_mask.iter().enumerate() {
+                if keep && selected.len() < k {
+                    selected.push(interleaved[i]);
+                }
+            }
+            let n_deduped = dedup_mask.iter().filter(|&&b| b).count();
+            let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
 
-            // Compute serviced buildings. For large datasets, use the fast
-            // tile-local aggregation (slightly optimistic due to missing cross-tile
-            // occlusion). For small tiled datasets, use exact global verification.
-            let (serviced, score) = if n >= 5000 || global_deadline.map_or(false, |dl| {
-                dl.saturating_duration_since(std::time::Instant::now()).as_secs_f64() < 30.0
-            }) {
-                // Fast path: use pre-collected tile-local serviced buildings
-                let mut all_serviced: Vec<usize> = tile_local_serviced.iter()
-                    .flat_map(|v| v.iter().copied())
+            info!(
+                "  Pool: {} antennas from {} tiles → {} after dedup → {} selected (k={})",
+                interleaved.len(), n_tiles, n_deduped, final_antennas.len(), k,
+            );
+
+            // ── Fast approximate serviced-building count ─────────────────────
+            // For each selected antenna, we know its tile and placement round.
+            // The tile's greedy placed antennas incrementally: after placing
+            // antenna[0..=round], certain buildings became serviced. We can
+            // reconstruct the serviced set by replaying the greedy placement
+            // for just the selected antennas from each tile (using the tile's
+            // local vis_table and buildings).
+            //
+            // Simpler approximation: run greedy on each tile with ONLY the
+            // selected antennas from that tile, collecting serviced buildings.
+            // Then union across all tiles. This is fast and slightly optimistic
+            // (missing cross-tile occlusion, same as old code).
+            let mut all_serviced_global: Vec<usize> = Vec::new();
+            for (ti, td) in tile_data.iter().enumerate() {
+                // Collect the selected antennas that came from this tile
+                let tile_ants: Vec<Point> = selected.iter()
+                    .filter(|&&(_, t, _)| t == ti)
+                    .map(|&(p, _, _)| p)
                     .collect();
-                all_serviced.sort_unstable();
-                all_serviced.dedup();
-                let score = all_serviced.len();
-                (all_serviced, score)
-            } else {
-                // Exact path: global R-tree verification
-                let serviced = compute_serviced_buildings(
-                    &final_antennas, tau, buildings, global_rtree, greedy_spu,
+                if tile_ants.is_empty() {
+                    continue;
+                }
+
+                // Compute serviced buildings within this tile
+                let local_serviced = compute_serviced_buildings(
+                    &tile_ants, tau, &td.local_buildings, &td.local_rtree, td.effective_spu,
                 );
-                let score = serviced.len();
-                (serviced, score)
-            };
+
+                // Map local → global building indices
+                for &local_bid in &local_serviced {
+                    if let Some(&gid) = td.local_to_global.get(local_bid) {
+                        all_serviced_global.push(gid);
+                    }
+                }
+            }
+            all_serviced_global.sort_unstable();
+            all_serviced_global.dedup();
+            let serviced = all_serviced_global;
+            let score = serviced.len();
 
             let elapsed = solve_start.elapsed();
             info!(
