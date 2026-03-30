@@ -232,7 +232,7 @@ const TILE_THRESHOLD: usize = 5000;
 fn solve_tiled(
     buildings: &[Polygon],
     original_ids: &[String],
-    _rtree: &RTree<PolygonEnvelope>,
+    global_rtree: &RTree<PolygonEnvelope>,
     tau_values: &[f64],
     k_values: &[usize],
     spacing: f64,
@@ -588,26 +588,16 @@ fn solve_tiled(
             let deduped = tiling::deduplicate_antennas(&all_antennas, 1.0);
             let final_antennas: Vec<Point> = deduped.into_iter().take(k).collect();
 
-            // Compute global serviced buildings in PARALLEL: evaluate each tile's
-            // buildings against ALL placed antennas. This captures cross-tile
-            // coverage (an antenna in tile A can service buildings in tile B).
-            let per_tile_serviced: Vec<Vec<usize>> = tile_data.par_iter().map(|td| {
-                let tile_serviced = compute_serviced_buildings(
-                    &final_antennas,
-                    tau,
-                    &td.local_buildings,
-                    &td.local_rtree,
-                    td.effective_spu,
-                );
-                tile_serviced.into_iter()
-                    .map(|local_bid| td.local_to_global[local_bid])
-                    .collect()
-            }).collect();
-            let mut all_serviced_scored: Vec<usize> = per_tile_serviced.into_iter().flatten().collect();
-            all_serviced_scored.sort_unstable();
-            all_serviced_scored.dedup();
-            let score = all_serviced_scored.len();
-            let serviced = all_serviced_scored;
+            // Compute global serviced buildings using the GLOBAL R-tree and
+            // GLOBAL buildings array for correct cross-tile occlusion.
+            let serviced = compute_serviced_buildings(
+                &final_antennas,
+                tau,
+                buildings,
+                global_rtree,
+                greedy_spu,
+            );
+            let score = serviced.len();
 
             let elapsed = solve_start.elapsed();
             info!(

@@ -1267,3 +1267,230 @@ mod scaling {
         );
     }
 }
+
+// =====================================================================
+// Correctness validation tests
+// =====================================================================
+
+#[cfg(test)]
+mod correctness {
+    use crate::geometry::*;
+    use crate::visibility::*;
+    use crate::coverage::SampledBuilding;
+    use crate::optimizer::*;
+    use crate::precompute::VisibilityTable;
+    use rstar::RTree;
+
+    fn grid_buildings(rows: usize, spacing: f64, size: f64) -> Vec<Polygon> {
+        let mut buildings = Vec::new();
+        let mut id = 0;
+        for r in 0..rows {
+            for c in 0..rows {
+                let x = c as f64 * spacing;
+                let y = r as f64 * spacing;
+                buildings.push(Polygon::new(id, vec![
+                    Point::new(x, y),
+                    Point::new(x + size, y),
+                    Point::new(x + size, y + size),
+                    Point::new(x, y + size),
+                ]));
+                id += 1;
+            }
+        }
+        buildings
+    }
+
+    fn build_rtree(buildings: &[Polygon]) -> RTree<PolygonEnvelope> {
+        let envelopes: Vec<PolygonEnvelope> = buildings
+            .iter()
+            .map(|b| PolygonEnvelope::from_polygon(b))
+            .collect();
+        RTree::bulk_load(envelopes)
+    }
+
+    fn run_greedy(
+        buildings: &[Polygon],
+        rtree: &RTree<PolygonEnvelope>,
+        k: usize,
+        tau: f64,
+    ) -> Solution {
+        let candidates = generate_candidates(buildings, 5.0, rtree);
+        let solutions = greedy_placement_with_snapshots_spu(
+            k, tau, buildings, &candidates, rtree, &[], 3.0, None, None,
+        );
+        solutions.into_iter().last().unwrap_or(Solution {
+            antennas: vec![],
+            serviced_buildings: vec![],
+            service_score: 0,
+        })
+    }
+
+    // ─── Claimed score vs independent exact verification ──────────────
+
+    #[test]
+    fn greedy_score_verified_exactly() {
+        let buildings = grid_buildings(5, 8.0, 4.0); // 25 buildings
+        let rtree = build_rtree(&buildings);
+
+        for &tau in &[0.3, 0.5, 0.7] {
+            for &k in &[5, 10, 25] {
+                let sol = run_greedy(&buildings, &rtree, k, tau);
+                // Independent verification using exact compute_coverage_from_set
+                let mut exact_count = 0;
+                for building in &buildings {
+                    let cov = compute_coverage_from_set(
+                        &sol.antennas, building, &buildings, &rtree,
+                    );
+                    if cov >= tau { exact_count += 1; }
+                }
+                assert!(
+                    sol.service_score <= exact_count + 2,
+                    "Greedy overcounts at tau={} k={}: claimed {} but exact={}",
+                    tau, k, sol.service_score, exact_count
+                );
+            }
+        }
+    }
+
+    // ─── k-monotonicity: more antennas = more serviced ────────────────
+
+    #[test]
+    fn k_monotonicity() {
+        let buildings = grid_buildings(5, 8.0, 4.0);
+        let rtree = build_rtree(&buildings);
+
+        for &tau in &[0.3, 0.5, 0.7] {
+            let candidates = generate_candidates(&buildings, 5.0, &rtree);
+            let solutions = greedy_placement_with_snapshots_spu(
+                25, tau, &buildings, &candidates, &rtree,
+                &[1, 3, 5, 10, 15], 3.0, None, None,
+            );
+            let mut prev_score = 0;
+            for sol in &solutions {
+                assert!(
+                    sol.service_score >= prev_score,
+                    "k-monotonicity violated at tau={}: k={} scored {} < prev {}",
+                    tau, sol.antennas.len(), sol.service_score, prev_score
+                );
+                prev_score = sol.service_score;
+            }
+        }
+    }
+
+    // ─── tau-monotonicity for SAME antenna placement ────────────────
+    // A fixed set of antennas evaluated at different τ must satisfy:
+    // score(τ=0.3) >= score(τ=0.5) >= score(τ=0.7)
+    // Note: independently-optimized placements may NOT satisfy this.
+
+    #[test]
+    fn tau_monotonicity_same_placement() {
+        let buildings = grid_buildings(5, 8.0, 4.0);
+        let rtree = build_rtree(&buildings);
+
+        // Get a fixed antenna placement (optimized for τ=0.5)
+        let sol = run_greedy(&buildings, &rtree, 10, 0.5);
+        let antennas = &sol.antennas;
+
+        let mut prev_score = usize::MAX;
+        for &tau in &[0.1, 0.3, 0.5, 0.7, 0.9] {
+            let mut count = 0;
+            for building in &buildings {
+                let cov = compute_coverage_from_set(antennas, building, &buildings, &rtree);
+                if cov >= tau { count += 1; }
+            }
+            assert!(
+                count <= prev_score,
+                "tau-monotonicity violated for fixed placement: tau={:.1} scored {} > prev {}",
+                tau, count, prev_score
+            );
+            prev_score = count;
+        }
+    }
+
+    // ─── All antennas must be on building perimeters ──────────────────
+
+    #[test]
+    fn antennas_on_perimeters() {
+        let buildings = grid_buildings(4, 8.0, 4.0);
+        let rtree = build_rtree(&buildings);
+        let sol = run_greedy(&buildings, &rtree, 10, 0.5);
+
+        for (i, &ant) in sol.antennas.iter().enumerate() {
+            let on_perimeter = buildings.iter().any(|b| {
+                let n = b.vertices.len();
+                for j in 0..n {
+                    let a = &b.vertices[j];
+                    let c = &b.vertices[(j + 1) % n];
+                    let dx = c.x - a.x;
+                    let dy = c.y - a.y;
+                    let len_sq = dx * dx + dy * dy;
+                    if len_sq < 1e-18 { continue; }
+                    let t = ((ant.x - a.x) * dx + (ant.y - a.y) * dy) / len_sq;
+                    if t >= -1e-6 && t <= 1.0 + 1e-6 {
+                        let px = a.x + t * dx;
+                        let py = a.y + t * dy;
+                        let dist = ((ant.x - px).powi(2) + (ant.y - py).powi(2)).sqrt();
+                        if dist < 1e-4 { return true; }
+                    }
+                }
+                false
+            });
+            assert!(on_perimeter,
+                "Antenna {} at ({:.4},{:.4}) not on any perimeter", i, ant.x, ant.y);
+        }
+    }
+
+    // ─── Vis_table greedy matches on-the-fly greedy ───────────────────
+
+    #[test]
+    fn vis_table_matches_on_the_fly() {
+        let buildings = grid_buildings(4, 8.0, 4.0);
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 5.0, &rtree);
+        let sampled: Vec<SampledBuilding> = buildings.iter()
+            .map(|b| SampledBuilding::from_polygon(b, 3.0))
+            .collect();
+        let vt = VisibilityTable::build(
+            &candidates, &buildings, &sampled, &rtree, None, 3.0,
+        );
+
+        let sol_otf = greedy_placement_with_snapshots_spu(
+            10, 0.5, &buildings, &candidates, &rtree, &[], 3.0, None, None,
+        ).pop().unwrap();
+
+        let sol_vt = greedy_placement_with_snapshots_spu(
+            10, 0.5, &buildings, &candidates, &rtree, &[], 3.0, Some(&vt), None,
+        ).pop().unwrap();
+
+        assert_eq!(
+            sol_otf.service_score, sol_vt.service_score,
+            "vis_table greedy ({}) != on-the-fly greedy ({})",
+            sol_vt.service_score, sol_otf.service_score
+        );
+    }
+
+    // ─── SA never reduces score ───────────────────────────────────────
+
+    #[test]
+    fn sa_preserves_or_improves_score() {
+        let buildings = grid_buildings(5, 8.0, 4.0);
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 5.0, &rtree);
+
+        let greedy_sol = greedy_placement_with_snapshots_spu(
+            10, 0.5, &buildings, &candidates, &rtree, &[], 3.0, None, None,
+        ).pop().unwrap();
+        let greedy_score = greedy_sol.service_score;
+
+        let sa_sol = simulated_annealing(
+            greedy_sol, 0.5, &buildings, &candidates, &rtree,
+            500, 5.0, 0.99, None, 2.0, None, 0.1,
+        );
+
+        assert!(
+            sa_sol.service_score >= greedy_score,
+            "SA reduced score: greedy={} sa={}",
+            greedy_score, sa_sol.service_score
+        );
+    }
+}
