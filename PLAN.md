@@ -44,6 +44,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Clustered dataset generator — `--clusters N` with per-cluster street orientation
 - [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
 - [x] Late Acceptance Hill Climbing — `--lahc 5000`, +1.4% and more consistent than SA
+- [x] Deterministic `--seed N` mode — ChaCha8Rng throughout GRASP, SA, and parallel workers for reproducible runs
 - [x] 92 tests passing
 
 ## Current Performance (March 31, 2026)

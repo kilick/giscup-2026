@@ -1485,6 +1485,7 @@ mod correctness {
         let sa_sol = simulated_annealing(
             greedy_sol, 0.5, &buildings, &candidates, &rtree,
             500, 5.0, 0.99, None, 2.0, None, 0.1,
+            &mut rand::thread_rng(),
         );
 
         assert!(

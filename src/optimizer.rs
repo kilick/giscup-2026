@@ -956,12 +956,11 @@ pub fn simulated_annealing(
     samples_per_unit: f64,
     viz: Option<&VizSender>,
     levy_scale_frac: f64,
+    mut rng: &mut impl Rng,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
     }
-
-    let mut rng = thread_rng();
     let n_buildings = buildings.len();
 
     // --- Build sampled buildings (must match vis_table SPU for consistency) ---
@@ -3490,6 +3489,7 @@ mod tests {
             2.0,   // samples_per_unit (default for tests)
             None,  // no live viz
             0.1,   // levy_scale_frac
+            &mut thread_rng(),
         );
 
         assert!(

@@ -33,7 +33,8 @@ use crate::live_viz::VizSender;
 use crate::optimizer::{
     generate_candidates, grasp_construction, backtracking_refinement,
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
-    simulated_annealing_timed, perturb_solution, extract_subset,
+    simulated_annealing_timed, simulated_annealing_timed_seeded,
+    perturb_solution, extract_subset,
     iterated_greedy, memetic_search, extend_solution, Candidate,
     compute_serviced_buildings,
 };
@@ -46,6 +47,7 @@ use crate::tiling::TileConfig;
 use crate::visibility::compute_coverage_from_set;
 use clap::Parser;
 use log::info;
+use rand::SeedableRng;
 use rayon::prelude::*;
 use rstar::RTree;
 use std::fs;
@@ -181,6 +183,12 @@ struct Args {
     /// LAHC accepts moves if new_score >= score_from_L_steps_ago.
     #[arg(long, default_value = "0")]
     lahc: usize,
+
+    /// Seed for deterministic runs. When set, all randomized operations
+    /// (GRASP, SA, restarts) use ChaCha8Rng seeded from this value,
+    /// making results fully reproducible across runs.
+    #[arg(long)]
+    seed: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,7 +1997,12 @@ fn main() {
                 timer.start(format!("GRASP τ={tau} k={k}"));
                 let grasp_start = Instant::now();
                 let n_starts = if k <= 10 { 20 } else { 10 };
-                let mut rng = rand::thread_rng();
+                let mut rng: Box<dyn rand::RngCore> = if let Some(seed) = args.seed {
+                    // Deterministic: derive sub-seed from flat_idx to vary across sub-problems
+                    Box::new(rand_chacha::ChaCha8Rng::seed_from_u64(seed.wrapping_add(flat_idx as u64 * 1000)))
+                } else {
+                    Box::new(rand::thread_rng())
+                };
                 let mut best = solution.clone();
 
                 info!("  GRASP: {n_starts} starts for τ={tau}, k={k}");
@@ -2111,6 +2124,13 @@ fn main() {
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_ref().unwrap(), effective_spu,
                         )
+                    } else if let Some(seed) = args.seed {
+                        let sa_seed = seed.wrapping_add(flat_idx as u64 * 7919);
+                        simulated_annealing_timed_seeded(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
+                            args.levy_scale, sa_seed,
+                        )
                     } else {
                         simulated_annealing_timed(
                             solution, tau, &buildings, &candidates, &rtree,
@@ -2120,21 +2140,42 @@ fn main() {
                     }
                 }
                 #[cfg(not(feature = "cuda"))]
-                simulated_annealing_timed(
-                    solution, tau, &buildings, &candidates, &rtree,
-                    sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                    viz_sender.as_ref(), args.levy_scale, args.lahc,
-                )
+                if let Some(seed) = args.seed {
+                    let sa_seed = seed.wrapping_add(flat_idx as u64 * 7919);
+                    simulated_annealing_timed_seeded(
+                        solution, tau, &buildings, &candidates, &rtree,
+                        sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
+                        args.levy_scale, sa_seed,
+                    )
+                } else {
+                    simulated_annealing_timed(
+                        solution, tau, &buildings, &candidates, &rtree,
+                        sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
+                        viz_sender.as_ref(), args.levy_scale, args.lahc,
+                    )
+                }
             } else {
                 // Fixed-iteration SA (legacy mode)
                 let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
                 let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
                 info!("  SA τ={tau} k={k} (iters={eff_iters}, temp={eff_temp:.1})");
-                simulated_annealing(
-                    solution, tau, &buildings, &candidates, &rtree,
-                    eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
-                    effective_spu, viz_sender.as_ref(), args.levy_scale,
-                )
+                if let Some(seed) = args.seed {
+                    let sa_seed = seed.wrapping_add(flat_idx as u64 * 7919);
+                    let mut sa_rng = rand_chacha::ChaCha8Rng::seed_from_u64(sa_seed);
+                    simulated_annealing(
+                        solution, tau, &buildings, &candidates, &rtree,
+                        eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
+                        effective_spu, viz_sender.as_ref(), args.levy_scale,
+                        &mut sa_rng,
+                    )
+                } else {
+                    simulated_annealing(
+                        solution, tau, &buildings, &candidates, &rtree,
+                        eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
+                        effective_spu, viz_sender.as_ref(), args.levy_scale,
+                        &mut rand::thread_rng(),
+                    )
+                }
             };
 
             let sa_elapsed = sa_start.elapsed();
@@ -2478,6 +2519,7 @@ fn main() {
             let output_path = Arc::new(args.output.clone());
 
             let mut handles = Vec::new();
+            let cli_seed = args.seed;
             for worker_id in 0..n_workers {
                 let sched = Arc::clone(&sched);
                 let bldgs = Arc::clone(&buildings_arc);
@@ -2491,7 +2533,19 @@ fn main() {
                 let output = Arc::clone(&output_path);
 
                 handles.push(std::thread::spawn(move || {
-                    let mut rng = rand::thread_rng();
+                    // For deterministic mode, use ChaCha8Rng per worker.
+                    // ChaCha8Rng is Send-safe; thread_rng is not, but is created inside thread.
+                    let mut seeded_rng_opt = cli_seed.map(|seed|
+                        rand_chacha::ChaCha8Rng::seed_from_u64(
+                            seed.wrapping_add(worker_id as u64 * 100_003)
+                        )
+                    );
+                    let mut thread_rng_val = rand::thread_rng();
+                    // Both ChaCha8Rng and ThreadRng implement Rng; pick one mutably.
+                    let mut rng: &mut dyn rand::RngCore = match seeded_rng_opt {
+                        Some(ref mut r) => r,
+                        None => &mut thread_rng_val,
+                    };
                     let mut phases_run = 0u32;
 
                     loop {
@@ -2532,20 +2586,23 @@ fn main() {
                         }
 
                         let eff_temp = if tau >= 0.6 { sa_temp * 2.0 } else { sa_temp };
-                        let result = simulated_annealing_timed(
-                            start_solution,
-                            tau,
-                            &bldgs,
-                            &cands,
-                            &rt,
-                            phase_deadline,
-                            eff_temp,
-                            vt.as_deref(),
-                            greedy_spu,
-                            None, // live-viz not supported in parallel workers
-                            levy_scale,
-                            lahc,
-                        );
+                        let result = if let Some(seed) = cli_seed {
+                            // Deterministic: derive unique seed from worker+phase
+                            let phase_seed = seed
+                                .wrapping_add(worker_id as u64 * 100_003)
+                                .wrapping_add(phases_run as u64 * 31);
+                            simulated_annealing_timed_seeded(
+                                start_solution, tau, &bldgs, &cands, &rt,
+                                phase_deadline, eff_temp, vt.as_deref(), greedy_spu,
+                                levy_scale, phase_seed,
+                            )
+                        } else {
+                            simulated_annealing_timed(
+                                start_solution, tau, &bldgs, &cands, &rt,
+                                phase_deadline, eff_temp, vt.as_deref(), greedy_spu,
+                                None, levy_scale, lahc,
+                            )
+                        };
 
                         let improved = sched.report(idx, result.clone());
                         phases_run += 1;
