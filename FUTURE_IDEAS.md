@@ -1,12 +1,15 @@
 # Future Ideas & Potential Improvements
 
-## Priority 1: Competition-Critical (before Aug 15)
+## Completed (March 25-31, 2026)
 
-### Per-tile SA refinement
-Currently tiles only run greedy — no SA refinement per tile. Adding short SA per tile
-(using the tile's vis_table) would improve τ=0.7 scores on large datasets. The
-infrastructure is all there — just need to call simulated_annealing_timed per tile
-after greedy, with a time budget proportional to the tile's unserviced building count.
+- ~~Per-tile SA refinement~~ — DONE: iterative SA loop on imperfect tiles, parallel via Rayon
+- ~~Smarter antenna budget allocation~~ — DONE: knapsack DP distributes k optimally across tiles
+- ~~Adaptive parallel search~~ — DONE: `--adaptive` flag, evolutionary parameter tuning (+1.6%)
+- ~~GPU per-tile precompute~~ — DONE: `GpuVisibilityEngine` with init-once pattern, 2.5-2.8x speedup
+- ~~Correctness test suite~~ — DONE: 6 validation tests (exact verification, monotonicity, etc.)
+- ~~Clustered dataset generator~~ — DONE: `--clusters N` with per-cluster street orientation
+
+## Priority 1: Competition-Critical (before Aug 15)
 
 ### Cross-tile boundary optimization
 Buildings near tile boundaries get suboptimal antenna placement because each tile
@@ -28,8 +31,8 @@ On Aug 15, we get the actual dataset + τ/k values. Add a "profiling first pass"
 4. Allocates time budget across sub-problems based on difficulty
 5. Adjusts SA iterations based on remaining time
 
-### Sample dataset integration (March 31)
-The sample dataset drops in 2 days. As soon as it's available:
+### Sample dataset integration (March 31 — TODAY)
+The sample dataset drops today. As soon as it's available:
 - Parse it, check building count and density
 - Run full 9-sub-problem sweep
 - Calibrate tile sizes and SPU for the actual data characteristics
@@ -55,13 +58,33 @@ Sometimes greedy claims a building is serviced but verification disagrees (1-2 b
 loss). Fix: increase SPU near the τ threshold, or add a small margin (require coverage
 ≥ τ + 0.01 to count as serviced during greedy).
 
-### Smarter antenna budget allocation across tiles
-Currently proportional to building count. Better: allocate more antennas to tiles with
-harder-to-cover buildings (dense, high occlusion). Could do a two-pass approach:
-1. First pass: give each tile proportional budget, run greedy
-2. Second pass: identify tiles with lowest coverage, reallocate from tiles at 100%
+### Late Acceptance Hill Climbing (LAHC)
+Replace SA's temperature-based acceptance with: accept if new score > score L steps ago.
+No temperature to tune, automatically adapts exploration/exploitation. Typically
+outperforms SA on combinatorial problems. Simple circular buffer implementation.
+
+### Adaptive perturbation ILS
+Start with small perturbations (move 1 antenna), escalate if stuck (move 2, 3, 4),
+reset after improvement. Addresses the "stuck in local optimum" problem directly.
 
 ## Priority 3: GPU Acceleration
+
+### GPU per-tile SA evaluation (NEXT)
+Currently per-tile SA runs on CPU. Move the SA delta evaluation to GPU:
+- Each SA iteration: GPU kernel computes delta across all buildings in parallel
+- Vis_table already on GPU from precompute — reuse the data
+- ~300 buildings × ~60 samples = 18K lookups per iteration → GPU trivially fast
+- Expected: 5-10x speedup on per-tile SA, enabling more iterations per time budget
+
+### Parallel GPU tile streaming
+Overlap tile processing using CUDA streams:
+- While tile N's kernel runs, tile N+1's data uploads, tile N-1's results download
+- Hides memory transfer latency
+- Expected: ~2x throughput over current sequential tile processing
+
+### GPU global quality evaluation
+After per-tile greedy, use GPU to evaluate global quality of different DP allocations.
+Currently tile-local scores; GPU could compute cross-tile interactions.
 
 ### GPU greedy with two-level parallelism
 Current GPU greedy kernel launches one thread per candidate — each thread loops over all
@@ -69,22 +92,11 @@ buildings (too slow for 100K). Redesign: one thread-block per candidate, threads
 the block cooperatively evaluate different buildings, then reduce to get the candidate's
 total gain. This would make GPU greedy viable for 100K+.
 
-### GPU SA move evaluation
-Keep SA state on GPU (visible_count, coverage arrays). Each iteration:
-1. CPU picks move (sa_pick_move)
-2. GPU computes delta (one kernel launch per iteration)
-3. CPU accepts/rejects
-4. If accepted: GPU updates state
-Best for n ≥ 10K where per-iteration work amortizes launch overhead.
-
-### GPU per-tile precompute
-Run all tile precomputes on GPU in parallel. Each tile is small (~300 buildings) so
-each fits easily in VRAM. Could process 16+ tiles per GPU batch.
-
-### RTX ray-tracing cores
-The visibility check is essentially "does this ray hit any building?" — exactly what
-RT cores are designed for. OptiX could potentially give 10-100x speedup on visibility
-by using hardware-accelerated BVH traversal. Complex to implement but massive potential.
+### RTX ray-tracing cores (deferred)
+OptiX for hardware-accelerated BVH traversal. Our 2D line-line intersection doesn't
+map directly to RT cores (designed for 3D ray-triangle). Would need to represent
+building edges as thin 3D triangles. Complex integration, uncertain payoff.
+Revisit only if GPU per-tile SA isn't fast enough.
 
 ## Priority 4: Algorithmic Research
 
@@ -108,6 +120,12 @@ submodular maximization with cardinality constraints that guarantee better
 approximation ratios than pure greedy (e.g., continuous greedy, multilinear
 extension). Research whether any of these are practical for our problem size.
 
+### Corridor Method / Proximity Search
+Fix most of the solution and optimize a small "corridor" (subset of 3-5 antennas)
+at a time. Cycle through corridors. With k=200, systematically try the most
+promising 5-antenna subsets. Guarantees finding improvements if they exist
+within the corridor size.
+
 ## Infrastructure & Quality of Life
 
 ### Automated benchmark suite
@@ -124,6 +142,7 @@ against previous best, and flags regressions. Run before every merge to master.
 ### Deterministic mode
 Add `--seed N` for reproducible runs. Currently uses thread_rng() everywhere.
 Reproducibility is important for benchmarking and debugging.
+Note: adaptive search already uses seeded RNG via `simulated_annealing_timed_seeded`.
 
 ### Output format verification
 Write a standalone verifier that reads the submission file and independently
