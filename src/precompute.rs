@@ -184,6 +184,12 @@ impl VisibilityTable {
         Self { entries, sample_counts, spu }
     }
 
+    /// Number of candidates in this table.
+    #[allow(dead_code)]
+    pub fn num_candidates(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Get the list of buildings this candidate can see at least one sample of.
     pub fn reachable(&self, cand_idx: usize) -> &[BuildingVis] {
         &self.entries[cand_idx]

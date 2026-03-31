@@ -782,7 +782,7 @@ pub fn backtracking_refinement(
 ///   0 = slide, 1 = gradient, 2 = targeted/levy, 3 = swap
 /// For swap moves, swap_partner is Some(other_antenna_index).
 #[allow(clippy::too_many_arguments)]
-fn sa_pick_move(
+pub fn sa_pick_move(
     cur_pos: Point,
     ant_idx: usize,
     k: usize,

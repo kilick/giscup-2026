@@ -96,6 +96,8 @@ SA refines the best solution with a temperature-adaptive mix of intelligent move
 
 Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) lookups.
 
+**GPU-accelerated SA** (`--gpu --features cuda`): For datasets with 500+ buildings, the SA delta evaluation (the hot path) runs on GPU. The vis_table is uploaded to GPU memory in CSR format alongside the SA mutable state (vis_count, coverage, serviced). Each iteration: GPU kernel computes per-building deltas in parallel (one thread per building), then reduces to a scalar (binary_delta, frac_delta). On accept, a second GPU kernel updates vis_count/coverage/serviced. CPU state is kept in sync for move selection. This yields ~11x more iterations/sec on 2K buildings (11,000 vs 1,000 iters/sec).
+
 **4. SA restart strategies** — configurable via `--sa-restart`
 
 - `never` (default): single continuous SA run with auto-calibrated cooling rate.
@@ -197,6 +199,7 @@ achieves near-optimal results.
 | DP antenna allocation | Knapsack DP distributes k optimally across tiles | — |
 | Iterative SA loop | Multiple SA rounds on imperfect tiles until deadline | — |
 | Adaptive parallel search | Evolutionary parameter tuning across parallel SA runs (+1.6%) | — |
+| GPU SA delta evaluation | CUDA parallel delta eval, ~11x iterations/sec on 2K buildings | — |
 
 ### Visibility computation
 

@@ -33,6 +33,8 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/gpu_precompute.rs` | GPU-accelerated visibility precompute via CUDA (`--gpu`, `--features cuda`) |
 | `src/gpu_grid.rs` | Flat spatial grid (CSR format) for GPU edge lookup; `FlatEdges`, `FlatSamples`, `FlatAABBs` |
 | `kernels/visibility.cu` | CUDA kernel: parallel (candidate, sample) visibility testing with spatial grid |
+| `kernels/sa_delta.cu` | CUDA kernels for SA delta evaluation and state update (parallel over buildings) |
+| `src/gpu_sa.rs` | GPU-accelerated SA: `GpuSaState` (vis_table + SA state on GPU), `simulated_annealing_timed_gpu` |
 | `src/optimizer.rs` | `generate_candidates`, `greedy_placement_with_snapshots_spu`, `grasp_construction`, `backtracking_refinement`, `simulated_annealing`, `simulated_annealing_timed`, `sa_restart_loop`, `perturb_solution`, `extract_subset`, `compute_serviced_buildings` |
 | `src/scheduler.rs` | `Scheduler`, `SubProblemState` — dynamic parallel SA worker coordination across sub-problems |
 | `src/live_viz.rs` | Real-time SSE visualization dashboard (`--live-viz`); streams solver state to browser via `std::net` |

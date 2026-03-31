@@ -13,6 +13,8 @@ mod gpu_grid;
 mod gpu_greedy;
 #[cfg(feature = "cuda")]
 mod gpu_precompute;
+#[cfg(feature = "cuda")]
+mod gpu_sa;
 mod io;
 mod live_viz;
 mod optimizer;
@@ -1763,6 +1765,24 @@ fn main() {
                 let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
 
                 info!("  Quick SA τ={tau} k={k} ({sub_budget_secs:.0}s budget)");
+                // Use GPU SA when available and vis_table exists and dataset is large enough
+                #[cfg(feature = "cuda")]
+                {
+                    if args.gpu && vis_table.is_some() && n >= 500 {
+                        info!("  Using GPU-accelerated SA delta evaluation");
+                        crate::gpu_sa::simulated_annealing_timed_gpu(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, eff_temp, vis_table.as_ref().unwrap(), effective_spu,
+                        )
+                    } else {
+                        simulated_annealing_timed(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
+                            viz_sender.as_ref(), args.levy_scale,
+                        )
+                    }
+                }
+                #[cfg(not(feature = "cuda"))]
                 simulated_annealing_timed(
                     solution, tau, &buildings, &candidates, &rtree,
                     sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,

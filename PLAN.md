@@ -65,6 +65,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **Clustered dataset generator** — `--clusters N` with per-cluster street orientation
 - [x] **Correctness test suite** — 6 tests: exact verification, k/τ-monotonicity, perimeter placement, vis_table consistency, SA non-regression
 - [x] 86 tests passing
+- [x] **GPU SA delta evaluation** — CUDA kernels for parallel SA move evaluation; vis_table + SA state on GPU, ~11x faster iterations on 2K buildings (`--gpu`)
 
 ## Current Performance (March 29 2026)
 
