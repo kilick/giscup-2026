@@ -6,6 +6,7 @@
 - ~~Smarter antenna budget allocation~~ — DONE: knapsack DP distributes k optimally across tiles
 - ~~Adaptive parallel search~~ — DONE: `--adaptive` flag, evolutionary parameter tuning (+1.6%)
 - ~~GPU per-tile precompute~~ — DONE: `GpuVisibilityEngine` with init-once pattern, 2.5-2.8x speedup
+- ~~GPU SA delta evaluation~~ — DONE: vis_table + SA state on GPU, ~11x faster iterations, +1.4% on 1K dense
 - ~~Correctness test suite~~ — DONE: 6 validation tests (exact verification, monotonicity, etc.)
 - ~~Clustered dataset generator~~ — DONE: `--clusters N` with per-cluster street orientation
 
@@ -69,12 +70,10 @@ reset after improvement. Addresses the "stuck in local optimum" problem directly
 
 ## Priority 3: GPU Acceleration
 
-### GPU per-tile SA evaluation (NEXT)
-Currently per-tile SA runs on CPU. Move the SA delta evaluation to GPU:
-- Each SA iteration: GPU kernel computes delta across all buildings in parallel
-- Vis_table already on GPU from precompute — reuse the data
-- ~300 buildings × ~60 samples = 18K lookups per iteration → GPU trivially fast
-- Expected: 5-10x speedup on per-tile SA, enabling more iterations per time budget
+### ~~GPU SA delta evaluation~~ — DONE
+Implemented in `src/gpu_sa.rs`. Vis_table uploaded to GPU in CSR format, SA state
+(vis_count, coverage, serviced) on GPU. Per-building delta computed in parallel,
+reduced to scalar. ~11x iterations/sec on 2K buildings. +1.4% score on 1K dense.
 
 ### Parallel GPU tile streaming
 Overlap tile processing using CUDA streams:
@@ -96,7 +95,7 @@ total gain. This would make GPU greedy viable for 100K+.
 OptiX for hardware-accelerated BVH traversal. Our 2D line-line intersection doesn't
 map directly to RT cores (designed for 3D ray-triangle). Would need to represent
 building edges as thin 3D triangles. Complex integration, uncertain payoff.
-Revisit only if GPU per-tile SA isn't fast enough.
+Revisit only if GPU SA isn't fast enough.
 
 ## Priority 4: Algorithmic Research
 
