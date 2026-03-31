@@ -43,6 +43,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Automated benchmark suite — `bash scripts/benchmark.sh` with regression detection
 - [x] Clustered dataset generator — `--clusters N` with per-cluster street orientation
 - [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
+- [x] Late Acceptance Hill Climbing — `--lahc 5000`, +1.4% and more consistent than SA
 - [x] 92 tests passing
 
 ## Current Performance (March 31, 2026)
@@ -76,7 +77,7 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 1. **Sample dataset** (March 31 — TODAY) — calibrate to real data
 2. **Competition-day auto-tuning** — profile dataset, auto-select configuration
-3. **LAHC / adaptive perturbation** — alternative to SA for better time utilization
+3. **Adaptive perturbation ILS** — escalating kicks to escape local optima
 
 ## Future Ideas
 
