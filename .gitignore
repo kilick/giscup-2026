@@ -1,6 +1,9 @@
 /target/
 .claude/
 
+# Benchmark results — track baseline, ignore ephemeral current run
+data/benchmarks/results/current.tsv
+
 # Autoresearch experiment log — must survive git reset --hard
 autoresearch/results.tsv
 autoresearch/run.log
