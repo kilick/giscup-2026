@@ -1041,7 +1041,190 @@ fn solve_tiled(
                 }
             }
 
-            // ── Compute final serviced buildings ────────────────────────────
+            // ── Identify boundary regions (used by Phase 4 and cross-tile verification)
+            // Compute buffer distance: 15% of average tile size
+            let avg_tile_size = {
+                let total_w: f64 = tiles.iter()
+                    .map(|t| t.bounds.2 - t.bounds.0)
+                    .sum();
+                let total_h: f64 = tiles.iter()
+                    .map(|t| t.bounds.3 - t.bounds.1)
+                    .sum();
+                (total_w + total_h) / (2.0 * tiles.len().max(1) as f64)
+            };
+            let buffer_dist = avg_tile_size * 0.15;
+
+            let pre_phase4_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+            let pre_phase4_tile_map: Vec<usize> = selected.iter().map(|&(_, ti, _)| ti).collect();
+            let boundary_regions = tiling::find_boundary_regions(
+                &tiles, buildings, &pre_phase4_antennas, &pre_phase4_tile_map, buffer_dist,
+            );
+
+            // ── Phase 4: Cross-tile boundary optimization ──────────────────
+            // After tile-local SA, buildings near tile boundaries may be poorly
+            // served because each tile's optimizer only considers its own antennas
+            // and buildings. This pass creates "super-tile" regions spanning each
+            // pair of adjacent tiles and re-optimizes boundary antennas with
+            // visibility to buildings from both tiles.
+            if let Some(dl) = global_deadline {
+                let remaining_global = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                if remaining_global > 15.0 && !boundary_regions.is_empty() {
+                    timer.start(format!("Boundary opt τ={tau} k={k}"));
+
+                    let all_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+
+                    let n_regions = boundary_regions.len();
+                    let boundary_budget = (remaining_global - 10.0).max(5.0).min(60.0);
+                    let per_region_budget = (boundary_budget / n_regions as f64)
+                        .max(0.5).min(5.0);
+
+                    info!(
+                        "  Phase 4: boundary optimization — {} regions, {:.1}s/region, buffer={:.1}",
+                        n_regions, per_region_budget, buffer_dist,
+                    );
+
+                    // Process boundary regions in parallel.
+                    // Each region builds a mini sub-problem with boundary buildings
+                    // and runs a short SA to improve boundary antenna positions.
+                    let boundary_improvements: Vec<(Vec<usize>, Vec<Point>)> =
+                        boundary_regions.par_iter().filter_map(|region| {
+                                if region.antenna_indices.is_empty() || region.building_indices.is_empty() {
+                                    return None;
+                                }
+
+                                let now = Instant::now();
+                                if now >= dl { return None; }
+
+                                // Build local building array for this boundary region.
+                                // Map: local index -> global index
+                                let local_to_global: Vec<usize> = region.building_indices.clone();
+                                let mut local_buildings: Vec<Polygon> = Vec::with_capacity(local_to_global.len());
+                                for (local_id, &gid) in local_to_global.iter().enumerate() {
+                                    let mut b = buildings[gid].clone();
+                                    b.id = local_id;
+                                    local_buildings.push(b);
+                                }
+
+                                if local_buildings.is_empty() { return None; }
+
+                                // Build local R-tree for this region
+                                let local_envelopes: Vec<PolygonEnvelope> = local_buildings
+                                    .iter()
+                                    .map(|b| PolygonEnvelope::from_polygon(b))
+                                    .collect();
+                                let local_rtree = RTree::bulk_load(local_envelopes);
+
+                                // Generate candidates from boundary building perimeters
+                                let mut local_candidates = generate_candidates(
+                                    &local_buildings, tile_spacing, &local_rtree,
+                                );
+                                // Cap candidates to keep SA fast
+                                if local_candidates.len() > 500 {
+                                    let step = (local_candidates.len() as f64 / 500.0).ceil() as usize;
+                                    local_candidates = local_candidates.into_iter().step_by(step).collect();
+                                }
+                                if local_candidates.is_empty() { return None; }
+
+                                // Build mini vis_table
+                                let local_sampled: Vec<SampledBuilding> = local_buildings
+                                    .iter()
+                                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                                    .collect();
+                                let local_vis_table = VisibilityTable::build(
+                                    &local_candidates, &local_buildings, &local_sampled,
+                                    &local_rtree, None, precompute_spu,
+                                );
+
+                                // Current boundary antenna positions
+                                let boundary_ants: Vec<Point> = region.antenna_indices
+                                    .iter()
+                                    .map(|&ai| all_antennas[ai])
+                                    .collect();
+
+                                // Compute current score on boundary buildings
+                                let current_serviced = compute_serviced_buildings(
+                                    &boundary_ants, tau, &local_buildings,
+                                    &local_rtree, precompute_spu,
+                                );
+                                let current_score = current_serviced.len();
+
+                                // Already perfect? Skip.
+                                if current_score >= local_buildings.len() {
+                                    return None;
+                                }
+
+                                // Build initial SA solution
+                                let sa_input = optimizer::Solution {
+                                    antennas: boundary_ants,
+                                    serviced_buildings: current_serviced.clone(),
+                                    service_score: current_score,
+                                };
+
+                                let sa_dl = [
+                                    now + Duration::from_secs_f64(per_region_budget),
+                                    dl - Duration::from_secs(5),
+                                ].into_iter().min().unwrap();
+
+                                if now >= sa_dl { return None; }
+
+                                // Run SA on the boundary sub-problem
+                                let sa_result = simulated_annealing_timed(
+                                    sa_input,
+                                    tau,
+                                    &local_buildings,
+                                    &local_candidates,
+                                    &local_rtree,
+                                    sa_dl,
+                                    5.0, // moderate temperature
+                                    Some(&local_vis_table),
+                                    precompute_spu,
+                                    None,
+                                    0.1,
+                                );
+
+                                if sa_result.service_score > current_score {
+                                    // Return the global antenna indices and their new positions
+                                    Some((region.antenna_indices.clone(), sa_result.antennas))
+                                } else {
+                                    None
+                                }
+                            }).collect();
+
+                        // Apply boundary improvements to the global selected array
+                        let n_improved = boundary_improvements.len();
+                        if n_improved > 0 {
+                            // Build a map: global_antenna_index -> new position
+                            let mut new_positions: std::collections::HashMap<usize, Point> =
+                                std::collections::HashMap::new();
+                            for (ant_indices, new_ants) in &boundary_improvements {
+                                for (i, &ai) in ant_indices.iter().enumerate() {
+                                    if i < new_ants.len() {
+                                        new_positions.insert(ai, new_ants[i]);
+                                    }
+                                }
+                            }
+
+                            // Update selected with new positions
+                            for (si, entry) in selected.iter_mut().enumerate() {
+                                if let Some(&new_pos) = new_positions.get(&si) {
+                                    entry.0 = new_pos;
+                                }
+                            }
+
+                            info!(
+                                "  Phase 4 complete: {} of {} boundary regions improved",
+                                n_improved, n_regions,
+                            );
+                        } else {
+                            info!("  Phase 4 complete: no boundary improvements found");
+                        }
+                }
+            }
+
+            // ── Compute final serviced buildings (cross-tile aware) ─────────
+            // First pass: per-tile verification (fast, same as before).
+            // Second pass: boundary buildings re-checked against neighboring
+            // tile antennas to catch cross-tile coverage.
             let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
 
             let mut all_serviced_global: Vec<usize> = Vec::new();
@@ -1066,6 +1249,69 @@ fn solve_tiled(
             }
             all_serviced_global.sort_unstable();
             all_serviced_global.dedup();
+
+            // Cross-tile boundary verification: for buildings near tile edges
+            // that aren't yet serviced, check them against ALL nearby antennas
+            // (including those from adjacent tiles). This uses the global R-tree
+            // and is done only for unserviced boundary buildings (small subset).
+            let serviced_set: std::collections::HashSet<usize> =
+                all_serviced_global.iter().copied().collect();
+            let n_before_cross = all_serviced_global.len();
+
+            // Check each boundary region's unserviced buildings against all
+            // nearby antennas (from both tiles).
+            if !final_antennas.is_empty() {
+                let global_rtree_ref = _global_rtree;
+                for region in &boundary_regions {
+                    let unserviced: Vec<usize> = region.building_indices.iter()
+                        .filter(|&&gid| !serviced_set.contains(&gid))
+                        .copied()
+                        .collect();
+                    if unserviced.is_empty() { continue; }
+
+                    // Collect ALL antennas near this boundary (from any tile)
+                    let region_ants: Vec<Point> = region.antenna_indices.iter()
+                        .map(|&ai| final_antennas[ai])
+                        .collect();
+                    if region_ants.is_empty() { continue; }
+
+                    // Check each unserviced building against the region antennas
+                    for &gid in &unserviced {
+                        // Build a tiny coverage state for just this building
+                        let b = &buildings[gid];
+                        let sampled = SampledBuilding::from_polygon(b, precompute_spu);
+                        let mut visible = vec![false; sampled.samples.len()];
+
+                        for &ant in &region_ants {
+                            for (si, &(pt, _)) in sampled.samples.iter().enumerate() {
+                                if !visible[si]
+                                    && crate::visibility::is_visible(
+                                        ant, pt, gid, buildings, global_rtree_ref,
+                                    )
+                                {
+                                    visible[si] = true;
+                                }
+                            }
+                        }
+
+                        let cov = sampled.coverage(&visible);
+                        if cov >= tau {
+                            all_serviced_global.push(gid);
+                        }
+                    }
+                }
+                all_serviced_global.sort_unstable();
+                all_serviced_global.dedup();
+            }
+
+            let n_cross_tile_bonus = all_serviced_global.len() - n_before_cross;
+            if n_cross_tile_bonus > 0 {
+                info!(
+                    "  Cross-tile verification: +{} buildings from boundary coverage",
+                    n_cross_tile_bonus,
+                );
+            }
+
             let serviced = all_serviced_global;
             let score = serviced.len();
 

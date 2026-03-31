@@ -272,6 +272,143 @@ pub fn deduplicate_mask(antennas: &[Point], min_dist: f64) -> Vec<bool> {
     mask
 }
 
+/// A boundary region between two adjacent tiles.
+///
+/// Contains the global building indices and antenna positions from both tiles
+/// that are within a buffer zone of the shared edge. This enables cross-tile
+/// optimization: an antenna from tile A may cover buildings assigned to tile B.
+#[derive(Debug)]
+pub struct BoundaryRegion {
+    /// The two tile indices (into the tiles array) that share this boundary.
+    #[allow(dead_code)]
+    pub tile_a: usize,
+    #[allow(dead_code)]
+    pub tile_b: usize,
+    /// Global building indices within the buffer zone (from both tiles).
+    pub building_indices: Vec<usize>,
+    /// Indices into the global antenna list for antennas near this boundary.
+    pub antenna_indices: Vec<usize>,
+}
+
+/// Identify boundary regions between pairs of adjacent tiles.
+///
+/// Two tiles are "adjacent" if their tight bounds share an edge (i.e., one
+/// tile's max_x ≈ the other's min_x, or similarly for y). For each such pair,
+/// we collect buildings whose centroid is within `buffer_dist` of the shared
+/// edge, and antennas within the same buffer.
+///
+/// `antennas` is the global list of placed antennas. `antenna_tile` maps each
+/// antenna index to the tile it was placed from. `buildings` is the global
+/// building array.
+pub fn find_boundary_regions(
+    tiles: &[Tile],
+    buildings: &[Polygon],
+    antennas: &[Point],
+    antenna_tile: &[usize],
+    buffer_dist: f64,
+) -> Vec<BoundaryRegion> {
+    let edge_tol = buffer_dist * 0.1; // tolerance for detecting shared edges
+    let mut regions = Vec::new();
+
+    for i in 0..tiles.len() {
+        let (ax0, ay0, ax1, ay1) = tiles[i].bounds;
+        for j in (i + 1)..tiles.len() {
+            let (bx0, by0, bx1, by1) = tiles[j].bounds;
+
+            // Check if tiles share an edge.
+            // Shared vertical edge: tile_i.max_x ≈ tile_j.min_x (or vice versa)
+            // and their y-ranges overlap.
+            // Shared horizontal edge: tile_i.max_y ≈ tile_j.min_y (or vice versa)
+            // and their x-ranges overlap.
+
+            let y_overlap = ay0 < by1 + edge_tol && by0 < ay1 + edge_tol;
+            let x_overlap = ax0 < bx1 + edge_tol && bx0 < ax1 + edge_tol;
+
+            let shared_edge: Option<(f64, bool)> = if y_overlap {
+                // Check vertical shared edge
+                if (ax1 - bx0).abs() < edge_tol {
+                    Some((ax1, true)) // vertical edge at x = ax1
+                } else if (bx1 - ax0).abs() < edge_tol {
+                    Some((ax0, true)) // vertical edge at x = ax0
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                if x_overlap {
+                    // Check horizontal shared edge
+                    if (ay1 - by0).abs() < edge_tol {
+                        Some((ay1, false)) // horizontal edge at y = ay1
+                    } else if (by1 - ay0).abs() < edge_tol {
+                        Some((ay0, false)) // horizontal edge at y = ay0
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+
+            let (edge_coord, is_vertical) = match shared_edge {
+                Some(e) => e,
+                None => continue,
+            };
+
+            // Collect buildings near the shared edge from both tiles.
+            let mut bldg_indices = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+
+            for &ti in &[i, j] {
+                for &gid in &tiles[ti].building_indices {
+                    if seen.contains(&gid) {
+                        continue;
+                    }
+                    let c = buildings[gid].centroid();
+                    let dist = if is_vertical {
+                        (c.x - edge_coord).abs()
+                    } else {
+                        (c.y - edge_coord).abs()
+                    };
+                    if dist <= buffer_dist {
+                        bldg_indices.push(gid);
+                        seen.insert(gid);
+                    }
+                }
+            }
+
+            // Collect antennas near the shared edge from both tiles.
+            let mut ant_indices = Vec::new();
+            for (ai, &ant) in antennas.iter().enumerate() {
+                if antenna_tile[ai] != i && antenna_tile[ai] != j {
+                    continue;
+                }
+                let dist = if is_vertical {
+                    (ant.x - edge_coord).abs()
+                } else {
+                    (ant.y - edge_coord).abs()
+                };
+                if dist <= buffer_dist {
+                    ant_indices.push(ai);
+                }
+            }
+
+            // Only create a region if there are both buildings and antennas to optimize
+            if bldg_indices.len() >= 2 && !ant_indices.is_empty() {
+                regions.push(BoundaryRegion {
+                    tile_a: i,
+                    tile_b: j,
+                    building_indices: bldg_indices,
+                    antenna_indices: ant_indices,
+                });
+            }
+        }
+    }
+
+    regions
+}
+
 /// Get building indices within the extended bounds of a tile (for occluder set).
 ///
 /// These are ALL buildings (not just the tile's assigned buildings) that could
@@ -368,5 +505,112 @@ mod tests {
     fn test_empty_input() {
         let tiles = build_tiles(&[], &TileConfig::default());
         assert!(tiles.is_empty());
+    }
+
+    #[test]
+    fn test_find_boundary_regions_adjacent() {
+        // Two adjacent tiles sharing a vertical edge at x=10.0
+        let tiles = vec![
+            Tile {
+                id: 0,
+                building_indices: vec![0, 1],
+                bounds: (0.0, 0.0, 10.0, 10.0),
+                extended_bounds: (-3.0, -3.0, 13.0, 13.0),
+            },
+            Tile {
+                id: 1,
+                building_indices: vec![2, 3],
+                bounds: (10.0, 0.0, 20.0, 10.0),
+                extended_bounds: (7.0, -3.0, 23.0, 13.0),
+            },
+        ];
+
+        // Buildings near the shared edge at x=10
+        let buildings = vec![
+            make_square(0, 2.0, 5.0, 1.0),   // far from edge
+            make_square(1, 8.0, 5.0, 1.0),   // near edge (dist=2)
+            make_square(2, 12.0, 5.0, 1.0),  // near edge (dist=2)
+            make_square(3, 18.0, 5.0, 1.0),  // far from edge
+        ];
+
+        // Antennas: one near edge from each tile
+        let antennas = vec![
+            Point::new(9.0, 5.0),   // tile 0, near edge
+            Point::new(11.0, 5.0),  // tile 1, near edge
+            Point::new(2.0, 5.0),   // tile 0, far from edge
+        ];
+        let antenna_tile = vec![0, 1, 0];
+
+        let regions = find_boundary_regions(&tiles, &buildings, &antennas, &antenna_tile, 5.0);
+
+        assert_eq!(regions.len(), 1, "should find exactly one boundary region");
+        let r = &regions[0];
+        // Buildings 1 (x=8, dist=2) and 2 (x=12, dist=2) are within buffer 5.0
+        assert!(r.building_indices.contains(&1), "building 1 should be in boundary region");
+        assert!(r.building_indices.contains(&2), "building 2 should be in boundary region");
+        // Antennas 0 (x=9) and 1 (x=11) are within buffer, antenna 2 (x=2) is not
+        assert!(r.antenna_indices.contains(&0), "antenna 0 should be in boundary region");
+        assert!(r.antenna_indices.contains(&1), "antenna 1 should be in boundary region");
+        assert!(!r.antenna_indices.contains(&2), "antenna 2 should NOT be in boundary region");
+    }
+
+    #[test]
+    fn test_find_boundary_regions_no_shared_edge() {
+        // Two tiles that don't touch
+        let tiles = vec![
+            Tile {
+                id: 0,
+                building_indices: vec![0],
+                bounds: (0.0, 0.0, 10.0, 10.0),
+                extended_bounds: (0.0, 0.0, 10.0, 10.0),
+            },
+            Tile {
+                id: 1,
+                building_indices: vec![1],
+                bounds: (20.0, 0.0, 30.0, 10.0),
+                extended_bounds: (20.0, 0.0, 30.0, 10.0),
+            },
+        ];
+
+        let buildings = vec![
+            make_square(0, 5.0, 5.0, 1.0),
+            make_square(1, 25.0, 5.0, 1.0),
+        ];
+        let antennas = vec![Point::new(5.0, 5.0), Point::new(25.0, 5.0)];
+        let antenna_tile = vec![0, 1];
+
+        let regions = find_boundary_regions(&tiles, &buildings, &antennas, &antenna_tile, 5.0);
+        assert!(regions.is_empty(), "non-adjacent tiles should have no boundary region");
+    }
+
+    #[test]
+    fn test_find_boundary_regions_horizontal() {
+        // Two tiles sharing a horizontal edge at y=10.0
+        let tiles = vec![
+            Tile {
+                id: 0,
+                building_indices: vec![0],
+                bounds: (0.0, 0.0, 10.0, 10.0),
+                extended_bounds: (0.0, 0.0, 10.0, 10.0),
+            },
+            Tile {
+                id: 1,
+                building_indices: vec![1],
+                bounds: (0.0, 10.0, 10.0, 20.0),
+                extended_bounds: (0.0, 10.0, 10.0, 20.0),
+            },
+        ];
+
+        let buildings = vec![
+            make_square(0, 5.0, 8.0, 1.0),   // near edge (dist=2)
+            make_square(1, 5.0, 12.0, 1.0),  // near edge (dist=2)
+        ];
+        let antennas = vec![Point::new(5.0, 9.0), Point::new(5.0, 11.0)];
+        let antenna_tile = vec![0, 1];
+
+        let regions = find_boundary_regions(&tiles, &buildings, &antennas, &antenna_tile, 5.0);
+        assert_eq!(regions.len(), 1, "should find horizontal boundary region");
+        assert_eq!(regions[0].building_indices.len(), 2);
+        assert_eq!(regions[0].antenna_indices.len(), 2);
     }
 }

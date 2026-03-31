@@ -40,8 +40,8 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/live_viz.rs` | Real-time SSE visualization dashboard (`--live-viz`); streams solver state to browser via `std::net` |
 | `src/io.rs` | JSON/CSV input parsing (with CCW normalization); submission output formatting |
 | `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
-| `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler |
-| `src/tiling.rs` | Spatial tile partitioning for large datasets (5K+ buildings); `Tile`, `TileConfig`, `build_tiles`, `allocate_k` |
+| `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler; tiled solve with Phase 4 cross-tile boundary optimization |
+| `src/tiling.rs` | Spatial tile partitioning for large datasets (5K+ buildings); `Tile`, `TileConfig`, `build_tiles`, `allocate_k`; `BoundaryRegion`, `find_boundary_regions` for cross-tile boundary optimization |
 | `src/adaptive.rs` | Adaptive parallel search with evolutionary parameter tuning (`--adaptive`) |
 | `src/tests.rs` | 86 edge-case + scaling tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
@@ -93,6 +93,14 @@ Quick pass — for each τ:
   Scheduler coordinates workers → pick highest-priority sub-problem → SA restart phase
   Cross-pollination: extract_subset from larger-k solutions → seed smaller-k sub-problems
   Periodic file writes (every 60s) for crash safety
+                   ↓
+[if n >= 5000] Tiled solver path (solve_tiled):
+  Phase 1: Parallel greedy per tile → per-tile "menus" of antennas ranked by marginal gain
+  Phase 2: DP knapsack allocation across tiles → select globally optimal k antennas
+  Phase 3: Iterative per-tile SA refinement on imperfect tiles
+  Phase 4: Cross-tile boundary optimization — find_boundary_regions between adjacent tiles,
+           run short SA on boundary antennas to improve cross-tile coverage
+  Verification: per-tile check + cross-tile boundary check for buildings served by neighbor antennas
                    ↓
 write_submission_file(path, &results)
 ```
