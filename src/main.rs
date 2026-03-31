@@ -175,6 +175,12 @@ struct Args {
     /// Uses ALL available time. Requires --time-budget.
     #[arg(long, default_value = "false")]
     adaptive: bool,
+
+    /// Use Late Acceptance Hill Climbing instead of SA acceptance criterion.
+    /// Value is the buffer length L (0 = disabled, use SA). Typical: 5000-50000.
+    /// LAHC accepts moves if new_score >= score_from_L_steps_ago.
+    #[arg(long, default_value = "0")]
+    lahc: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +994,7 @@ fn solve_tiled(
                                 td.effective_spu,
                                 None,
                                 0.1,
+                                0,
                             );
 
                             if sa_result.service_score > sa_input.service_score {
@@ -1180,6 +1187,7 @@ fn solve_tiled(
                                     precompute_spu,
                                     None,
                                     0.1,
+                                    0,
                                 );
 
                                 if sa_result.service_score > current_score {
@@ -2115,7 +2123,7 @@ fn main() {
                 simulated_annealing_timed(
                     solution, tau, &buildings, &candidates, &rtree,
                     sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                    viz_sender.as_ref(), args.levy_scale,
+                    viz_sender.as_ref(), args.levy_scale, args.lahc,
                 )
             } else {
                 // Fixed-iteration SA (legacy mode)
@@ -2479,6 +2487,7 @@ fn main() {
                 let sa_temp = args.sa_temp;
                 let greedy_spu = effective_spu;
                 let levy_scale = args.levy_scale;
+                let lahc = args.lahc;
                 let output = Arc::clone(&output_path);
 
                 handles.push(std::thread::spawn(move || {
@@ -2535,6 +2544,7 @@ fn main() {
                             greedy_spu,
                             None, // live-viz not supported in parallel workers
                             levy_scale,
+                            lahc,
                         );
 
                         let improved = sched.report(idx, result.clone());

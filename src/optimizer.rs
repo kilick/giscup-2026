@@ -1602,11 +1602,12 @@ pub fn simulated_annealing_timed(
     samples_per_unit: f64,
     viz: Option<&VizSender>,
     levy_scale_frac: f64,
+    lahc_length: usize,
 ) -> Solution {
     let mut rng = thread_rng();
     simulated_annealing_timed_inner(
         initial, tau, buildings, candidates, rtree, deadline, initial_temp,
-        vis_table, samples_per_unit, viz, levy_scale_frac, &mut rng,
+        vis_table, samples_per_unit, viz, levy_scale_frac, &mut rng, lahc_length,
     )
 }
 
@@ -1631,7 +1632,7 @@ pub fn simulated_annealing_timed_seeded(
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     simulated_annealing_timed_inner(
         initial, tau, buildings, candidates, rtree, deadline, initial_temp,
-        vis_table, samples_per_unit, None, levy_scale_frac, &mut rng,
+        vis_table, samples_per_unit, None, levy_scale_frac, &mut rng, 0,
     )
 }
 
@@ -1648,6 +1649,7 @@ fn simulated_annealing_timed_inner(
     viz: Option<&VizSender>,
     levy_scale_frac: f64,
     mut rng: &mut impl Rng,
+    lahc_length: usize,
 ) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
@@ -1749,8 +1751,23 @@ fn simulated_annealing_timed_inner(
 
     let cand_grid = CandidateGrid::build(candidates, levy_scale.max(50.0));
 
-    info!("SA-timed starting: score = {}, levy_scale = {:.1}, deadline in {:.1}s",
-        score, levy_scale, deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+    let use_lahc = lahc_length > 0;
+    let mut lahc_buffer: Vec<f64> = if use_lahc {
+        // Initialize LAHC buffer with current effective score
+        let effective_score = score as f64 + 0.5 * coverage.iter()
+            .enumerate()
+            .filter(|(_, &c)| c < tau)
+            .map(|(_, &c)| c)
+            .sum::<f64>();
+        vec![effective_score; lahc_length]
+    } else {
+        vec![]
+    };
+    let mut lahc_idx: usize = 0;
+
+    info!("SA-timed starting: score = {}, levy_scale = {:.1}, lahc={}, deadline in {:.1}s",
+        score, levy_scale, if use_lahc { lahc_length as i64 } else { 0 },
+        deadline.saturating_duration_since(Instant::now()).as_secs_f64());
 
     let sa_start = Instant::now();
     let mut moves_total: u64 = 0;
@@ -2048,16 +2065,32 @@ fn simulated_annealing_timed_inner(
 
         // Accept / reject
         let effective_delta = delta as f64 + frac_delta * 0.5;
-        let accept = if effective_delta > 0.0 {
-            true
+        let current_effective_score = score as f64 + frac_delta * 0.5;
+        let new_effective_score = current_effective_score + effective_delta;
+
+        let accept = if use_lahc {
+            // LAHC: accept if new score >= score from L steps ago
+            let old_score = lahc_buffer[lahc_idx % lahc_length];
+            new_effective_score >= old_score || effective_delta > 0.0
         } else {
-            let prob = (effective_delta / temp).exp();
-            rng.gen::<f64>() < prob
+            // SA: Metropolis criterion
+            if effective_delta > 0.0 {
+                true
+            } else {
+                let prob = (effective_delta / temp).exp();
+                rng.gen::<f64>() < prob
+            }
         };
 
         if accept {
             moves_accepted += 1;
             accepted_by_type[move_type_idx] += 1;
+
+            // Update LAHC buffer
+            if use_lahc {
+                lahc_buffer[lahc_idx % lahc_length] = new_effective_score;
+                lahc_idx += 1;
+            }
 
             for b in 0..n_buildings {
                 if sampled[b].perimeter < EPS {
@@ -2431,7 +2464,7 @@ pub fn sa_restart_loop(
         let eff_temp = if tau >= 0.6 { initial_temp * 2.0 } else { initial_temp };
         return simulated_annealing_timed(
             initial, tau, buildings, candidates, rtree,
-            deadline, eff_temp, vis_table, samples_per_unit, viz, levy_scale_frac,
+            deadline, eff_temp, vis_table, samples_per_unit, viz, levy_scale_frac, 0,
         );
     }
 
@@ -2541,6 +2574,7 @@ pub fn sa_restart_loop(
             samples_per_unit,
             viz,
             levy_scale_frac,
+            0,
         );
 
         if phase_result.service_score > global_best.service_score {
@@ -2668,7 +2702,7 @@ pub fn memetic_search(
             simulated_annealing_timed(
                 offspring, tau, buildings, candidates, rtree,
                 sa_deadline, eff_temp, vis_table, samples_per_unit,
-                viz, levy_scale_frac,
+                viz, levy_scale_frac, 0,
             )
         } else {
             offspring
@@ -3038,7 +3072,7 @@ pub fn iterated_greedy(
             simulated_annealing_timed(
                 rebuilt_solution, tau, buildings, candidates, rtree,
                 sa_deadline, eff_temp, vis_table, samples_per_unit,
-                viz, levy_scale_frac,
+                viz, levy_scale_frac, 0,
             )
         } else {
             rebuilt_solution

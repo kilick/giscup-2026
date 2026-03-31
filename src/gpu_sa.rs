@@ -580,7 +580,7 @@ pub fn simulated_annealing_timed_gpu(
             info!("GPU SA init failed ({}), falling back to CPU SA", e);
             return crate::optimizer::simulated_annealing_timed(
                 initial, tau, buildings, candidates, rtree, deadline, initial_temp,
-                Some(vis_table), samples_per_unit, None, 0.15,
+                Some(vis_table), samples_per_unit, None, 0.15, 0,
             );
         }
     };
