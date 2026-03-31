@@ -42,7 +42,8 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Correctness test suite — 6 validation tests (exact verification, monotonicity, etc.)
 - [x] Automated benchmark suite — `bash scripts/benchmark.sh` with regression detection
 - [x] Clustered dataset generator — `--clusters N` with per-cluster street orientation
-- [x] 86 tests passing
+- [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
+- [x] 92 tests passing
 
 ## Current Performance (March 31, 2026)
 
@@ -74,9 +75,8 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 ## Next Up
 
 1. **Sample dataset** (March 31 — TODAY) — calibrate to real data
-2. **Cross-tile boundary optimization** — merge adjacent tiles for boundary buildings
-3. **Competition-day auto-tuning** — profile dataset, auto-select configuration
-4. **LAHC / adaptive perturbation** — alternative to SA for better time utilization
+2. **Competition-day auto-tuning** — profile dataset, auto-select configuration
+3. **LAHC / adaptive perturbation** — alternative to SA for better time utilization
 
 ## Future Ideas
 
@@ -86,6 +86,7 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 - Verification-aware greedy (add τ margin to avoid verification losses)
 - Late Acceptance Hill Climbing (replace SA acceptance criterion)
 - Corridor method (fix most antennas, optimize 3-5 at a time)
+- ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
 
 ### GPU (remaining)
 - Parallel GPU tile streaming (overlap transfers with kernel execution)
