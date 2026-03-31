@@ -88,6 +88,8 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 - Late Acceptance Hill Climbing (replace SA acceptance criterion)
 - Corridor method (fix most antennas, optimize 3-5 at a time)
 - ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
+- ~~Adaptive Perturbation ILS~~ — TRIED: comparable to SA, didn't beat it, discarded
+- ~~Verification-aware greedy (tau margin)~~ — TRIED: margin makes greedy too conservative, hurts quality, discarded
 
 ### GPU (remaining)
 - Parallel GPU tile streaming (overlap transfers with kernel execution)
