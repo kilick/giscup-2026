@@ -250,7 +250,7 @@ fn solve_tiled(
     _sa_cooling: f64,
     _levy_scale: f64,
     global_deadline: Option<Instant>,
-    _gpu: bool,
+    gpu: bool,
     timer: &mut PhaseTimer,
     viz_sender: &Option<VizSender>,
     _bbox_diag: f64,
@@ -340,11 +340,18 @@ fn solve_tiled(
 
     let deadline_exceeded = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
 
-    let tile_data: Vec<TileData> = tiles.par_iter().map(|tile| {
-        // Build local building array from ONLY tile-assigned buildings.
-        // Re-index so polygon IDs match local array indices.
-        // This means occlusion checks only consider tile buildings (not neighboring
-        // tiles), which is slightly less accurate but massively faster for greedy.
+    // Phase A: Build local buildings, R-tree, candidates for each tile (CPU parallel).
+    // This is fast geometry work — always runs on CPU with Rayon.
+    struct TilePrep {
+        tile_id: usize,
+        building_indices: Vec<usize>,
+        local_buildings: Vec<Polygon>,
+        local_to_global: Vec<usize>,
+        candidates: Vec<Candidate>,
+        local_rtree: RTree<PolygonEnvelope>,
+    }
+
+    let tile_preps: Vec<TilePrep> = tiles.par_iter().map(|tile| {
         let mut local_buildings: Vec<Polygon> = Vec::with_capacity(tile.building_indices.len());
         let mut local_to_global: Vec<usize> = Vec::with_capacity(tile.building_indices.len());
 
@@ -355,60 +362,169 @@ fn solve_tiled(
             local_buildings.push(b);
         }
 
-        // Build local R-tree from tile buildings only
         let local_envelopes: Vec<PolygonEnvelope> = local_buildings
             .iter()
             .map(|b| PolygonEnvelope::from_polygon(b))
             .collect();
         let local_rtree = RTree::bulk_load(local_envelopes);
 
-        // Generate candidates on tile buildings
         let mut candidates = generate_candidates(&local_buildings, tile_spacing, &local_rtree);
-
-        // Cap candidates per tile: on-the-fly greedy is O(k * candidates * buildings)
-        // per round. With ~300 buildings and k~5, need candidates < ~2000 for <1s/round.
         if candidates.len() > max_cands_per_tile {
             let step = (candidates.len() as f64 / max_cands_per_tile as f64).ceil() as usize;
             candidates = candidates.into_iter().step_by(step).collect();
         }
 
-        // Per-tile precompute: with only ~300 tile-assigned buildings in the
-        // R-tree (no extra occluders), precompute is fast (~0.5-2s per tile).
-        // This is essential for fast greedy evaluation.
-        // Skip if deadline exceeded or nearly so (save time for greedy solve).
-        let skip_precompute = deadline_exceeded || global_deadline.map(|dl| {
-            Instant::now() >= dl
-        }).unwrap_or(false);
-        let tile_vis_table: Option<Arc<VisibilityTable>> = if !candidates.is_empty() && !skip_precompute {
-            let sampled_for_table: Vec<SampledBuilding> = local_buildings
-                .iter()
-                .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
-                .collect();
-            // No range limit needed — tile buildings are all close together
-            Some(Arc::new(VisibilityTable::build(
-                &candidates,
-                &local_buildings,
-                &sampled_for_table,
-                &local_rtree,
-                None, // no range limit (small local set)
-                precompute_spu,
-            )))
-        } else {
-            None
-        };
-        let effective_spu = tile_vis_table.as_ref().map(|vt| vt.spu).unwrap_or(greedy_spu);
-
-        TileData {
+        TilePrep {
             tile_id: tile.id,
             building_indices: tile.building_indices.clone(),
             local_buildings,
             local_to_global,
             candidates,
-            vis_table: tile_vis_table,
             local_rtree,
-            effective_spu,
         }
     }).collect();
+
+    // Phase B: Build vis_tables — GPU sequential or CPU parallel.
+    //
+    // GPU path: initialize CUDA once, process tiles sequentially through the GPU.
+    // Each tile is ~300 buildings / ~800 candidates, so GPU kernel is very fast.
+    // CPU path: Rayon parallel across all tiles (existing behavior).
+    #[cfg(feature = "cuda")]
+    let gpu_engine: Option<gpu_precompute::GpuVisibilityEngine> = if gpu {
+        match gpu_precompute::GpuVisibilityEngine::new() {
+            Ok(engine) => {
+                info!("GPU visibility engine initialized for tiled precompute");
+                Some(engine)
+            }
+            Err(e) => {
+                log::warn!("GPU engine init failed: {}. Falling back to CPU.", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_engine: Option<()> = {
+        if gpu {
+            log::warn!("--gpu requires `cuda` feature: cargo build --release --features cuda");
+        }
+        None
+    };
+
+    let tile_data: Vec<TileData> = if gpu_engine.is_some() {
+        // GPU path: process tiles sequentially through the GPU engine.
+        // The GPU can only run one kernel at a time, so sequential is correct.
+        // Each tile uploads its own data, launches the kernel, downloads results.
+        info!("GPU tiled precompute: processing {} tiles sequentially through GPU", tile_preps.len());
+        let gpu_start = Instant::now();
+        #[allow(unused_mut)]
+        let mut gpu_ok = 0usize;
+        #[allow(unused_mut)]
+        let mut gpu_fail = 0usize;
+
+        let result: Vec<TileData> = tile_preps.into_iter().enumerate().map(|(ti, prep)| {
+            let skip_precompute = deadline_exceeded || global_deadline.map(|dl| {
+                Instant::now() >= dl
+            }).unwrap_or(false);
+
+            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+                let sampled_for_table: Vec<SampledBuilding> = prep.local_buildings
+                    .iter()
+                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                    .collect();
+
+                // Try GPU first, fall back to CPU on failure
+                #[cfg(feature = "cuda")]
+                let vis_result = if let Some(ref engine) = gpu_engine {
+                    match engine.build_vis_table(
+                        &prep.candidates, &prep.local_buildings, &sampled_for_table, None, precompute_spu,
+                    ) {
+                        Ok(vt) => {
+                            gpu_ok += 1;
+                            Some(Arc::new(vt))
+                        }
+                        Err(e) => {
+                            if gpu_fail == 0 {
+                                log::warn!("GPU tile {} precompute failed: {}. Using CPU fallback.", ti, e);
+                            }
+                            gpu_fail += 1;
+                            Some(Arc::new(VisibilityTable::build(
+                                &prep.candidates, &prep.local_buildings, &sampled_for_table,
+                                &prep.local_rtree, None, precompute_spu,
+                            )))
+                        }
+                    }
+                } else {
+                    Some(Arc::new(VisibilityTable::build(
+                        &prep.candidates, &prep.local_buildings, &sampled_for_table,
+                        &prep.local_rtree, None, precompute_spu,
+                    )))
+                };
+                #[cfg(not(feature = "cuda"))]
+                let vis_result = Some(Arc::new(VisibilityTable::build(
+                    &prep.candidates, &prep.local_buildings, &sampled_for_table,
+                    &prep.local_rtree, None, precompute_spu,
+                )));
+                vis_result
+            } else {
+                None
+            };
+
+            if (ti + 1) % 50 == 0 || ti + 1 == n_tiles {
+                info!("  GPU tiled precompute: {}/{} tiles done ({:.1}s)",
+                    ti + 1, n_tiles, gpu_start.elapsed().as_secs_f64());
+            }
+
+            let effective_spu = tile_vis_table.as_ref().map(|vt| vt.spu).unwrap_or(greedy_spu);
+            TileData {
+                tile_id: prep.tile_id,
+                building_indices: prep.building_indices,
+                local_buildings: prep.local_buildings,
+                local_to_global: prep.local_to_global,
+                candidates: prep.candidates,
+                vis_table: tile_vis_table,
+                local_rtree: prep.local_rtree,
+                effective_spu,
+            }
+        }).collect();
+
+        info!("GPU tiled precompute complete: {} tiles in {:.1}s (GPU: {} ok, {} fallback)",
+            result.len(), gpu_start.elapsed().as_secs_f64(), gpu_ok, gpu_fail);
+        result
+    } else {
+        // CPU path: Rayon parallel across all tiles (existing behavior).
+        tile_preps.into_par_iter().map(|prep| {
+            let skip_precompute = deadline_exceeded || global_deadline.map(|dl| {
+                Instant::now() >= dl
+            }).unwrap_or(false);
+
+            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+                let sampled_for_table: Vec<SampledBuilding> = prep.local_buildings
+                    .iter()
+                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                    .collect();
+                Some(Arc::new(VisibilityTable::build(
+                    &prep.candidates, &prep.local_buildings, &sampled_for_table,
+                    &prep.local_rtree, None, precompute_spu,
+                )))
+            } else {
+                None
+            };
+            let effective_spu = tile_vis_table.as_ref().map(|vt| vt.spu).unwrap_or(greedy_spu);
+
+            TileData {
+                tile_id: prep.tile_id,
+                building_indices: prep.building_indices,
+                local_buildings: prep.local_buildings,
+                local_to_global: prep.local_to_global,
+                candidates: prep.candidates,
+                vis_table: tile_vis_table,
+                local_rtree: prep.local_rtree,
+                effective_spu,
+            }
+        }).collect()
+    };
 
     info!(
         "All {} tiles prepared, total candidates: {}",
