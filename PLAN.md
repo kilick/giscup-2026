@@ -20,6 +20,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Large Neighborhood Search — destroy-and-repair local regions every 5000 iters
 - [x] Adaptive restart strategy — `--sa-restart never/adaptive/reheat/always`
 - [x] Adaptive parallel search — `--adaptive` flag, evolutionary parameter tuning (+1.6%)
+- [x] Corridor method — fix most antennas, re-optimize 3-5 at a time (+3.5% over SA on 1K dense τ=0.7 k=50)
 
 ### Scaling (tiled solver)
 - [x] Spatial tile partitioning — parallel per-tile solving for 5K+ buildings
@@ -87,7 +88,7 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 - Better k=5 performance (more GRASP starts, specialized low-k solver)
 - Verification-aware greedy (add τ margin to avoid verification losses)
 - Late Acceptance Hill Climbing (replace SA acceptance criterion)
-- Corridor method (fix most antennas, optimize 3-5 at a time)
+- ~~Corridor method~~ — DONE: +3.5% on 1K dense τ=0.7 k=50 (mean 382 vs SA mean 369)
 - ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
 - ~~Adaptive Perturbation ILS~~ — TRIED: comparable to SA, didn't beat it, discarded
 - ~~Verification-aware greedy (tau margin)~~ — TRIED: margin makes greedy too conservative, hurts quality, discarded

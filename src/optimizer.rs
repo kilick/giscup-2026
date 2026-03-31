@@ -3102,6 +3102,250 @@ pub fn iterated_greedy(
 }
 
 // ---------------------------------------------------------------------------
+// Corridor method: fix most antennas, optimize a small subset at a time
+// ---------------------------------------------------------------------------
+
+/// Corridor method: systematically optimize small subsets of antennas.
+///
+/// Repeatedly:
+/// 1. Pick the `corridor_size` (3-5) most redundant antennas
+/// 2. Remove them from the solution
+/// 3. Greedily re-place them (k=1 greedy for each slot)
+/// 4. If improved, keep. Otherwise restore.
+/// 5. Rotate to different corridors via different redundancy rankings.
+///
+/// This is like LNS but more systematic — each corridor is a small
+/// optimization subproblem that can be solved exactly with greedy.
+pub fn corridor_refinement(
+    initial: Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+    corridor_size: usize,
+    viz: Option<&VizSender>,
+) -> Solution {
+    let mut rng = thread_rng();
+    let n_buildings = buildings.len();
+    let k = initial.antennas.len();
+    if k == 0 || candidates.is_empty() || corridor_size == 0 {
+        return initial;
+    }
+    let effective_corridor = corridor_size.min(k);
+
+    let sampled: Vec<SampledBuilding> = buildings.iter()
+        .map(|b| SampledBuilding::from_polygon(b, samples_per_unit))
+        .collect();
+
+    let find_cand_idx = |pos: &Point| -> usize {
+        candidates.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.position.x - pos.x).powi(2) + (a.position.y - pos.y).powi(2);
+                let db = (b.position.x - pos.x).powi(2) + (b.position.y - pos.y).powi(2);
+                da.partial_cmp(&db).unwrap()
+            })
+            .map_or(0, |(i, _)| i)
+    };
+
+    let mut global_best = initial;
+    let mut iteration = 0u32;
+    let mut no_improve_count = 0u32;
+
+    info!("Corridor refinement starting: score={}/{}, k={}, corridor_size={}, deadline in {:.1}s",
+        global_best.service_score, n_buildings, k, effective_corridor,
+        deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline { break; }
+        let remaining = deadline.saturating_duration_since(now).as_secs_f64();
+        if remaining < 2.0 { break; }
+
+        // Build per-antenna visibility for current best solution
+        let antenna_cand_idx: Vec<usize> = global_best.antennas.iter()
+            .map(|ant| find_cand_idx(ant))
+            .collect();
+
+        let antenna_sees: Vec<Vec<Vec<bool>>> = if let Some(vt) = vis_table {
+            antenna_cand_idx.iter()
+                .map(|&ci| vt.expand(ci, n_buildings))
+                .collect()
+        } else {
+            global_best.antennas.iter()
+                .map(|&ant_pos| {
+                    sampled.iter().zip(buildings.iter())
+                        .map(|(sb, bld)| {
+                            sb.samples.iter()
+                                .map(|&(pt, _)| is_visible(ant_pos, pt, bld.id, buildings, rtree))
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Build vis_count
+        let mut vis_count: Vec<Vec<u8>> = sampled.iter()
+            .map(|sb| vec![0u8; sb.samples.len()])
+            .collect();
+        for sees in &antenna_sees {
+            for (b, b_sees) in sees.iter().enumerate() {
+                for (s, &v) in b_sees.iter().enumerate() {
+                    if v { vis_count[b][s] = vis_count[b][s].saturating_add(1); }
+                }
+            }
+        }
+
+        // Score each antenna by redundancy (high redundancy = most of its coverage
+        // is duplicated by other antennas, making it a good removal candidate)
+        let mut redundancy_scores: Vec<(usize, f64)> = (0..k).map(|a| {
+            let mut redundant_weight = 0.0_f64;
+            let mut total_weight = 0.0_f64;
+            for b in 0..n_buildings {
+                for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                    if sees {
+                        let w = sampled[b].samples[s].1;
+                        total_weight += w;
+                        if vis_count[b][s] > 1 {
+                            redundant_weight += w;
+                        }
+                    }
+                }
+            }
+            let score = if total_weight > 0.0 { redundant_weight / total_weight } else { 1.0 };
+            (a, score)
+        }).collect();
+
+        // Vary the corridor selection:
+        // - Even iterations: pick most redundant (deterministic)
+        // - Odd iterations: add randomness to explore different corridors
+        if iteration % 2 == 0 || no_improve_count == 0 {
+            // Deterministic: sort by redundancy descending
+            redundancy_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        } else {
+            // Random perturbation to explore different corridors
+            for item in &mut redundancy_scores {
+                item.1 += rng.gen::<f64>() * 0.3;
+            }
+            redundancy_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        }
+
+        let corridor_indices: Vec<usize> = redundancy_scores[..effective_corridor]
+            .iter().map(|&(a, _)| a).collect();
+
+        // Remove corridor antennas, keep the rest
+        let remove_set: std::collections::HashSet<usize> =
+            corridor_indices.iter().copied().collect();
+
+        // Build coverage state from kept antennas
+        let mut state = CoverageState::new(buildings, rtree, samples_per_unit);
+        let mut kept_antennas: Vec<Point> = Vec::with_capacity(k);
+
+        for (i, &ant) in global_best.antennas.iter().enumerate() {
+            if !remove_set.contains(&i) {
+                kept_antennas.push(ant);
+                if let Some(vt) = vis_table {
+                    state.place_antenna_from_table(find_cand_idx(&ant), tau, vt);
+                } else {
+                    state.place_antenna_ranged(ant, tau, None);
+                }
+            }
+        }
+
+        let score_before_refill = state.service_score();
+
+        // Greedily re-place the removed antennas (pure greedy, no randomness)
+        let mut refilled_antennas = kept_antennas.clone();
+        for _ in 0..effective_corridor {
+            if Instant::now() >= deadline { break; }
+
+            // Find best candidate
+            let best = if let Some(vt) = vis_table {
+                candidates.par_iter().enumerate()
+                    .map(|(ci, _)| {
+                        let (bg, fg) = state.marginal_gain_from_table(ci, tau, vt);
+                        (bg, fg, ci)
+                    })
+                    .max()
+            } else {
+                candidates.par_iter().enumerate()
+                    .map(|(ci, c)| {
+                        let (bg, fg) = state.marginal_gain_ranged(c.position, tau, None);
+                        (bg, fg, ci)
+                    })
+                    .max()
+            };
+
+            if let Some((_bg, _fg, ci)) = best {
+                let pos = candidates[ci].position;
+                refilled_antennas.push(pos);
+                if let Some(vt) = vis_table {
+                    state.place_antenna_from_table(ci, tau, vt);
+                } else {
+                    state.place_antenna(pos, tau);
+                }
+            }
+        }
+
+        let new_score = state.service_score();
+        let new_solution = Solution {
+            antennas: refilled_antennas,
+            serviced_buildings: state.serviced_ids(),
+            service_score: new_score,
+        };
+
+        if new_score > global_best.service_score {
+            info!("  Corridor #{}: IMPROVED {} → {} (removed {} antennas, pre-refill={})",
+                iteration, global_best.service_score, new_score,
+                effective_corridor, score_before_refill);
+            global_best = new_solution;
+            no_improve_count = 0;
+
+            // Send viz update
+            if let Some(viz) = viz {
+                viz.force_send(VizSnapshot {
+                    tau, k,
+                    phase: VizPhase::SA,
+                    iteration: iteration as u64,
+                    temperature: 0.0,
+                    score: new_score,
+                    best_score: new_score,
+                    n_buildings,
+                    antennas: global_best.antennas.iter().map(|p| [p.x, p.y]).collect(),
+                    coverage: vec![],
+                    moves_total: iteration as u64, moves_accepted: 0,
+                    moves_by_type: [0; 4], accepted_by_type: [0; 4],
+                    elapsed_secs: deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
+                    levy_scale: 0.0,
+                    tiles: None,
+                });
+            }
+        } else {
+            no_improve_count += 1;
+            if iteration % 10 == 0 {
+                info!("  Corridor #{}: no improvement (score={}, best={}, no_improve={})",
+                    iteration, new_score, global_best.service_score, no_improve_count);
+            }
+        }
+
+        // Early exit if perfect
+        if global_best.service_score >= n_buildings {
+            info!("  Corridor: all {} buildings serviced after {} iterations", n_buildings, iteration);
+            break;
+        }
+
+        iteration += 1;
+    }
+
+    info!("Corridor refinement complete: {} iterations, best score = {}/{}",
+        iteration, global_best.service_score, n_buildings);
+    global_best
+}
+
+// ---------------------------------------------------------------------------
 // Cross-pollination: extract subset from larger-k solution
 // ---------------------------------------------------------------------------
 

@@ -35,8 +35,8 @@ use crate::optimizer::{
     greedy_placement_with_snapshots_spu, simulated_annealing, sa_restart_loop,
     simulated_annealing_timed, simulated_annealing_timed_seeded,
     perturb_solution, extract_subset,
-    iterated_greedy, memetic_search, extend_solution, Candidate,
-    compute_serviced_buildings,
+    iterated_greedy, memetic_search, corridor_refinement, extend_solution,
+    Candidate, compute_serviced_buildings,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -189,6 +189,12 @@ struct Args {
     /// making results fully reproducible across runs.
     #[arg(long)]
     seed: Option<u64>,
+
+    /// Use corridor method: fix most antennas, optimize N at a time.
+    /// Value is corridor size (3-5 recommended). Requires --time-budget.
+    /// Picks the most redundant antennas, removes them, and greedily re-places.
+    #[arg(long)]
+    corridor: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,6 +2221,80 @@ fn main() {
     }
 
     // ========================================================================
+    // PHASE 3b: Corridor refinement (post-SA, when time remains)
+    // Fixes most antennas and re-optimizes small subsets (3 at a time).
+    // Runs on sub-problems that aren't perfect yet and only if we have time.
+    // ========================================================================
+
+    let corridor_deadline_ok = global_deadline
+        .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() > 15)
+        .unwrap_or(false);
+    let run_corridor = corridor_deadline_ok && !skip_sa && vis_table.is_some();
+
+    if run_corridor {
+        info!("=== Phase 3b: Corridor refinement ===");
+        let corridor_size = 3;
+
+        for tau_idx in 0..tau_values.len() {
+            for ki in 0..k_count {
+                let flat_idx = tau_idx * k_count + ki;
+                let tau = tau_values[tau_idx];
+                let k = k_values[ki];
+
+                // Deadline check
+                if let Some(dl) = global_deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                    if remaining < 10.0 {
+                        info!("  Corridor: deadline approaching, stopping");
+                        break;
+                    }
+                }
+
+                let solution = sub_solutions[flat_idx].take().unwrap();
+                if solution.service_score >= n {
+                    sub_solutions[flat_idx] = Some(solution);
+                    continue;
+                }
+
+                // Allocate time: share remaining time across imperfect sub-problems
+                let remaining_subs = (tau_idx * k_count + ki..tau_values.len() * k_count)
+                    .filter(|&fi| sub_solutions[fi].as_ref()
+                        .map(|s| s.service_score < n).unwrap_or(true))
+                    .count()
+                    .max(1);
+                let remaining_time = global_deadline.unwrap()
+                    .saturating_duration_since(Instant::now()).as_secs_f64();
+                // Reserve 40% for parallel phase, use up to 30% for corridor
+                let corr_budget = (remaining_time * 0.3 / remaining_subs as f64)
+                    .max(3.0).min(20.0);
+                let corr_deadline = std::cmp::min(
+                    Instant::now() + Duration::from_secs_f64(corr_budget),
+                    global_deadline.unwrap(),
+                );
+
+                timer.start(format!("Corridor τ={tau} k={k}"));
+                let pre_score = solution.service_score;
+                info!("  Corridor τ={tau} k={k} ({corr_budget:.0}s budget, score={pre_score})");
+
+                let refined = corridor_refinement(
+                    solution, tau, &buildings, &candidates, &rtree,
+                    corr_deadline, vis_table.as_deref(),
+                    effective_spu, corridor_size, viz_sender.as_ref(),
+                );
+
+                if refined.service_score > pre_score {
+                    info!("  Corridor improved: {} → {} (+{})",
+                        pre_score, refined.service_score, refined.service_score - pre_score);
+                } else {
+                    info!("  Corridor: no improvement (score={})", refined.service_score);
+                }
+
+                sub_solutions[flat_idx] = Some(refined);
+            }
+        }
+    }
+
+    // ========================================================================
     // Build results from sub_solutions
     // ========================================================================
 
@@ -2410,6 +2490,13 @@ fn main() {
                             sub_deadline, args.sa_temp, vis_table.as_deref(),
                             effective_spu, sa_secs, args.levy_scale,
                             viz_sender.as_ref(),
+                        )
+                    } else if let Some(corr_size) = args.corridor {
+                        info!("  Corridor refinement for τ={tau} k={k} ({:.0}s budget, size={})", time_per, corr_size);
+                        corridor_refinement(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, vis_table.as_deref(),
+                            effective_spu, corr_size, viz_sender.as_ref(),
                         )
                     } else {
                         info!("  SA restart loop for τ={tau} k={k} ({:.0}s budget)", time_per);
