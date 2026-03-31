@@ -4,6 +4,7 @@
 //! modules so that `benches/` and external tests can reference them without
 //! duplicating the module tree.
 
+pub mod adaptive;
 pub mod coverage;
 pub mod geometry;
 #[cfg(feature = "cuda")]

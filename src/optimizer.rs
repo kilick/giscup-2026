@@ -14,6 +14,8 @@ use crate::visibility::is_visible;
 use log::info;
 use ordered_float::OrderedFloat;
 use rand::prelude::*;
+#[allow(unused_imports)]
+use rand::SeedableRng;
 use rayon::prelude::*;
 use rstar::RTree;
 use std::collections::{BinaryHeap, HashMap};
@@ -1601,11 +1603,56 @@ pub fn simulated_annealing_timed(
     viz: Option<&VizSender>,
     levy_scale_frac: f64,
 ) -> Solution {
+    let mut rng = thread_rng();
+    simulated_annealing_timed_inner(
+        initial, tau, buildings, candidates, rtree, deadline, initial_temp,
+        vis_table, samples_per_unit, viz, levy_scale_frac, &mut rng,
+    )
+}
+
+/// Seeded variant of `simulated_annealing_timed` for deterministic behavior.
+///
+/// Uses a `ChaCha8Rng` seeded from the given seed value instead of `thread_rng()`.
+/// This enables reproducible SA runs, which is essential for adaptive parallel
+/// search where we want to test different parameters independently.
+pub fn simulated_annealing_timed_seeded(
+    initial: Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+    levy_scale_frac: f64,
+    seed: u64,
+) -> Solution {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    simulated_annealing_timed_inner(
+        initial, tau, buildings, candidates, rtree, deadline, initial_temp,
+        vis_table, samples_per_unit, None, levy_scale_frac, &mut rng,
+    )
+}
+
+fn simulated_annealing_timed_inner(
+    initial: Solution,
+    tau: f64,
+    buildings: &[Polygon],
+    candidates: &[Candidate],
+    rtree: &RTree<PolygonEnvelope>,
+    deadline: Instant,
+    initial_temp: f64,
+    vis_table: Option<&VisibilityTable>,
+    samples_per_unit: f64,
+    viz: Option<&VizSender>,
+    levy_scale_frac: f64,
+    mut rng: &mut impl Rng,
+) -> Solution {
     if initial.antennas.is_empty() || candidates.is_empty() {
         return initial;
     }
 
-    let mut rng = thread_rng();
     let n_buildings = buildings.len();
 
     let sampled: Vec<SampledBuilding> = buildings
