@@ -850,45 +850,131 @@ fn solve_tiled(
                         sa_round + 1, imperfect_tiles.len(), per_tile_budget, remaining,
                     );
 
-                    // Run SA on imperfect tiles in parallel
+                    // Run SA on imperfect tiles.
+                    //
+                    // GPU vs CPU strategy: GPU SA is ~2.5x faster per tile but
+                    // processes tiles sequentially. CPU uses Rayon to process
+                    // tiles in parallel across all cores. GPU only wins when the
+                    // number of imperfect tiles is small enough that sequential
+                    // GPU processing beats parallel CPU.
+                    //
+                    // Heuristic: use GPU when n_imperfect <= num_cpus (the GPU's
+                    // per-tile speedup compensates for lack of parallelism).
+                    // Otherwise use CPU parallel — more rounds > faster iterations.
+                    let num_cpus = rayon::current_num_threads();
+                    let _use_gpu_sa = gpu && imperfect_tiles.len() <= num_cpus;
+
+                    // Helper closure to build SA input for a tile
+                    let build_sa_input = |ti: usize| -> Option<(usize, optimizer::Solution, Instant)> {
+                        let td = &tile_data[ti];
+                        if tile_allocations[ti] == 0 { return None; }
+
+                        let now = Instant::now();
+                        if now >= dl || now >= sub_deadline { return None; }
+
+                        let tile_ants: Vec<Point> = selected.iter()
+                            .filter(|&&(_, t, _)| t == ti)
+                            .map(|&(p, _, _)| p)
+                            .collect();
+
+                        let local_serviced = compute_serviced_buildings(
+                            &tile_ants, tau, &td.local_buildings,
+                            &td.local_rtree, td.effective_spu,
+                        );
+                        let sa_input = optimizer::Solution {
+                            antennas: tile_ants,
+                            serviced_buildings: local_serviced.clone(),
+                            service_score: local_serviced.len(),
+                        };
+
+                        if sa_input.service_score >= td.local_buildings.len() {
+                            return None; // already perfect
+                        }
+
+                        let sa_dl = [
+                            now + Duration::from_secs_f64(per_tile_budget),
+                            sub_deadline,
+                            dl,
+                        ].into_iter().min().unwrap();
+
+                        Some((ti, sa_input, sa_dl))
+                    };
+
+                    // Adaptive temperature
+                    let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
+                    let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
+
+                    #[cfg(feature = "cuda")]
+                    let sa_improvements: Vec<(usize, Vec<Point>, usize)> = if _use_gpu_sa {
+                        // GPU path: process tiles sequentially through GPU SA.
+                        // Each tile initializes GpuSaState, runs SA, then drops it.
+                        // Used when few tiles remain — GPU's ~2.5x per-tile speedup
+                        // beats CPU parallelism when tiles <= num_cpus.
+                        info!("  Using GPU SA for {} tiles (sequential, ~2.5x per-tile speedup)",
+                            imperfect_tiles.len());
+                        imperfect_tiles.iter()
+                            .filter_map(|&ti| {
+                                let (ti, sa_input, sa_dl) = build_sa_input(ti)?;
+                                let td = &tile_data[ti];
+
+                                // Need vis_table for GPU SA
+                                let vt = match td.vis_table.as_deref() {
+                                    Some(vt) => vt,
+                                    None => return None,
+                                };
+
+                                let sa_result = crate::gpu_sa::simulated_annealing_timed_gpu(
+                                    sa_input.clone(),
+                                    tau,
+                                    &td.local_buildings,
+                                    &td.candidates,
+                                    &td.local_rtree,
+                                    sa_dl,
+                                    eff_temp,
+                                    vt,
+                                    td.effective_spu,
+                                );
+
+                                if sa_result.service_score > sa_input.service_score {
+                                    Some((ti, sa_result.antennas, sa_result.service_score))
+                                } else {
+                                    None
+                                }
+                            }).collect()
+                    } else {
+                        // CPU path: Rayon parallel (better when many tiles)
+                        imperfect_tiles.par_iter()
+                            .filter_map(|&ti| {
+                                let (ti, sa_input, sa_dl) = build_sa_input(ti)?;
+                                let td = &tile_data[ti];
+
+                                let sa_result = simulated_annealing_timed(
+                                    sa_input.clone(),
+                                    tau,
+                                    &td.local_buildings,
+                                    &td.candidates,
+                                    &td.local_rtree,
+                                    sa_dl,
+                                    eff_temp,
+                                    td.vis_table.as_deref(),
+                                    td.effective_spu,
+                                    None,
+                                    0.1,
+                                );
+
+                                if sa_result.service_score > sa_input.service_score {
+                                    Some((ti, sa_result.antennas, sa_result.service_score))
+                                } else {
+                                    None
+                                }
+                            }).collect()
+                    };
+
+                    #[cfg(not(feature = "cuda"))]
                     let sa_improvements: Vec<(usize, Vec<Point>, usize)> = imperfect_tiles.par_iter()
                         .filter_map(|&ti| {
+                            let (ti, sa_input, sa_dl) = build_sa_input(ti)?;
                             let td = &tile_data[ti];
-                            if tile_allocations[ti] == 0 { return None; }
-
-                            // Check deadline (respect both sub-problem and global)
-                            let now = Instant::now();
-                            if now >= dl || now >= sub_deadline { return None; }
-
-                            // Build solution with only the allocated antennas for this tile
-                            let tile_ants: Vec<Point> = selected.iter()
-                                .filter(|&&(_, t, _)| t == ti)
-                                .map(|&(p, _, _)| p)
-                                .collect();
-
-                            let local_serviced = compute_serviced_buildings(
-                                &tile_ants, tau, &td.local_buildings,
-                                &td.local_rtree, td.effective_spu,
-                            );
-                            let sa_input = optimizer::Solution {
-                                antennas: tile_ants,
-                                serviced_buildings: local_serviced.clone(),
-                                service_score: local_serviced.len(),
-                            };
-
-                            if sa_input.service_score >= td.local_buildings.len() {
-                                return None; // already perfect with allocated antennas
-                            }
-
-                            let sa_dl = [
-                                now + Duration::from_secs_f64(per_tile_budget),
-                                sub_deadline,
-                                dl,
-                            ].into_iter().min().unwrap();
-                            // Adaptive temperature: higher for high-tau (harder problems),
-                            // lower in later rounds (exploit more)
-                            let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
-                            let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
 
                             let sa_result = simulated_annealing_timed(
                                 sa_input.clone(),
@@ -907,9 +993,6 @@ fn solve_tiled(
                             if sa_result.service_score > sa_input.service_score {
                                 Some((ti, sa_result.antennas, sa_result.service_score))
                             } else {
-                                // Even if score didn't improve, keep the SA result if it
-                                // equals the input (SA may have found different positions
-                                // that enable better future rounds)
                                 None
                             }
                         }).collect();

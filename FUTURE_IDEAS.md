@@ -7,6 +7,7 @@
 - ~~Adaptive parallel search~~ — DONE: `--adaptive` flag, evolutionary parameter tuning (+1.6%)
 - ~~GPU per-tile precompute~~ — DONE: `GpuVisibilityEngine` with init-once pattern, 2.5-2.8x speedup
 - ~~GPU SA delta evaluation~~ — DONE: vis_table + SA state on GPU, ~11x faster iterations, +1.4% on 1K dense
+- ~~GPU SA in tiled solver~~ — DONE: wired `simulated_annealing_timed_gpu()` into per-tile iterative SA loop; adaptive strategy uses GPU when few tiles remain (sequential ~2.5x per-tile), CPU Rayon parallel when many tiles (16x parallelism wins)
 - ~~Correctness test suite~~ — DONE: 6 validation tests (exact verification, monotonicity, etc.)
 - ~~Clustered dataset generator~~ — DONE: `--clusters N` with per-cluster street orientation
 
