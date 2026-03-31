@@ -193,7 +193,10 @@ achieves near-optimal results.
 | Consistent SPU | Greedy/SA/vis_table all use same samples_per_unit | #33 |
 | Exact vis_table | Removed shadow map false negatives (~40% in dense envs) | #34 |
 | Cross-pollination | Greedy-drop subsets from larger-k seed smaller-k | #32 |
-| Per-tile SA refinement | SA on imperfect tiles after greedy, parallel via Rayon | -- |
+| Per-tile SA refinement | SA on imperfect tiles after greedy, parallel via Rayon | — |
+| DP antenna allocation | Knapsack DP distributes k optimally across tiles | — |
+| Iterative SA loop | Multiple SA rounds on imperfect tiles until deadline | — |
+| Adaptive parallel search | Evolutionary parameter tuning across parallel SA runs (+1.6%) | — |
 
 ### Visibility computation
 

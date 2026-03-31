@@ -40,6 +40,7 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/svg.rs` | SVG rendering library with edge illumination, coverage labels, sight lines |
 | `src/main.rs` | CLI (`clap`), two-pass orchestration: quick pass → parallel improvement with scheduler |
 | `src/tiling.rs` | Spatial tile partitioning for large datasets (5K+ buildings); `Tile`, `TileConfig`, `build_tiles`, `allocate_k` |
+| `src/adaptive.rs` | Adaptive parallel search with evolutionary parameter tuning (`--adaptive`) |
 | `src/tests.rs` | 86 edge-case + scaling tests — run these before committing anything |
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
 | `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |

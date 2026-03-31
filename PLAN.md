@@ -59,7 +59,12 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] **k-monotonicity enforcement** — k=200 ≥ k=100 ≥ k=50 guaranteed
 - [x] **Breadth-first greedy** — all τ values get greedy before any get SA
 - [x] **Per-tile SA refinement** -- short SA after greedy for imperfect tiles, parallel across tiles
-- [x] 80 tests passing (63 bin + 17 lib)
+- [x] **DP antenna allocation** — knapsack DP distributes k across tiles optimally
+- [x] **Iterative SA loop** — multiple SA rounds on imperfect tiles until deadline
+- [x] **Adaptive parallel search** — `--adaptive` flag runs parallel SA with evolutionary parameter tuning (+1.6% on hard sub-problems)
+- [x] **Clustered dataset generator** — `--clusters N` with per-cluster street orientation
+- [x] **Correctness test suite** — 6 tests: exact verification, k/τ-monotonicity, perimeter placement, vis_table consistency, SA non-regression
+- [x] 86 tests passing
 
 ## Current Performance (March 29 2026)
 

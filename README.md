@@ -247,6 +247,7 @@ cargo test
 | `--visualize-dir` | *(none)* | Directory for SVG visualizations (created automatically) |
 | `--live-viz` | *(none)* | Start real-time browser dashboard on localhost (optional port, default 9876) |
 | `--gpu` | `false` | Use GPU (CUDA) for visibility precompute. Build with `--features cuda` |
+| `--adaptive` | `false` | Adaptive parallel search: runs multiple SA instances with evolutionary parameter tuning |
 
 ## Input Format
 
