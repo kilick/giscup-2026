@@ -1674,6 +1674,15 @@ fn main() {
     let _ = (bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y); // suppress unused warnings
     info!("Bounding box diagonal: {:.1}", bbox_diag);
 
+    // ── Parse and sort tau/k values (used by auto-tune and solve) ─────────
+    let mut k_values = args.k.clone();
+    k_values.sort_unstable();
+    k_values.dedup();
+
+    let mut tau_values = args.tau.clone();
+    tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    tau_values.dedup();
+
     // ── Auto-tune (when --auto is set) ───────────────────────────────────
     // Compute dataset characteristics, then select optimal parameters.
     // CLI flags override auto-tuned values.
@@ -1681,27 +1690,21 @@ fn main() {
     let avg_perimeter = buildings.iter().map(|b| b.perimeter()).sum::<f64>()
         / n.max(1) as f64;
 
-    // Parse tau and k early for auto-tune (they're also used later)
-    let mut k_values_preview = args.k.clone();
-    k_values_preview.sort_unstable();
-    k_values_preview.dedup();
-    let mut tau_values_preview = args.tau.clone();
-    tau_values_preview.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    tau_values_preview.dedup();
-
     let auto_config: Option<SolverConfig> = if args.auto {
         Some(auto_tune(
             n, bbox_area, avg_perimeter,
-            &tau_values_preview, &k_values_preview,
+            &tau_values, &k_values,
             args.time_budget as f64,
         ))
     } else {
         None
     };
 
-    // Effective tile threshold (auto-tuned or default)
+    // Effective tile threshold (auto-tuned or default).
+    // When auto-tune says "use tiling", set threshold to 0 so tiling always activates.
+    // When auto-tune says "no tiling", set to MAX so it never activates.
     let effective_tile_threshold = if let Some(ref cfg) = auto_config {
-        if cfg.use_tiling { n.min(cfg.tile_target * 10) } else { usize::MAX }
+        if cfg.use_tiling { 0 } else { usize::MAX }
     } else {
         TILE_THRESHOLD
     };
@@ -2023,14 +2026,6 @@ fn main() {
     // ── Solve sub-problems ───────────────────────────────────────────────────
     let mut results: Vec<SubProblemResult> = Vec::new();
     let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> = Vec::new();
-
-    let mut k_values = args.k.clone();
-    k_values.sort_unstable();
-    k_values.dedup();
-
-    let mut tau_values = args.tau.clone();
-    tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    tau_values.dedup();
 
     // ========================================================================
     // TILED PATH: for large datasets, partition into spatial tiles and solve

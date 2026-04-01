@@ -176,38 +176,15 @@ fn point_on_perimeter(
 
     for (bid, building) in buildings.iter().enumerate() {
         for edge in building.edges() {
-            // Distance from point to segment
-            let dist_sq = point_to_segment_dist_sq(point, edge.a, edge.b);
-            if dist_sq <= tol_sq {
+            let closest = edge.closest_point(point);
+            let dx = point.x - closest.x;
+            let dy = point.y - closest.y;
+            if dx * dx + dy * dy <= tol_sq {
                 return Some(bid);
             }
         }
     }
     None
-}
-
-/// Squared distance from point P to segment AB.
-fn point_to_segment_dist_sq(p: Point, a: Point, b: Point) -> f64 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len_sq = dx * dx + dy * dy;
-
-    if len_sq < 1e-15 {
-        // Degenerate segment (a == b)
-        let ex = p.x - a.x;
-        let ey = p.y - a.y;
-        return ex * ex + ey * ey;
-    }
-
-    // Project P onto AB, clamped to [0, 1]
-    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq;
-    let t = t.max(0.0).min(1.0);
-
-    let proj_x = a.x + t * dx;
-    let proj_y = a.y + t * dy;
-    let ex = p.x - proj_x;
-    let ey = p.y - proj_y;
-    ex * ex + ey * ey
 }
 
 fn main() {
@@ -322,11 +299,13 @@ fn main() {
 
         // Independently compute coverage for all buildings
         println!("  Computing verified coverage (exact is_visible)...");
+        let coverages: Vec<f64> = buildings.iter().map(|building| {
+            compute_coverage_from_set(&entry.antennas, building, &buildings, &rtree)
+        }).collect();
+
         let mut verified_serviced: Vec<usize> = Vec::new();
-        for (bid, building) in buildings.iter().enumerate() {
-            let coverage =
-                compute_coverage_from_set(&entry.antennas, building, &buildings, &rtree);
-            if coverage >= entry.tau {
+        for (bid, &cov) in coverages.iter().enumerate() {
+            if cov >= entry.tau {
                 verified_serviced.push(bid);
             }
         }
@@ -387,15 +366,9 @@ fn main() {
             );
             if args.verbose {
                 for &bid in false_positives.iter().take(10) {
-                    let cov = compute_coverage_from_set(
-                        &entry.antennas,
-                        &buildings[bid],
-                        &buildings,
-                        &rtree,
-                    );
                     println!(
                         "    building {} ({}): coverage={:.4}, needed={}",
-                        bid, original_ids[bid], cov, entry.tau
+                        bid, original_ids[bid], coverages[bid], entry.tau
                     );
                 }
             }
