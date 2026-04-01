@@ -3711,10 +3711,107 @@ pub fn verification_rescue(
         }
     }
 
-    // Step 2: Try to rescue each borderline building.
-    // For each building, the search for the best swap is parallelized across
-    // all (antenna_idx, candidate) pairs. The application of each rescue
-    // remains sequential (modifies antenna positions).
+    // Step 2: Generate witness-targeted candidates for borderline buildings.
+    // For each borderline building, find its uncovered perimeter points and
+    // generate new candidate positions on nearby building edges that could
+    // see those points. This expands the search space beyond the original
+    // 5m-spaced candidates.
+    let mut witness_positions: Vec<Point> = Vec::new();
+    for &(bid, _) in &borderline {
+        let bld = &buildings[bid];
+        let perimeter = bld.perimeter();
+        if perimeter < EPS { continue; }
+
+        // Sample perimeter and find uncovered points
+        for edge in bld.edges() {
+            let edge_len = edge.length();
+            if edge_len < EPS { continue; }
+            let edge_samples = ((edge_len / 1.0).ceil() as usize).max(2);
+            for si in 0..edge_samples {
+                let t = (si as f64 + 0.5) / edge_samples as f64;
+                let pt = edge.at(t.min(1.0 - 1e-12));
+                // Check if this point is visible from any antenna
+                let visible = antennas.iter().any(|&ant|
+                    is_visible(ant, pt, bid, buildings, rtree)
+                );
+                if !visible {
+                    witness_positions.push(pt);
+                }
+            }
+        }
+    }
+
+    // For each witness point, find nearby building edges and generate
+    // candidate positions that could see the witness.
+    let mut extra_candidates: Vec<Point> = Vec::new();
+    let witness_search_radius = 50.0; // look for candidates within 50m
+    let wr2 = witness_search_radius * witness_search_radius;
+
+    for &witness in &witness_positions {
+        let w_aabb = rstar::AABB::from_corners(
+            [witness.x - witness_search_radius, witness.y - witness_search_radius],
+            [witness.x + witness_search_radius, witness.y + witness_search_radius],
+        );
+        for env in rtree.locate_in_envelope_intersecting(&w_aabb) {
+            let bld = &buildings[env.polygon_id];
+            for edge in bld.edges() {
+                let closest = edge.closest_point(witness);
+                let dx = closest.x - witness.x;
+                let dy = closest.y - witness.y;
+                if dx * dx + dy * dy < wr2 {
+                    // Generate candidates at fine spacing along this part of the edge
+                    let edge_len = edge.length();
+                    if edge_len < EPS { continue; }
+                    // Find the parameter range near the closest point
+                    let t_closest = {
+                        let edx = edge.b.x - edge.a.x;
+                        let edy = edge.b.y - edge.a.y;
+                        let len2 = edx * edx + edy * edy;
+                        if len2 < EPS { 0.5 } else {
+                            ((closest.x - edge.a.x) * edx + (closest.y - edge.a.y) * edy) / len2
+                        }
+                    };
+                    // Sample ±2m around the closest point at 0.5m intervals
+                    let dt = 0.5 / edge_len;
+                    let t_lo = (t_closest - 4.0 * dt).max(0.0);
+                    let t_hi = (t_closest + 4.0 * dt).min(1.0);
+                    let n_fine = ((t_hi - t_lo) / dt).ceil() as usize;
+                    for fi in 0..=n_fine {
+                        let t = t_lo + fi as f64 * dt;
+                        if t > t_hi { break; }
+                        extra_candidates.push(edge.at(t.min(1.0 - 1e-12)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate and cap extra candidates to avoid blowing up search time
+    extra_candidates.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap().then(a.y.partial_cmp(&b.y).unwrap()));
+    let mut deduped_extra: Vec<Point> = Vec::new();
+    for &pt in &extra_candidates {
+        if deduped_extra.last().map(|&last: &Point| last.dist(pt) > 0.5).unwrap_or(true) {
+            deduped_extra.push(pt);
+        }
+    }
+    // Cap at 2000 extra candidates to keep swap search fast
+    if deduped_extra.len() > 2000 {
+        // Keep every Nth to stay under cap
+        let stride = (deduped_extra.len() + 1999) / 2000;
+        deduped_extra = deduped_extra.into_iter().step_by(stride).collect();
+    }
+
+    if !deduped_extra.is_empty() {
+        info!("    Witness refinement: {} uncovered witness points → {} new candidate positions",
+            witness_positions.len(), deduped_extra.len());
+    }
+
+    // Combine original + witness candidates for the swap search
+    let all_candidate_positions: Vec<Point> = candidates.iter().map(|c| c.position)
+        .chain(deduped_extra.iter().copied())
+        .collect();
+
+    // Step 3: Try to rescue each borderline building using expanded candidates.
     for &(bid, _cov) in &borderline {
         if Instant::now() >= deadline { break; }
 
@@ -3725,30 +3822,28 @@ pub fn verification_rescue(
         let bld_diag = bld.perimeter() / 2.0;
         let search_radius = bld_diag * 3.0;
         let r2 = search_radius * search_radius;
-        let nearby_cands: Vec<usize> = candidates.iter().enumerate()
-            .filter(|(_, c)| {
-                let dx = c.position.x - bcx;
-                let dy = c.position.y - bcy;
+
+        // Use ALL candidate positions (original + witness-generated)
+        let nearby_positions: Vec<Point> = all_candidate_positions.iter()
+            .filter(|c| {
+                let dx = c.x - bcx;
+                let dy = c.y - bcy;
                 dx * dx + dy * dy < r2
             })
-            .map(|(i, _)| i)
+            .copied()
             .collect();
 
-        if nearby_cands.is_empty() { continue; }
+        if nearby_positions.is_empty() { continue; }
 
-        // Build all (antenna_idx, candidate_idx) swap pairs to evaluate
-        let swap_pairs: Vec<(usize, usize)> = (0..k)
-            .flat_map(|ai| nearby_cands.iter().map(move |&ci| (ai, ci)))
-            .filter(|&(ai, ci)| antennas[ai].dist(candidates[ci].position) > 1e-6)
+        // Build swap pairs: (antenna_idx, candidate_position)
+        let swap_pairs: Vec<(usize, Point)> = (0..k)
+            .flat_map(|ai| nearby_positions.iter().map(move |&pos| (ai, pos)))
+            .filter(|&(ai, pos)| antennas[ai].dist(pos) > 1e-6)
             .collect();
 
-        // Evaluate all swaps in parallel: for each pair, compute the exact
-        // coverage of the borderline building with the swap applied.
         let antennas_ref = &antennas;
         let best_rescue: Option<(usize, Point, f64)> = swap_pairs.par_iter()
-            .filter_map(|&(ai, ci)| {
-                let cand_pos = candidates[ci].position;
-                // Build temporary antenna list with the swap
+            .filter_map(|&(ai, cand_pos)| {
                 let tmp_antennas: Vec<Point> = antennas_ref.iter().enumerate()
                     .map(|(idx, &a)| if idx == ai { cand_pos } else { a })
                     .collect();
@@ -3763,12 +3858,10 @@ pub fn verification_rescue(
             })
             .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
 
-        // Apply best rescue if found, verifying no other buildings are lost
         if let Some((ant_idx, new_pos, _new_cov)) = best_rescue {
             let old_pos = antennas[ant_idx];
             antennas[ant_idx] = new_pos;
 
-            // Check nearby serviced buildings in parallel for regressions
             let check_r2 = r2;
             let lost: usize = buildings.par_iter().enumerate()
                 .filter(|&(i, _)| current_cov[i] >= tau)

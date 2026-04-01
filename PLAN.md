@@ -112,12 +112,10 @@ Verification rescue and standalone verifier now use exact method. Removed buggy
 per-occluder-edge approach (AABB blocker detection issue). Score-neutral but matches
 judge evaluation precision.
 
-### 3. Iterative witness refinement (medium value, medium effort)
-After initial solve, systematically find "witness" points where exact verification fails,
-add new candidates near them, re-solve with ILP or focused greedy. More principled than
-our current verification rescue — converges to optimal in O(n³) iterations for the
-art gallery variant. Requires ILP solver.
-*Ref: Tozoni et al. (2016) "Engineering Art Galleries"; ACM TOMS Algorithm 966.*
+### ~~3. Iterative witness refinement~~ — DONE (+2 total, 7 buildings rescued, merged)
+Finds uncovered perimeter points on borderline buildings, generates new candidate
+positions on nearby building edges that could see them (0.5m spacing, capped at 2000),
+then runs expanded swap search. Rescued buildings that original 5m candidates couldn't reach.
 
 ### 4. Sample dataset calibration (high value when available)
 When the competition sample dataset drops: profile building count, density, polygon
