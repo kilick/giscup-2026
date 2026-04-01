@@ -93,11 +93,11 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ## Next Up
 
-1. **Sample dataset** — expected any day now from competition organizers. When it drops: parse, check building count/density, run full 9-sub-problem sweep, calibrate parameters, verify I/O format matches judge expectations.
+1. **Investigate low-k optimality gap** — LP bounds reveal we achieve only 57-68% of the LP upper bound on k=5 and k=10 sub-problems (vs 97%+ on k=25). Since competition scoring normalizes per sub-problem, this is the biggest improvement opportunity. Possible approaches: more GRASP starts, ILP-based placement for small k (feasible with ~200 candidates), better greedy tiebreaking, exhaustive search of top candidates.
 
-2. **Parallelize verification rescue** — currently sequential per building. Each borderline building's rescue is independent — can parallelize with Rayon for 4-8x speedup.
+2. **Sample dataset** — expected any day now from competition organizers. When it drops: parse, check building count/density, run full 9-sub-problem sweep, calibrate parameters, verify I/O format matches judge expectations.
 
-3. **Incremental exact verification during SA** — every N iterations, exact-verify the top 10 borderline buildings and use exact scores to bias move selection toward rescuing them. Closes the sample/exact gap during search rather than only post-hoc.
+3. **Parallelize verification rescue** — currently sequential per building. Each borderline building's rescue is independent — can parallelize with Rayon for 4-8x speedup.
 
 ## Future Ideas (research-informed, ranked by expected value)
 
