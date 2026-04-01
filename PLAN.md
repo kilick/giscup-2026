@@ -103,9 +103,9 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ### High value — likely to improve competition score
 
-- **Warm-start SA from corridor** — corridor refinement often finds good multi-antenna rearrangements. Use corridor output as SA warm-start with a short reheat to explore the local basin.
+- **Sample dataset calibration** — when the competition sample dataset drops, profile its characteristics (building count, density, polygon complexity, shared edges) and tune all parameters. This is likely the single highest-value activity remaining.
 
-- **Building importance ranking** — some buildings are much easier to service than others (isolated, small, few occluders). Prioritize candidate generation and SA moves toward "almost serviced" buildings rather than hopeless ones.
+- **Tiled solver improvements** — the tiled path handles ≥5K buildings. If competition data is large, improving tile boundary handling, inter-tile antenna sharing, and DP allocation could matter more than any monolithic solver change.
 
 ### Medium value — worth exploring
 
@@ -139,6 +139,9 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 | Adaptive candidate density | -0.5% | Neighbor-count weighted spacing. Extra candidates cost precompute time; uniform spacing with facing-open heuristic is sufficient |
 | Multi-resolution solve | -0.7% | Fine candidates (2m) near antenna positions + focused SA. Precompute overhead steals time from parallel workers which are more effective |
 | Weighted time allocation | -0.6% | τ×(n/k) weighting for quick-pass SA budget. Parallel workers scheduler already does dynamic allocation; weighted quick-pass hurts medium sub-problems |
+| Warm-start SA from corridor | -0.5% | Short SA after corridor improvement. Steals time from parallel workers which are more effective |
+| SA temperature tuning (2x/0.5x) | -0.5% | Higher and lower temps both regress. Current auto-calibrated cooling is well-tuned |
+| Building importance ranking | ~0% | Already implemented: near_threshold list + gap_building + targeted/gradient moves already bias toward almost-serviced buildings |
 
 ## Competition Timeline
 
