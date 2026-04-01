@@ -99,32 +99,47 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 3. **Incremental exact verification during SA** — every N iterations, exact-verify the top 10 borderline buildings and use exact scores to bias move selection toward rescuing them. Closes the sample/exact gap during search rather than only post-hoc.
 
-## Future Ideas
+## Future Ideas (research-informed, ranked by expected value)
 
-### High value — likely to improve competition score
+### 1. LP upper bound (high value, medium effort)
+Formulate antenna placement as weighted set cover ILP: binary variable per candidate,
+coverage constraint per building (visible fraction ≥ τ), cardinality constraint (≤ k).
+Solve the LP relaxation (fractional guards) to get an upper bound on achievable score.
+Tells us how close to optimal we are — if at 95% of LP bound, stop searching. Can
+guide the dynamic scheduler to focus time on sub-problems with largest optimality gaps.
+Requires an LP solver crate (e.g., `good_lp` + HiGHS backend).
+*Ref: Couto, de Rezende, de Souza (2011) — Art Gallery ILP; MCLP literature.*
 
-- **Sample dataset calibration** — when the competition sample dataset drops, profile its characteristics (building count, density, polygon complexity, shared edges) and tune all parameters. This is likely the single highest-value activity remaining.
+### 2. Exact visibility via angular sweep (high value, high effort)
+Replace sample-based coverage with exact visibility polygon computation. For each
+antenna, run a rotational sweep (Asano algorithm, O(n log n)) to compute the exact
+visible boundary segments on every building. Eliminates ALL sampling error — coverage
+matches exactly what judges compute. CGAL's triangular expansion variant is 50x faster.
+Major implementation but the single biggest correctness improvement possible.
+*Ref: Bungiu et al. (2014) "Efficient Computation of Visibility Polygons"; O'Rourke Ch. 8.*
 
-- **Tiled solver improvements** — the tiled path handles ≥5K buildings. If competition data is large, improving tile boundary handling, inter-tile antenna sharing, and DP allocation could matter more than any monolithic solver change.
+### 3. Iterative witness refinement (medium value, medium effort)
+After initial solve, systematically find "witness" points where exact verification fails,
+add new candidates near them, re-solve with ILP or focused greedy. More principled than
+our current verification rescue — converges to optimal in O(n³) iterations for the
+art gallery variant. Requires ILP solver.
+*Ref: Tozoni et al. (2016) "Engineering Art Galleries"; ACM TOMS Algorithm 966.*
 
-### Medium value — worth exploring
+### 4. Sample dataset calibration (high value when available)
+When the competition sample dataset drops: profile building count, density, polygon
+complexity, shared edges. Tune spacing, GRASP budget, SA temperature, tile size, and
+candidate cap. May reveal bottlenecks our synthetic benchmarks don't capture.
 
-- **Exact visibility intervals** — replace sampling with angular sweep: for each antenna, compute exact visible arcs on each building using an event-driven sweep line. Eliminates all sampling error. Complex to implement but would give perfect judge-matching coverage. The literature has O(n log n) algorithms for this.
-
-- **Edge-aware sample density** — instead of uniform samples per unit length, sample more densely near visibility transition points (building corners, occlusion boundaries). Reduces sample count while improving accuracy at critical points.
-
-- **Candidate regeneration during SA** — after SA converges, regenerate candidates with finer spacing around the best antenna positions. Re-run SA on the denser candidate set for precision improvement without paying the full precompute cost.
-
-- **Building importance ranking** — some buildings are much easier to service than others (isolated, small, few occluders). Prioritize candidate generation and SA moves toward "almost serviced" buildings rather than hopeless ones.
-
-- **Upper bound computation** — LP relaxation of the antenna placement problem gives an upper bound on achievable score. Useful for knowing how close to optimal we are and when to stop searching.
+### 5. Tiled solver boundary improvements (medium value for large datasets)
+Improve inter-tile antenna sharing: allow antennas placed on tile boundaries to count
+toward both tiles. Better DP allocation with cross-tile coverage estimation. Matters
+most if competition dataset is large (10K+ buildings).
 
 ### Lower value / research
-
-- **Integer programming formulation** — ILP with binary variables for candidate selection. Solvable for small instances; LP relaxation for bounds on larger ones.
-- **Submodularity exploitation** — continuous greedy, multilinear extension for tighter approximation guarantees beyond (1-1/e).
-- **RTX ray-tracing for visibility** — hardware-accelerated visibility queries via OptiX. The 2D problem doesn't map naturally to RT cores but might work with extrusion to 3D.
-- **Parallel GPU tile streaming** — overlap GPU transfers with kernel execution for pipelined per-tile precompute.
+- **Stochastic greedy** ("Lazier Than Lazy Greedy") — sample (n/k)·log(1/ε) candidates per round for linear-time greedy. Our greedy is already <1s so minimal win. *Ref: Mirzasoleiman et al. (2015).*
+- **Submodularity exploitation** — continuous greedy, multilinear extension for tighter guarantees beyond (1-1/e).
+- **RTX ray-tracing for visibility** — hardware-accelerated via OptiX. 2D problem doesn't map naturally to RT cores.
+- **Parallel GPU tile streaming** — overlap GPU transfers with kernel execution.
 
 ## Tried & Discarded
 
