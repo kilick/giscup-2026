@@ -195,6 +195,12 @@ struct Args {
     /// Picks the most redundant antennas, removes them, and greedily re-places.
     #[arg(long)]
     corridor: Option<usize>,
+
+    /// Time budget (seconds) for GRASP multi-start. When > 0, GRASP runs as
+    /// many starts as possible within the budget instead of a fixed count.
+    /// Applies to ALL k values (not just k ≤ 25). Default: 0 (use fixed count).
+    #[arg(long, default_value = "0")]
+    grasp_budget: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1960,20 +1966,29 @@ fn main() {
     }
 
     // ========================================================================
-    // PHASE 2: GRASP for small k (with deadline checking)
+    // PHASE 2: GRASP multi-start (with deadline checking)
+    // Two modes:
+    //   --grasp-budget N: time-limited GRASP for ALL k values (N seconds each)
+    //   Default: fixed count (10-20 starts) for k ≤ 25 only
     // Skip for large datasets where GRASP is too slow to be useful.
     // ========================================================================
 
     let skip_grasp = n >= 5000;
+    let use_grasp_budget = args.grasp_budget > 0.0;
     if skip_grasp {
         info!("=== Phase 2: Skipping GRASP (n={} >= 5000, too slow for large datasets) ===", n);
     }
 
     if !skip_grasp && (!use_time_budget || global_deadline.map(|dl| Instant::now() < dl).unwrap_or(true)) {
-        info!("=== Phase 2: GRASP multi-start for small k ===");
+        if use_grasp_budget {
+            info!("=== Phase 2: Time-limited GRASP ({:.0}s budget per sub-problem) ===", args.grasp_budget);
+        } else {
+            info!("=== Phase 2: GRASP multi-start for small k ===");
+        }
         for (tau_idx, &tau) in tau_values.iter().enumerate() {
             for (ki, &k) in k_values.iter().enumerate() {
-                if k > 25 { continue; }
+                // In fixed-count mode, only run for k ≤ 25
+                if !use_grasp_budget && k > 25 { continue; }
                 let flat_idx = tau_idx * k_count + ki;
                 let solution = sub_solutions[flat_idx].as_ref().unwrap();
                 if solution.service_score >= n { continue; }
@@ -1986,8 +2001,23 @@ fn main() {
                     }
                 }
 
-                // Limit GRASP time with a sub-deadline when time-budgeted
-                let grasp_deadline = if use_time_budget {
+                // Compute GRASP deadline for this sub-problem
+                let grasp_deadline = if use_grasp_budget {
+                    // Time-limited mode: use the explicit budget, capped by global deadline
+                    let budget = if use_time_budget {
+                        let remaining = global_deadline.unwrap()
+                            .saturating_duration_since(Instant::now()).as_secs_f64();
+                        args.grasp_budget.min(remaining * 0.5)
+                    } else {
+                        args.grasp_budget
+                    };
+                    let dl = Instant::now() + Duration::from_secs_f64(budget);
+                    Some(if let Some(gdl) = global_deadline {
+                        std::cmp::min(dl, gdl)
+                    } else {
+                        dl
+                    })
+                } else if use_time_budget {
                     let remaining = global_deadline.unwrap()
                         .saturating_duration_since(Instant::now()).as_secs_f64();
                     // GRASP gets at most 10% of remaining time or 30s, whichever is less
@@ -2002,37 +2032,67 @@ fn main() {
 
                 timer.start(format!("GRASP τ={tau} k={k}"));
                 let grasp_start = Instant::now();
-                let n_starts = if k <= 10 { 20 } else { 10 };
                 let mut rng: Box<dyn rand::RngCore> = if let Some(seed) = args.seed {
-                    // Deterministic: derive sub-seed from flat_idx to vary across sub-problems
                     Box::new(rand_chacha::ChaCha8Rng::seed_from_u64(seed.wrapping_add(flat_idx as u64 * 1000)))
                 } else {
                     Box::new(rand::thread_rng())
                 };
                 let mut best = solution.clone();
 
-                info!("  GRASP: {n_starts} starts for τ={tau}, k={k}");
-                for s in 0..n_starts {
-                    if let Some(dl) = grasp_deadline {
-                        if Instant::now() >= dl { break; }
+                if use_grasp_budget {
+                    // Time-limited GRASP: run as many starts as possible
+                    let budget_secs = grasp_deadline.unwrap()
+                        .saturating_duration_since(Instant::now()).as_secs_f64();
+                    info!("  Time-limited GRASP: τ={tau}, k={k} ({budget_secs:.1}s budget)");
+                    let mut starts = 0u32;
+                    while Instant::now() < grasp_deadline.unwrap() {
+                        // Vary alpha for diversity: 0.15 to 0.55
+                        use rand::Rng;
+                        let alpha = 0.15 + rng.gen::<f64>() * 0.4;
+                        let mut candidate_sol = grasp_construction(
+                            k, tau, &buildings, &candidates, &rtree,
+                            effective_spu, alpha, &mut rng,
+                            vis_table.as_deref(), grasp_deadline,
+                        );
+                        backtracking_refinement(
+                            &mut candidate_sol, tau, &buildings, &candidates, &rtree,
+                            effective_spu, vis_table.as_deref(), grasp_deadline,
+                        );
+                        if candidate_sol.service_score > best.service_score {
+                            info!("    GRASP start {}: {} → {}", starts + 1, best.service_score, candidate_sol.service_score);
+                            best = candidate_sol;
+                        }
+                        starts += 1;
                     }
-                    let alpha = 0.3;
-                    let mut candidate_sol = grasp_construction(
-                        k, tau, &buildings, &candidates, &rtree,
-                        effective_spu, alpha, &mut rng,
-                        vis_table.as_deref(), grasp_deadline,
-                    );
-                    backtracking_refinement(
-                        &mut candidate_sol, tau, &buildings, &candidates, &rtree,
-                        effective_spu, vis_table.as_deref(), grasp_deadline,
-                    );
-                    if candidate_sol.service_score > best.service_score {
-                        info!("    GRASP start {}: {} → {}", s + 1, best.service_score, candidate_sol.service_score);
-                        best = candidate_sol;
+                    let grasp_elapsed = grasp_start.elapsed();
+                    info!("  Time-limited GRASP done: {} starts in {:.1}s, score = {}",
+                        starts, grasp_elapsed.as_secs_f64(), best.service_score);
+                } else {
+                    // Fixed-count GRASP (original behavior)
+                    let n_starts = if k <= 10 { 20 } else { 10 };
+                    info!("  GRASP: {n_starts} starts for τ={tau}, k={k}");
+                    for s in 0..n_starts {
+                        if let Some(dl) = grasp_deadline {
+                            if Instant::now() >= dl { break; }
+                        }
+                        let alpha = 0.3;
+                        let mut candidate_sol = grasp_construction(
+                            k, tau, &buildings, &candidates, &rtree,
+                            effective_spu, alpha, &mut rng,
+                            vis_table.as_deref(), grasp_deadline,
+                        );
+                        backtracking_refinement(
+                            &mut candidate_sol, tau, &buildings, &candidates, &rtree,
+                            effective_spu, vis_table.as_deref(), grasp_deadline,
+                        );
+                        if candidate_sol.service_score > best.service_score {
+                            info!("    GRASP start {}: {} → {}", s + 1, best.service_score, candidate_sol.service_score);
+                            best = candidate_sol;
+                        }
                     }
+                    let grasp_elapsed = grasp_start.elapsed();
+                    info!("  GRASP done in {:.1}s, score = {}", grasp_elapsed.as_secs_f64(), best.service_score);
                 }
-                let grasp_elapsed = grasp_start.elapsed();
-                info!("  GRASP done in {:.1}s, score = {}", grasp_elapsed.as_secs_f64(), best.service_score);
                 sub_solutions[flat_idx] = Some(best);
             }
         }
@@ -2217,6 +2277,63 @@ fn main() {
             }
 
             sub_solutions[flat_idx] = Some(final_solution);
+        }
+    }
+
+    // ========================================================================
+    // PHASE 3a: Cross-pollination — extract subsets from larger-k solutions
+    // to seed smaller-k sub-problems. For each tau, iterate k values from
+    // largest to smallest; if extract_subset beats the current solution, use it.
+    // ========================================================================
+
+    let cross_poll_ok = vis_table.is_some() && n < 5000
+        && k_values.len() > 1
+        && global_deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() > 15)
+            .unwrap_or(true);
+
+    if cross_poll_ok {
+        info!("=== Phase 3a: Cross-pollination (larger-k → smaller-k) ===");
+        // Sort k values descending so we go from largest to smallest
+        let mut k_desc: Vec<(usize, usize)> = k_values.iter().enumerate()
+            .map(|(ki, &k)| (ki, k))
+            .collect();
+        k_desc.sort_by(|a, b| b.1.cmp(&a.1));
+
+        for (tau_idx, &tau) in tau_values.iter().enumerate() {
+            // For each pair (larger_k → smaller_k)
+            for i in 0..k_desc.len() {
+                let (ki_large, k_large) = k_desc[i];
+                let large_idx = tau_idx * k_count + ki_large;
+                // Clone to satisfy borrow checker (we need to mutate sub_solutions below)
+                let large_sol = sub_solutions[large_idx].as_ref().unwrap().clone();
+
+                for j in (i + 1)..k_desc.len() {
+                    let (ki_small, k_small) = k_desc[j];
+                    let small_idx = tau_idx * k_count + ki_small;
+                    let current_score = sub_solutions[small_idx].as_ref().unwrap().service_score;
+
+                    if current_score >= n { continue; }
+
+                    // Deadline check
+                    if let Some(dl) = global_deadline {
+                        if dl.saturating_duration_since(Instant::now()).as_secs() < 10 {
+                            break;
+                        }
+                    }
+
+                    let subset = extract_subset(
+                        &large_sol, k_small, tau, &buildings, &candidates, &rtree,
+                        vis_table.as_deref(), effective_spu,
+                    );
+
+                    if subset.service_score > current_score {
+                        info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
+                            tau, k_large, k_small, current_score, subset.service_score,
+                            subset.service_score - current_score);
+                        sub_solutions[small_idx] = Some(subset);
+                    }
+                }
+            }
         }
     }
 
