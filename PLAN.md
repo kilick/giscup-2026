@@ -63,6 +63,9 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Competition-day auto-tuning — `--auto` flag selects all parameters based on dataset
 - [x] Submission verifier — `cargo run --bin verify` independently validates all scores
 - [x] SVG visualizer, HTML convergence animation
+- [x] LP upper bound — `--features lp`, computes optimality gap via LP relaxation (pure Rust, minilp)
+- [x] Exact visibility via per-edge occlusion analysis (WIP — works for simple cases, blocker AABB bug pending)
+- [x] Parallel verification rescue — Rayon parallelism, 21x speedup (8.4s → 0.4s on 750 buildings)
 
 ## Current Performance (April 1, 2026)
 
@@ -97,20 +100,13 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 2. **Sample dataset** — expected any day now from competition organizers. When it drops: parse, check building count/density, run full 9-sub-problem sweep, calibrate parameters, verify I/O format matches judge expectations.
 
-3. **Parallelize verification rescue** — currently sequential per building. Each borderline building's rescue is independent — can parallelize with Rayon for 4-8x speedup.
+3. ~~**Parallelize verification rescue**~~ — DONE: Rayon parallelism on swap evaluation + regression checks. 21x speedup (8.4s → 0.4s on 750 buildings).
 
 ## Future Ideas (research-informed, ranked by expected value)
 
-### 1. LP upper bound (high value, medium effort)
-Formulate antenna placement as weighted set cover ILP: binary variable per candidate,
-coverage constraint per building (visible fraction ≥ τ), cardinality constraint (≤ k).
-Solve the LP relaxation (fractional guards) to get an upper bound on achievable score.
-Tells us how close to optimal we are — if at 95% of LP bound, stop searching. Can
-guide the dynamic scheduler to focus time on sub-problems with largest optimality gaps.
-Requires an LP solver crate (e.g., `good_lp` + HiGHS backend).
-*Ref: Couto, de Rezende, de Souza (2011) — Art Gallery ILP; MCLP literature.*
+### ~~1. LP upper bound~~ — DONE (`--features lp`, merged)
 
-### 2. Exact visibility via angular sweep (high value, high effort)
+### 2. Exact visibility via angular sweep (high value, high effort — WIP merged)
 Replace sample-based coverage with exact visibility polygon computation. For each
 antenna, run a rotational sweep (Asano algorithm, O(n log n)) to compute the exact
 visible boundary segments on every building. Eliminates ALL sampling error — coverage
