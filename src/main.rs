@@ -2281,6 +2281,63 @@ fn main() {
     }
 
     // ========================================================================
+    // PHASE 3a: Cross-pollination — extract subsets from larger-k solutions
+    // to seed smaller-k sub-problems. For each tau, iterate k values from
+    // largest to smallest; if extract_subset beats the current solution, use it.
+    // ========================================================================
+
+    let cross_poll_ok = vis_table.is_some() && n < 5000
+        && k_values.len() > 1
+        && global_deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() > 15)
+            .unwrap_or(true);
+
+    if cross_poll_ok {
+        info!("=== Phase 3a: Cross-pollination (larger-k → smaller-k) ===");
+        // Sort k values descending so we go from largest to smallest
+        let mut k_desc: Vec<(usize, usize)> = k_values.iter().enumerate()
+            .map(|(ki, &k)| (ki, k))
+            .collect();
+        k_desc.sort_by(|a, b| b.1.cmp(&a.1));
+
+        for (tau_idx, &tau) in tau_values.iter().enumerate() {
+            // For each pair (larger_k → smaller_k)
+            for i in 0..k_desc.len() {
+                let (ki_large, k_large) = k_desc[i];
+                let large_idx = tau_idx * k_count + ki_large;
+                // Clone to satisfy borrow checker (we need to mutate sub_solutions below)
+                let large_sol = sub_solutions[large_idx].as_ref().unwrap().clone();
+
+                for j in (i + 1)..k_desc.len() {
+                    let (ki_small, k_small) = k_desc[j];
+                    let small_idx = tau_idx * k_count + ki_small;
+                    let current_score = sub_solutions[small_idx].as_ref().unwrap().service_score;
+
+                    if current_score >= n { continue; }
+
+                    // Deadline check
+                    if let Some(dl) = global_deadline {
+                        if dl.saturating_duration_since(Instant::now()).as_secs() < 10 {
+                            break;
+                        }
+                    }
+
+                    let subset = extract_subset(
+                        &large_sol, k_small, tau, &buildings, &candidates, &rtree,
+                        vis_table.as_deref(), effective_spu,
+                    );
+
+                    if subset.service_score > current_score {
+                        info!("  Cross-pollination: τ={} k={}→k={}: {} → {} (+{})",
+                            tau, k_large, k_small, current_score, subset.service_score,
+                            subset.service_score - current_score);
+                        sub_solutions[small_idx] = Some(subset);
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
     // PHASE 3b: Corridor refinement (post-SA, when time remains)
     // Fixes most antennas and re-optimizes small subsets (3 at a time).
     // Runs on sub-problems that aren't perfect yet and only if we have time.
