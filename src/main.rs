@@ -201,6 +201,12 @@ struct Args {
     /// Applies to ALL k values (not just k ≤ 25). Default: 0 (use fixed count).
     #[arg(long, default_value = "0")]
     grasp_budget: f64,
+
+    /// Auto-tune solver parameters based on dataset characteristics.
+    /// Selects optimal tiling threshold, spacing, GRASP budget, SA temperature,
+    /// LAHC/SA mode, and other parameters. CLI flags override auto-tuned values.
+    #[arg(long, default_value = "false")]
+    auto: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -251,10 +257,173 @@ impl PhaseTimer {
 }
 
 // ---------------------------------------------------------------------------
+// Auto-tuning: select solver parameters based on dataset characteristics
+// ---------------------------------------------------------------------------
+
+/// Solver configuration, auto-selected or overridden by CLI flags.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct SolverConfig {
+    /// Use tiled solver vs monolithic.
+    pub use_tiling: bool,
+    /// Target buildings per tile (only used when use_tiling=true).
+    pub tile_target: usize,
+    /// Candidate spacing.
+    pub spacing: f64,
+    /// GRASP budget per sub-problem in seconds (0 = fixed count mode).
+    pub grasp_budget_secs: f64,
+    /// Number of fixed GRASP starts (when grasp_budget_secs == 0).
+    pub grasp_starts: usize,
+    /// SA initial temperature.
+    pub sa_temp: f64,
+    /// LAHC buffer length (0 = use SA instead).
+    pub lahc_length: usize,
+    /// Levy scale fraction for SA moves.
+    pub levy_scale: f64,
+    /// Samples per unit for greedy/coverage.
+    pub greedy_spu: f64,
+}
+
+/// Auto-select solver parameters based on dataset characteristics.
+///
+/// The returned config is a starting point; CLI flags can override individual
+/// fields when the user explicitly sets them.
+fn auto_tune(
+    n_buildings: usize,
+    bbox_area: f64,
+    avg_perimeter: f64,
+    tau_values: &[f64],
+    k_values: &[usize],
+    time_budget_secs: f64,
+) -> SolverConfig {
+    let density = n_buildings as f64 / bbox_area.max(1.0);
+    let max_tau = tau_values.iter().copied().fold(0.0f64, f64::max);
+    let max_k = k_values.iter().copied().max().unwrap_or(100);
+    let min_k = k_values.iter().copied().min().unwrap_or(10);
+
+    // ── Tiling threshold ─────────────────────────────────────────────────
+    // Dense datasets benefit from tiling earlier (more occlusions = more
+    // independent local problems). Sparse datasets can stay monolithic longer.
+    let tile_threshold = if density > 0.01 {
+        3000 // dense: tile earlier
+    } else if density > 0.001 {
+        5000 // moderate density
+    } else {
+        7000 // sparse: can handle more buildings monolithically
+    };
+    let use_tiling = n_buildings >= tile_threshold;
+
+    // ── Tile size ────────────────────────────────────────────────────────
+    // Denser datasets → smaller tiles (more occlusion, less cross-tile
+    // dependence). Sparse → larger tiles (need more context).
+    let tile_target = if density > 0.01 {
+        200
+    } else if density > 0.001 {
+        300
+    } else {
+        500
+    };
+
+    // ── Spacing ──────────────────────────────────────────────────────────
+    // Base spacing is 5.0; scale for large datasets to keep candidates
+    // manageable. Also account for average building size.
+    let base_spacing = (avg_perimeter / 8.0).max(3.0).min(10.0);
+    let spacing = if n_buildings >= 5000 {
+        let factor = (n_buildings as f64 / 500.0).sqrt();
+        base_spacing * factor
+    } else if n_buildings >= 2000 {
+        let factor = (n_buildings as f64 / 800.0).sqrt();
+        base_spacing * factor
+    } else if n_buildings >= 800 {
+        base_spacing * 1.3
+    } else {
+        base_spacing
+    };
+
+    // ── GRASP budget ─────────────────────────────────────────────────────
+    // Time-limited GRASP when time budget is available.
+    // Smaller k benefits more from GRASP (more value per start).
+    let grasp_budget_secs = if time_budget_secs > 0.0 {
+        if min_k <= 25 {
+            // Small k: invest 20% of time budget (up to 60s) per sub-problem
+            (time_budget_secs * 0.2 / (tau_values.len() * k_values.len()) as f64)
+                .max(10.0).min(60.0)
+        } else {
+            // Large k: GRASP is less critical, just quick starts
+            (time_budget_secs * 0.1 / (tau_values.len() * k_values.len()) as f64)
+                .max(5.0).min(30.0)
+        }
+    } else {
+        0.0 // use fixed count
+    };
+
+    let grasp_starts = if min_k <= 10 { 20 } else { 10 };
+
+    // ── SA temperature ───────────────────────────────────────────────────
+    // Higher tau → harder problem → higher temperature (wider exploration).
+    // Dense datasets → higher temperature (more local optima).
+    let sa_temp = if max_tau >= 0.6 {
+        if density > 0.005 { 15.0 } else { 10.0 }
+    } else {
+        if density > 0.005 { 8.0 } else { 5.0 }
+    };
+
+    // ── LAHC vs SA ───────────────────────────────────────────────────────
+    // LAHC is better for harder configurations (high tau, small k).
+    // SA is better for easier ones where greedy already does well.
+    let lahc_length = if max_tau >= 0.6 && max_k <= 50 {
+        5000 // hard config: use LAHC
+    } else {
+        0 // easy config: use SA
+    };
+
+    // ── Levy scale ───────────────────────────────────────────────────────
+    // Larger datasets benefit from more localized moves.
+    let levy_scale = if n_buildings >= 5000 {
+        0.05 // very local moves for large datasets
+    } else if n_buildings >= 1000 {
+        0.08
+    } else {
+        0.1
+    };
+
+    // ── Greedy SPU ───────────────────────────────────────────────────────
+    // More samples = more accurate but slower. Scale down for large datasets.
+    let greedy_spu = if n_buildings >= 5000 {
+        1.5
+    } else if n_buildings >= 2000 {
+        2.0
+    } else {
+        3.0
+    };
+
+    let config = SolverConfig {
+        use_tiling,
+        tile_target,
+        spacing,
+        grasp_budget_secs,
+        grasp_starts,
+        sa_temp,
+        lahc_length,
+        levy_scale,
+        greedy_spu,
+    };
+
+    info!("Auto-tuned config for n={}, density={:.6}, max_tau={}, max_k={}:",
+        n_buildings, density, max_tau, max_k);
+    info!("  tiling={} (threshold={}), tile_target={}", use_tiling, tile_threshold, tile_target);
+    info!("  spacing={:.2}, grasp_budget={:.1}s, sa_temp={:.1}", spacing, grasp_budget_secs, sa_temp);
+    info!("  lahc_length={}, levy_scale={:.3}, greedy_spu={:.1}", lahc_length, levy_scale, greedy_spu);
+
+    config
+}
+
+// ---------------------------------------------------------------------------
 // Tiled solver for large datasets
 // ---------------------------------------------------------------------------
 
-/// Threshold for switching to tile-based solving.
+/// Default threshold for switching to tile-based solving (used when auto-tune
+/// is not active or as a fallback).
 const TILE_THRESHOLD: usize = 5000;
 
 /// Solve all sub-problems using spatial tile partitioning.
@@ -1505,10 +1674,82 @@ fn main() {
     let _ = (bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y); // suppress unused warnings
     info!("Bounding box diagonal: {:.1}", bbox_diag);
 
+    // ── Parse and sort tau/k values (used by auto-tune and solve) ─────────
+    let mut k_values = args.k.clone();
+    k_values.sort_unstable();
+    k_values.dedup();
+
+    let mut tau_values = args.tau.clone();
+    tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    tau_values.dedup();
+
+    // ── Auto-tune (when --auto is set) ───────────────────────────────────
+    // Compute dataset characteristics, then select optimal parameters.
+    // CLI flags override auto-tuned values.
+    let bbox_area = (bbox_max_x - bbox_min_x) * (bbox_max_y - bbox_min_y);
+    let avg_perimeter = buildings.iter().map(|b| b.perimeter()).sum::<f64>()
+        / n.max(1) as f64;
+
+    let auto_config: Option<SolverConfig> = if args.auto {
+        Some(auto_tune(
+            n, bbox_area, avg_perimeter,
+            &tau_values, &k_values,
+            args.time_budget as f64,
+        ))
+    } else {
+        None
+    };
+
+    // Effective tile threshold (auto-tuned or default).
+    // When auto-tune says "use tiling", set threshold to 0 so tiling always activates.
+    // When auto-tune says "no tiling", set to MAX so it never activates.
+    let effective_tile_threshold = if let Some(ref cfg) = auto_config {
+        if cfg.use_tiling { 0 } else { usize::MAX }
+    } else {
+        TILE_THRESHOLD
+    };
+
+    // Effective SA temperature (auto-tuned or CLI)
+    let effective_sa_temp = if let Some(ref cfg) = auto_config {
+        cfg.sa_temp
+    } else {
+        args.sa_temp
+    };
+
+    // Effective LAHC length (auto-tuned or CLI)
+    let effective_lahc = if let Some(ref cfg) = auto_config {
+        cfg.lahc_length
+    } else {
+        args.lahc
+    };
+
+    // Effective levy scale (auto-tuned or CLI)
+    let effective_levy = if let Some(ref cfg) = auto_config {
+        cfg.levy_scale
+    } else {
+        args.levy_scale
+    };
+
+    // Effective greedy SPU (auto-tuned or CLI)
+    let effective_greedy_spu = if let Some(ref cfg) = auto_config {
+        cfg.greedy_spu
+    } else {
+        args.greedy_spu
+    };
+
+    // Effective GRASP budget (auto-tuned or CLI)
+    let effective_grasp_budget = if let Some(ref cfg) = auto_config {
+        if args.grasp_budget > 0.0 { args.grasp_budget } else { cfg.grasp_budget_secs }
+    } else {
+        args.grasp_budget
+    };
+
     // ── Auto-scale spacing for large datasets ─────────────────────────────
     // More buildings → more candidates → quadratically more precompute work.
     // Scale spacing up to keep candidate counts manageable (~10K target).
-    let spacing = {
+    let spacing = if let Some(ref cfg) = auto_config {
+        cfg.spacing
+    } else {
         let mut s = args.spacing;
         if n >= 5000 {
             let factor = (n as f64 / 500.0).sqrt();
@@ -1527,10 +1768,10 @@ fn main() {
     };
 
     // ── Generate candidates ──────────────────────────────────────────────────
-    // Skip global candidate generation for tiled path (n >= TILE_THRESHOLD).
+    // Skip global candidate generation for tiled path (n >= effective_tile_threshold).
     // The tiled solver generates per-tile candidates independently.
     timer.start("Generate candidates");
-    let mut candidates = if n >= TILE_THRESHOLD {
+    let mut candidates = if n >= effective_tile_threshold {
         info!("Skipping global candidate generation (tiled path, n={})", n);
         Vec::new()
     } else {
@@ -1557,7 +1798,7 @@ fn main() {
     //
     // For large datasets, we estimate the cost and skip precompute if it would
     // consume too much time or memory, falling back to on-the-fly evaluation.
-    let vis_table: Option<Arc<VisibilityTable>> = if n >= TILE_THRESHOLD {
+    let vis_table: Option<Arc<VisibilityTable>> = if n >= effective_tile_threshold {
         // Skip global precompute for tiled path — each tile builds its own vis_table.
         info!("Skipping global precompute (tiled path, n={})", n);
         None
@@ -1590,11 +1831,11 @@ fn main() {
 
         // Adaptive SPU for precompute: fewer samples per unit for large datasets.
         // SA only needs relative ranking, not fine-grained accuracy.
-        let precompute_spu = if n >= 5000 { (args.greedy_spu * 0.33).max(0.5) }
-            else if n >= 2000 { (args.greedy_spu * 0.5).max(1.0) }
-            else { args.greedy_spu };
-        if (precompute_spu - args.greedy_spu).abs() > 0.01 {
-            info!("Reduced precompute SPU: {:.1} → {:.1} for n={}", args.greedy_spu, precompute_spu, n);
+        let precompute_spu = if n >= 5000 { (effective_greedy_spu * 0.33).max(0.5) }
+            else if n >= 2000 { (effective_greedy_spu * 0.5).max(1.0) }
+            else { effective_greedy_spu };
+        if (precompute_spu - effective_greedy_spu).abs() > 0.01 {
+            info!("Reduced precompute SPU: {:.1} → {:.1} for n={}", effective_greedy_spu, precompute_spu, n);
         }
 
         // Estimate precompute cost using a small pilot run.
@@ -1754,7 +1995,7 @@ fn main() {
     }
 
     // Effective SPU: when vis_table exists, CoverageState must match the table's SPU.
-    let effective_spu = vis_table.as_ref().map(|vt| vt.spu).unwrap_or(args.greedy_spu);
+    let effective_spu = vis_table.as_ref().map(|vt| vt.spu).unwrap_or(effective_greedy_spu);
 
     // ── Parse SA restart strategy ───────────────────────────────────────────
     let restart_strategy = match args.sa_restart.as_str() {
@@ -1786,20 +2027,12 @@ fn main() {
     let mut results: Vec<SubProblemResult> = Vec::new();
     let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> = Vec::new();
 
-    let mut k_values = args.k.clone();
-    k_values.sort_unstable();
-    k_values.dedup();
-
-    let mut tau_values = args.tau.clone();
-    tau_values.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    tau_values.dedup();
-
     // ========================================================================
     // TILED PATH: for large datasets, partition into spatial tiles and solve
     // each tile independently. Produces results directly, skipping Phases 1-3.
     // ========================================================================
-    if n >= TILE_THRESHOLD {
-        info!("=== Using tiled solver for large dataset (n={} >= {}) ===", n, TILE_THRESHOLD);
+    if n >= effective_tile_threshold {
+        info!("=== Using tiled solver for large dataset (n={} >= {}) ===", n, effective_tile_threshold);
         let (tiled_results, tiled_scores) = solve_tiled(
             &buildings,
             &original_ids,
@@ -1807,12 +2040,12 @@ fn main() {
             &tau_values,
             &k_values,
             spacing,
-            args.greedy_spu,
+            effective_greedy_spu,
             args.anneal,
-            args.sa_temp,
+            effective_sa_temp,
             args.sa_iters,
             args.sa_cooling,
-            args.levy_scale,
+            effective_levy,
             global_deadline,
             args.gpu,
             &mut timer,
@@ -1974,14 +2207,14 @@ fn main() {
     // ========================================================================
 
     let skip_grasp = n >= 5000;
-    let use_grasp_budget = args.grasp_budget > 0.0;
+    let use_grasp_budget = effective_grasp_budget > 0.0;
     if skip_grasp {
         info!("=== Phase 2: Skipping GRASP (n={} >= 5000, too slow for large datasets) ===", n);
     }
 
     if !skip_grasp && (!use_time_budget || global_deadline.map(|dl| Instant::now() < dl).unwrap_or(true)) {
         if use_grasp_budget {
-            info!("=== Phase 2: Time-limited GRASP ({:.0}s budget per sub-problem) ===", args.grasp_budget);
+            info!("=== Phase 2: Time-limited GRASP ({:.0}s budget per sub-problem) ===", effective_grasp_budget);
         } else {
             info!("=== Phase 2: GRASP multi-start for small k ===");
         }
@@ -2007,9 +2240,9 @@ fn main() {
                     let budget = if use_time_budget {
                         let remaining = global_deadline.unwrap()
                             .saturating_duration_since(Instant::now()).as_secs_f64();
-                        args.grasp_budget.min(remaining * 0.5)
+                        effective_grasp_budget.min(remaining * 0.5)
                     } else {
-                        args.grasp_budget
+                        effective_grasp_budget
                     };
                     let dl = Instant::now() + Duration::from_secs_f64(budget);
                     Some(if let Some(gdl) = global_deadline {
@@ -2178,7 +2411,7 @@ fn main() {
                 let sub_budget_secs = sa_budget.max(3.0).min(30.0);
                 let sub_deadline = Instant::now() + Duration::from_secs_f64(sub_budget_secs);
                 let sub_deadline = std::cmp::min(sub_deadline, global_deadline.unwrap());
-                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+                let eff_temp = if tau >= 0.6 { effective_sa_temp * 2.0 } else { effective_sa_temp };
 
                 info!("  Quick SA τ={tau} k={k} ({sub_budget_secs:.0}s budget)");
                 // Use GPU SA when available and vis_table exists and dataset is large enough
@@ -2195,13 +2428,13 @@ fn main() {
                         simulated_annealing_timed_seeded(
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                            args.levy_scale, sa_seed,
+                            effective_levy, sa_seed,
                         )
                     } else {
                         simulated_annealing_timed(
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                            viz_sender.as_ref(), args.levy_scale,
+                            viz_sender.as_ref(), effective_levy,
                         )
                     }
                 }
@@ -2211,19 +2444,19 @@ fn main() {
                     simulated_annealing_timed_seeded(
                         solution, tau, &buildings, &candidates, &rtree,
                         sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                        args.levy_scale, sa_seed,
+                        effective_levy, sa_seed,
                     )
                 } else {
                     simulated_annealing_timed(
                         solution, tau, &buildings, &candidates, &rtree,
                         sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                        viz_sender.as_ref(), args.levy_scale, args.lahc,
+                        viz_sender.as_ref(), effective_levy, effective_lahc,
                     )
                 }
             } else {
                 // Fixed-iteration SA (legacy mode)
                 let eff_iters = if tau >= 0.6 { args.sa_iters * 3 } else { args.sa_iters };
-                let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+                let eff_temp = if tau >= 0.6 { effective_sa_temp * 2.0 } else { effective_sa_temp };
                 info!("  SA τ={tau} k={k} (iters={eff_iters}, temp={eff_temp:.1})");
                 if let Some(seed) = args.seed {
                     let sa_seed = seed.wrapping_add(flat_idx as u64 * 7919);
@@ -2231,14 +2464,14 @@ fn main() {
                     simulated_annealing(
                         solution, tau, &buildings, &candidates, &rtree,
                         eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
-                        effective_spu, viz_sender.as_ref(), args.levy_scale,
+                        effective_spu, viz_sender.as_ref(), effective_levy,
                         &mut sa_rng,
                     )
                 } else {
                     simulated_annealing(
                         solution, tau, &buildings, &candidates, &rtree,
                         eff_iters, eff_temp, args.sa_cooling, vis_table.as_deref(),
-                        effective_spu, viz_sender.as_ref(), args.levy_scale,
+                        effective_spu, viz_sender.as_ref(), effective_levy,
                         &mut rand::thread_rng(),
                     )
                 }
@@ -2579,7 +2812,7 @@ fn main() {
                     let tau = results[i].tau;
                     let k = results[i].k;
                     let prev_score = results[i].serviced_building_ids.len();
-                    let eff_temp = if tau >= 0.6 { args.sa_temp * 2.0 } else { args.sa_temp };
+                    let eff_temp = if tau >= 0.6 { effective_sa_temp * 2.0 } else { effective_sa_temp };
 
                     // Reconstruct Solution from result
                     let serviced_internal: Vec<usize> = (0..n)
@@ -2596,16 +2829,16 @@ fn main() {
                             time_per, args.mutation_sa);
                         memetic_search(
                             solution, k, tau, &buildings, &candidates, &rtree,
-                            sub_deadline, args.sa_temp, vis_table.as_deref(),
-                            effective_spu, args.levy_scale, pop_size,
+                            sub_deadline, effective_sa_temp, vis_table.as_deref(),
+                            effective_spu, effective_levy, pop_size,
                             args.mutation_sa, viz_sender.as_ref(),
                         )
                     } else if let Some(sa_secs) = args.iterated_greedy {
                         info!("  Iterated greedy for τ={tau} k={k} ({:.0}s budget, SA={sa_secs:.0}s/iter)", time_per);
                         iterated_greedy(
                             solution, k, tau, &buildings, &candidates, &rtree,
-                            sub_deadline, args.sa_temp, vis_table.as_deref(),
-                            effective_spu, sa_secs, args.levy_scale,
+                            sub_deadline, effective_sa_temp, vis_table.as_deref(),
+                            effective_spu, sa_secs, effective_levy,
                             viz_sender.as_ref(),
                         )
                     } else if let Some(corr_size) = args.corridor {
@@ -2621,7 +2854,7 @@ fn main() {
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_deref(),
                             effective_spu, viz_sender.as_ref(), restart_strategy,
-                            args.levy_scale,
+                            effective_levy,
                         )
                     };
 
@@ -2730,10 +2963,10 @@ fn main() {
                 let cands = Arc::clone(&candidates_arc);
                 let rt = Arc::clone(&rtree_arc);
                 let vt = vis_table_arc.as_ref().map(|v| Arc::clone(v));
-                let sa_temp = args.sa_temp;
+                let sa_temp = effective_sa_temp;
                 let greedy_spu = effective_spu;
-                let levy_scale = args.levy_scale;
-                let lahc = args.lahc;
+                let levy_scale = effective_levy;
+                let lahc = effective_lahc;
                 let output = Arc::clone(&output_path);
 
                 handles.push(std::thread::spawn(move || {
