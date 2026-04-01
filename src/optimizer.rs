@@ -3709,94 +3709,82 @@ pub fn verification_rescue(
         }
     }
 
-    // Step 2: Try to rescue each borderline building
+    // Step 2: Try to rescue each borderline building.
+    // For each building, the search for the best swap is parallelized across
+    // all (antenna_idx, candidate) pairs. The application of each rescue
+    // remains sequential (modifies antenna positions).
     for &(bid, _cov) in &borderline {
         if Instant::now() >= deadline { break; }
 
-        // Find candidates that could help this building:
-        // candidates ON this building + candidates on neighboring buildings
         let bld = &buildings[bid];
         let bcx = bld.vertices.iter().map(|v| v.x).sum::<f64>() / bld.vertices.len() as f64;
         let bcy = bld.vertices.iter().map(|v| v.y).sum::<f64>() / bld.vertices.len() as f64;
 
-        // Collect nearby candidate indices (within ~2x building size)
         let bld_diag = bld.perimeter() / 2.0;
         let search_radius = bld_diag * 3.0;
+        let r2 = search_radius * search_radius;
         let nearby_cands: Vec<usize> = candidates.iter().enumerate()
             .filter(|(_, c)| {
                 let dx = c.position.x - bcx;
                 let dy = c.position.y - bcy;
-                dx * dx + dy * dy < search_radius * search_radius
+                dx * dx + dy * dy < r2
             })
             .map(|(i, _)| i)
             .collect();
 
         if nearby_cands.is_empty() { continue; }
 
-        // For each antenna, try swapping to each nearby candidate
-        let mut best_rescue: Option<(usize, Point, f64)> = None; // (ant_idx, new_pos, new_cov)
+        // Build all (antenna_idx, candidate_idx) swap pairs to evaluate
+        let swap_pairs: Vec<(usize, usize)> = (0..k)
+            .flat_map(|ai| nearby_cands.iter().map(move |&ci| (ai, ci)))
+            .filter(|&(ai, ci)| antennas[ai].dist(candidates[ci].position) > 1e-6)
+            .collect();
 
-        for ant_idx in 0..k {
-            if Instant::now() >= deadline { break; }
-            let old_pos = antennas[ant_idx];
-
-            for &ci in &nearby_cands {
+        // Evaluate all swaps in parallel: for each pair, compute the exact
+        // coverage of the borderline building with the swap applied.
+        let antennas_ref = &antennas;
+        let best_rescue: Option<(usize, Point, f64)> = swap_pairs.par_iter()
+            .filter_map(|&(ai, ci)| {
                 let cand_pos = candidates[ci].position;
-                // Skip if same position
-                if old_pos.dist(cand_pos) < 1e-6 { continue; }
-
-                // Try the swap: evaluate exact coverage of borderline building
-                antennas[ant_idx] = cand_pos;
+                // Build temporary antenna list with the swap
+                let tmp_antennas: Vec<Point> = antennas_ref.iter().enumerate()
+                    .map(|(idx, &a)| if idx == ai { cand_pos } else { a })
+                    .collect();
                 let new_cov = compute_coverage_from_set(
-                    &antennas, &buildings[bid], buildings, rtree,
+                    &tmp_antennas, &buildings[bid], buildings, rtree,
                 );
-                antennas[ant_idx] = old_pos;
-
                 if new_cov >= tau {
-                    // Check that we beat previous best rescue
-                    let is_better = match &best_rescue {
-                        None => true,
-                        Some((_, _, prev_cov)) => new_cov > *prev_cov,
-                    };
-                    if is_better {
-                        best_rescue = Some((ant_idx, cand_pos, new_cov));
-                    }
+                    Some((ai, cand_pos, new_cov))
+                } else {
+                    None
                 }
-            }
-        }
+            })
+            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
 
-        // Apply best rescue if found, but verify it doesn't break other buildings
+        // Apply best rescue if found, verifying no other buildings are lost
         if let Some((ant_idx, new_pos, _new_cov)) = best_rescue {
             let old_pos = antennas[ant_idx];
             antennas[ant_idx] = new_pos;
 
-            // Check buildings that were previously serviced near the OLD antenna position
-            // (moving it away might lose coverage for nearby buildings)
-            let mut lost = 0;
-            let check_radius = search_radius;
-            for (i, b) in buildings.iter().enumerate() {
-                if current_cov[i] < tau { continue; } // wasn't serviced, can't lose it
-                // Only re-check buildings near the old antenna position
-                let near_old = b.vertices.iter().any(|v| {
+            // Check nearby serviced buildings in parallel for regressions
+            let check_r2 = r2;
+            let lost: usize = buildings.par_iter().enumerate()
+                .filter(|&(i, _)| current_cov[i] >= tau)
+                .filter(|&(_, b)| b.vertices.iter().any(|v| {
                     let dx = v.x - old_pos.x;
                     let dy = v.y - old_pos.y;
-                    dx * dx + dy * dy < check_radius * check_radius
-                });
-                if !near_old { continue; }
-
-                let recheck = compute_coverage_from_set(&antennas, b, buildings, rtree);
-                if recheck < tau { lost += 1; }
-            }
+                    dx * dx + dy * dy < check_r2
+                }))
+                .filter(|&(_, b)| compute_coverage_from_set(&antennas, b, buildings, rtree) < tau)
+                .count();
 
             if lost == 0 {
-                // Update exact coverage for affected buildings
                 current_cov[bid] = compute_coverage_from_set(
                     &antennas, &buildings[bid], buildings, rtree,
                 );
                 rescued += 1;
                 info!("    Rescued building {} (cov {:.3} → {:.3})", bid, _cov, current_cov[bid]);
             } else {
-                // Revert — would lose more than we gain
                 antennas[ant_idx] = old_pos;
             }
         }
