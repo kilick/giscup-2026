@@ -103,15 +103,9 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ### High value — likely to improve competition score
 
-- **Adaptive candidate density** — currently uniform spacing. Dense/occluded areas benefit from finer sampling; open areas need less. Use local building density or occlusion complexity to set per-edge spacing. Catches antenna positions that uniform 5m spacing misses.
-
-- **Pre-SA candidate filtering** — before SA, prune candidates that provably can't improve any near-threshold building. Reduces search space, speeds up SA iterations, especially for large k.
-
-- **Time allocation optimizer** — with 9 sub-problems and a fixed budget, allocate more time to sub-problems with the highest marginal improvement potential. Currently uses fixed fractions; a dynamic scheduler that shifts budget from solved sub-problems (100%) to unsolved ones would help.
-
-- **Multi-resolution solve** — coarse solve (large spacing, few samples) to find approximate antenna layout, then refine with fine resolution in the neighborhood of the coarse solution. Gets the benefits of large search radius (coarse) and precision (fine) without paying full cost.
-
 - **Warm-start SA from corridor** — corridor refinement often finds good multi-antenna rearrangements. Use corridor output as SA warm-start with a short reheat to explore the local basin.
+
+- **Building importance ranking** — some buildings are much easier to service than others (isolated, small, few occluders). Prioritize candidate generation and SA moves toward "almost serviced" buildings rather than hopeless ones.
 
 ### Medium value — worth exploring
 
@@ -142,6 +136,9 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 | Adaptive Perturbation ILS | ~0% | Comparable to SA, didn't beat it — SA's gradient moves more effective than random perturbations |
 | Verification-aware greedy (τ margin) | Negative | Margin makes greedy too conservative, under-places antennas near threshold buildings |
 | Population-based search per tile | -5% | Memetic crossover per tile regressed vs plain SA (2419 vs 2523 on 10K sparse) |
+| Adaptive candidate density | -0.5% | Neighbor-count weighted spacing. Extra candidates cost precompute time; uniform spacing with facing-open heuristic is sufficient |
+| Multi-resolution solve | -0.7% | Fine candidates (2m) near antenna positions + focused SA. Precompute overhead steals time from parallel workers which are more effective |
+| Weighted time allocation | -0.6% | τ×(n/k) weighting for quick-pass SA budget. Parallel workers scheduler already does dynamic allocation; weighted quick-pass hurts medium sub-problems |
 
 ## Competition Timeline
 
