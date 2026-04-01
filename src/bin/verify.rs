@@ -13,7 +13,7 @@
 
 use clap::Parser;
 use giscup_2026::geometry::{Point, Polygon, PolygonEnvelope};
-use giscup_2026::visibility::compute_coverage_from_set;
+use giscup_2026::visibility::compute_coverage_from_set_exact;
 use rstar::RTree;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -300,7 +300,7 @@ fn main() {
         // Independently compute coverage for all buildings
         println!("  Computing verified coverage (exact is_visible)...");
         let coverages: Vec<f64> = buildings.iter().map(|building| {
-            compute_coverage_from_set(&entry.antennas, building, &buildings, &rtree)
+            compute_coverage_from_set_exact(&entry.antennas, building, &buildings, &rtree)
         }).collect();
 
         let mut verified_serviced: Vec<usize> = Vec::new();

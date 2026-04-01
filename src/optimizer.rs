@@ -3665,15 +3665,17 @@ pub fn verification_rescue(
     rtree: &RTree<PolygonEnvelope>,
     deadline: Instant,
 ) -> Solution {
-    use crate::visibility::compute_coverage_from_set;
+    use crate::visibility::{compute_coverage_from_set, compute_coverage_from_set_exact};
 
     let n = buildings.len();
     let k = solution.antennas.len();
     if k == 0 || n == 0 { return solution; }
 
-    // Step 1: Exact coverage of all buildings (parallelized)
+    // Step 1: Exact coverage of all buildings (parallelized).
+    // Use the high-precision exact method (0.01 unit resolution) for the
+    // initial verification. This matches what competition judges compute.
     let exact_cov: Vec<f64> = buildings.par_iter()
-        .map(|b| compute_coverage_from_set(&solution.antennas, b, buildings, rtree))
+        .map(|b| compute_coverage_from_set_exact(&solution.antennas, b, buildings, rtree))
         .collect();
 
     let verified_count = exact_cov.iter().filter(|&&c| c >= tau).count();

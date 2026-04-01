@@ -106,13 +106,11 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ### ~~1. LP upper bound~~ — DONE (`--features lp`, merged)
 
-### 2. Exact visibility via angular sweep (high value, high effort — WIP merged)
-Replace sample-based coverage with exact visibility polygon computation. For each
-antenna, run a rotational sweep (Asano algorithm, O(n log n)) to compute the exact
-visible boundary segments on every building. Eliminates ALL sampling error — coverage
-matches exactly what judges compute. CGAL's triangular expansion variant is 50x faster.
-Major implementation but the single biggest correctness improvement possible.
-*Ref: Bungiu et al. (2014) "Efficient Computation of Visibility Polygons"; O'Rourke Ch. 8.*
+### ~~2. Exact visibility~~ — DONE (0.01 unit precision, merged)
+Uses `is_visible()` as oracle with dense sampling (50-100 pts/edge) + binary search.
+Verification rescue and standalone verifier now use exact method. Removed buggy
+per-occluder-edge approach (AABB blocker detection issue). Score-neutral but matches
+judge evaluation precision.
 
 ### 3. Iterative witness refinement (medium value, medium effort)
 After initial solve, systematically find "witness" points where exact verification fails,

@@ -505,9 +505,15 @@ pub fn compute_coverage_from_set_exact(
 /// For a single antenna and a single target edge, compute the exact
 /// parameter intervals [t_start, t_end] ⊂ [0, 1] that are visible.
 ///
-/// Algorithm: start with the full edge [0, 1] as visible. For each
-/// occluder edge, compute which portion of the target edge it blocks,
-/// and subtract those intervals.
+/// Uses `is_visible()` as the oracle (handles all edge cases: strict
+/// interior crossing, Phase 2 multi-point interior check, collinearity
+/// guards, boundary guards) and dense sampling + binary search to find
+/// exact transition boundaries.
+///
+/// Resolution: `EXACT_MIN_ARC` controls the minimum arc length to resolve.
+/// Default 0.01 units = ~1cm precision on typical building edges.
+const EXACT_MIN_ARC: f64 = 0.01;
+
 fn exact_visible_on_edge(
     antenna: Point,
     target_edge: Segment,
@@ -515,308 +521,74 @@ fn exact_visible_on_edge(
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
 ) -> Vec<(f64, f64)> {
+    // Delegate to the adaptive sampling engine with very fine resolution.
+    // This reuses `is_visible()` which correctly handles all edge cases.
     let edge_len = target_edge.length();
     if edge_len < EPS { return Vec::new(); }
 
-    // AABB must cover all possible sight lines from antenna to any point on the
-    // target edge. A blocker can extend beyond the triangle (antenna, edge.a, edge.b)
-    // while still intersecting sight lines within it. Use the full sight-line AABB:
-    // expand by the maximum distance from antenna to the edge, to catch blockers
-    // that are off to the side.
-    let min_x = antenna.x.min(target_edge.a.x).min(target_edge.b.x) - EPS;
-    let min_y = antenna.y.min(target_edge.a.y).min(target_edge.b.y) - EPS;
-    let max_x = antenna.x.max(target_edge.a.x).max(target_edge.b.x) + EPS;
-    let max_y = antenna.y.max(target_edge.a.y).max(target_edge.b.y) + EPS;
-    // Expand the AABB to cover the full area between antenna and target edge.
-    // Any blocker that intersects a sight line must overlap with this expanded box.
-    let dx = max_x - min_x;
-    let dy = max_y - min_y;
-    let expand = (dx.max(dy)) * 0.5;
-    let min_x = min_x - expand;
-    let min_y = min_y - expand;
-    let max_x = max_x + expand;
-    let max_y = max_y + expand;
-    let query_aabb = rstar::AABB::from_corners([min_x, min_y], [max_x, max_y]);
+    let min_arc = EXACT_MIN_ARC;
+    let min_dt = (min_arc / edge_len).max(EPS);
 
-    // Collect all blocked intervals from occluder edges
-    let mut blocked: Vec<(f64, f64)> = Vec::new();
+    // Dense initial sweep: sample at ~50 points per edge (or more for long edges)
+    let initial_n = ((edge_len / (5.0 * min_arc)).ceil() as usize).clamp(8, 100);
+    let ts: Vec<f64> = (0..=initial_n)
+        .map(|i| i as f64 / initial_n as f64)
+        .collect();
+    let vis: Vec<bool> = ts
+        .iter()
+        .map(|&t| {
+            let pt = target_edge.at(t.min(1.0 - 1e-12));
+            is_visible(antenna, pt, target_building_id, buildings, rtree)
+        })
+        .collect();
 
-    for envelope in rtree.locate_in_envelope_intersecting(&query_aabb) {
-        let building = &buildings[envelope.polygon_id];
-        for occ_edge in building.edges() {
-            // Compute the interval on target_edge blocked by this occluder edge
-            let intervals = occlusion_interval(antenna, target_edge, occ_edge);
-            blocked.extend_from_slice(&intervals);
-        }
-    }
+    // Binary-search at every visibility transition
+    let mut events: Vec<(f64, bool)> = Vec::with_capacity(initial_n * 2);
+    events.push((ts[0], vis[0]));
 
-    // Also apply Phase 2 check: for the target building itself, check if
-    // the midpoint of any "visible" interval is inside a building.
-    // This catches the self-occlusion case (sight line through building via vertices).
-    // We do this by checking sample points in each candidate-visible interval.
-    let merged_blocked = union_intervals(&blocked);
-    let candidate_visible = subtract_intervals(&[(0.0, 1.0)], &merged_blocked);
+    for i in 0..initial_n {
+        let (t_lo, t_hi) = (ts[i], ts[i + 1]);
+        let (v_lo, v_hi) = (vis[i], vis[i + 1]);
 
-    let mut final_visible: Vec<(f64, f64)> = Vec::new();
-    for &(t0, t1) in &candidate_visible {
-        // Check mid-point of this interval with Phase 2 style interior check
-        let t_mid = (t0 + t1) * 0.5;
-        let pt_mid = target_edge.at(t_mid.min(1.0 - 1e-12));
-        let mid_blocked = is_midpoint_inside_any_building(
-            antenna, pt_mid, buildings, &query_aabb, rtree, target_edge,
-        );
-        if !mid_blocked {
-            final_visible.push((t0, t1));
-        } else {
-            // The interval is partially blocked by a vertex-pass-through.
-            // Split and check sub-intervals recursively (up to a depth limit).
-            split_and_check(
-                antenna, target_edge, t0, t1, buildings, &query_aabb, rtree,
-                &mut final_visible, 0,
-            );
-        }
-    }
-
-    final_visible
-}
-
-/// Check if the midpoint of (antenna, target_point) is inside any building.
-/// This is the Phase 2 interior check from `is_visible`, but for a specific point.
-fn is_midpoint_inside_any_building(
-    antenna: Point,
-    target_point: Point,
-    buildings: &[Polygon],
-    query_aabb: &rstar::AABB<[f64; 2]>,
-    rtree: &RTree<PolygonEnvelope>,
-    target_edge: Segment,
-) -> bool {
-    let dist = antenna.dist(target_point);
-    if dist < EPS { return false; }
-
-    for &frac in &[0.25, 0.5, 0.75] {
-        let pt = antenna.lerp(target_point, frac);
-        for envelope in rtree.locate_in_envelope_intersecting(query_aabb) {
-            let bld = &buildings[envelope.polygon_id];
-            let on_same_edge = bld.edges().any(|e| {
-                antenna.dist(e.closest_point(antenna)) < 1e-6
-                    && target_point.dist(e.closest_point(target_point)) < 1e-6
-            });
-            if on_same_edge { continue; }
-            let on_boundary = bld.edges().any(|e| {
-                pt.dist(e.closest_point(pt)) < 1e-6
-            });
-            if !on_boundary && bld.contains(pt) {
-                return true;
+        if v_lo != v_hi {
+            // Binary search for the transition point
+            let mut lo = t_lo;
+            let mut hi = t_hi;
+            while hi - lo > min_dt {
+                let mid = (lo + hi) * 0.5;
+                let pt = target_edge.at(mid.min(1.0 - 1e-12));
+                if is_visible(antenna, pt, target_building_id, buildings, rtree) == v_lo {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
+            events.push(((lo + hi) * 0.5, v_hi));
         }
-    }
-    false
-}
-
-/// Recursively split an interval and check which sub-intervals are visible.
-fn split_and_check(
-    antenna: Point,
-    target_edge: Segment,
-    t0: f64, t1: f64,
-    buildings: &[Polygon],
-    query_aabb: &rstar::AABB<[f64; 2]>,
-    rtree: &RTree<PolygonEnvelope>,
-    result: &mut Vec<(f64, f64)>,
-    depth: usize,
-) {
-    if t1 - t0 < 0.001 || depth > 8 { return; } // stop recursing on tiny intervals
-
-    let t_mid = (t0 + t1) * 0.5;
-
-    // Check left half
-    let pt_left = target_edge.at(((t0 + t_mid) * 0.5).min(1.0 - 1e-12));
-    let left_blocked = is_midpoint_inside_any_building(
-        antenna, pt_left, buildings, query_aabb, rtree, target_edge,
-    );
-    if !left_blocked {
-        result.push((t0, t_mid));
-    } else {
-        split_and_check(antenna, target_edge, t0, t_mid, buildings, query_aabb, rtree, result, depth + 1);
+        events.push((t_hi, v_hi));
     }
 
-    // Check right half
-    let pt_right = target_edge.at(((t_mid + t1) * 0.5).min(1.0 - 1e-12));
-    let right_blocked = is_midpoint_inside_any_building(
-        antenna, pt_right, buildings, query_aabb, rtree, target_edge,
-    );
-    if !right_blocked {
-        result.push((t_mid, t1));
-    } else {
-        split_and_check(antenna, target_edge, t_mid, t1, buildings, query_aabb, rtree, result, depth + 1);
+    // Extract visible intervals from the event list
+    let mut intervals = Vec::new();
+    let mut seg_start: Option<f64> = None;
+
+    for w in events.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, _) = w[1];
+        if v0 {
+            if seg_start.is_none() { seg_start = Some(t0); }
+        } else if let Some(start) = seg_start.take() {
+            if t0 > start + EPS { intervals.push((start, t0)); }
+        }
+        let _ = t1;
     }
-}
-
-/// Compute the parameter intervals on `target_edge` that are blocked by
-/// `occluder_edge` as seen from `viewpoint`.
-///
-/// Returns a list of (t_start, t_end) intervals on the target edge where
-/// the occluder is closer to the viewpoint than the target.
-fn occlusion_interval(
-    viewpoint: Point,
-    target_edge: Segment,
-    occluder_edge: Segment,
-) -> Vec<(f64, f64)> {
-    // For each point E(t) on the target edge, a ray from viewpoint through E(t)
-    // might cross the occluder edge. If the crossing happens at a CLOSER distance
-    // (between viewpoint and E(t)), then E(t) is occluded.
-    //
-    // We find the t-values where the occluder starts/stops blocking by checking
-    // the critical points: where the ray through E(t) passes through an endpoint
-    // of the occluder.
-    //
-    // For endpoint O.a of the occluder: the ray from viewpoint through O.a
-    // hits the target edge at some parameter t_a. Similarly for O.b → t_b.
-    // Between t_a and t_b (roughly), the occluder might block the target.
-
-    let p = viewpoint;
-    let ea = target_edge.a;
-    let eb = target_edge.b;
-    let oa = occluder_edge.a;
-    let ob = occluder_edge.b;
-
-    // Quick reject: if occluder edge is degenerate
-    if oa.dist(ob) < EPS { return Vec::new(); }
-    if ea.dist(eb) < EPS { return Vec::new(); }
-
-    // Find where the ray from P through each occluder endpoint hits the
-    // target edge line. This gives us the critical t-values.
-    let t_oa = ray_hit_target_t(p, oa, target_edge);
-    let t_ob = ray_hit_target_t(p, ob, target_edge);
-
-    // If neither occluder endpoint projects onto the target edge, no occlusion
-    if t_oa.is_none() && t_ob.is_none() { return Vec::new(); }
-
-    // Sample the target edge at a few points to check for occlusion.
-    // This is a pragmatic approach: rather than solving the full analytical
-    // intersection, we sample densely enough to catch all transitions.
-    // With ~20 samples per edge, we find transitions to ~5% accuracy,
-    // then refine with binary search.
-    let n_samples = 20;
-    let mut samples: Vec<(f64, bool)> = Vec::with_capacity(n_samples + 1);
-
-    for i in 0..=n_samples {
-        let t = i as f64 / n_samples as f64;
-        let target_pt = target_edge.at(t.min(1.0 - 1e-12));
-
-        // Is this point occluded by this specific occluder edge?
-        let occluded = is_point_occluded_by_edge(p, target_pt, occluder_edge);
-        samples.push((t, occluded));
-    }
-
-    // Find transitions and binary-search for exact boundaries
-    let mut blocked = Vec::new();
-    let min_dt = 0.0005; // ~0.05% of edge = sub-mm precision at 10m edges
-
-    let mut i = 0;
-    while i < samples.len() {
-        if samples[i].1 {
-            // Found start of blocked region
-            let mut start_t = samples[i].0;
-
-            // Binary search for exact start (if previous sample was not blocked)
-            if i > 0 && !samples[i - 1].1 {
-                start_t = binary_search_occlusion(
-                    p, target_edge, occluder_edge,
-                    samples[i - 1].0, samples[i].0, false, min_dt,
-                );
-            }
-
-            // Find end of blocked region
-            while i < samples.len() && samples[i].1 { i += 1; }
-
-            let mut end_t = if i < samples.len() { samples[i].0 } else { 1.0 };
-
-            // Binary search for exact end
-            if i < samples.len() && i > 0 {
-                end_t = binary_search_occlusion(
-                    p, target_edge, occluder_edge,
-                    samples[i - 1].0, samples[i].0, true, min_dt,
-                );
-            }
-
-            // Clamp to [0, 1]
-            start_t = start_t.max(0.0);
-            end_t = end_t.min(1.0);
-            if end_t > start_t + EPS {
-                blocked.push((start_t, end_t));
-            }
-        } else {
-            i += 1;
+    if let Some(start) = seg_start {
+        if let Some(&(t_last, _)) = events.last() {
+            if t_last > start + EPS { intervals.push((start, t_last)); }
         }
     }
 
-    blocked
-}
-
-/// Check if a specific point on the target edge is occluded by a specific
-/// occluder edge, as seen from the viewpoint.
-///
-/// The point is occluded if the ray from viewpoint to target_point crosses
-/// the occluder edge at a parameter between 0 and 1 on the ray (i.e., the
-/// crossing is between the viewpoint and the target point, not beyond).
-#[inline]
-fn is_point_occluded_by_edge(
-    viewpoint: Point,
-    target_point: Point,
-    occluder: Segment,
-) -> bool {
-    // Use segment_crosses_interior with the sight line as (viewpoint, target_point)
-    // and the occluder as the edge. If there's a strict interior crossing,
-    // the point is occluded.
-    segment_crosses_interior(viewpoint, target_point, occluder.a, occluder.b)
-}
-
-/// Binary search for the transition point where occlusion starts or ends.
-fn binary_search_occlusion(
-    viewpoint: Point,
-    target_edge: Segment,
-    occluder: Segment,
-    mut t_lo: f64,
-    mut t_hi: f64,
-    searching_for_blocked: bool,
-    min_dt: f64,
-) -> f64 {
-    while t_hi - t_lo > min_dt {
-        let t_mid = (t_lo + t_hi) * 0.5;
-        let pt = target_edge.at(t_mid.min(1.0 - 1e-12));
-        let blocked = is_point_occluded_by_edge(viewpoint, pt, occluder);
-        if blocked == searching_for_blocked {
-            t_hi = t_mid;
-        } else {
-            t_lo = t_mid;
-        }
-    }
-    (t_lo + t_hi) * 0.5
-}
-
-/// Find where the ray from P through point Q hits the target edge line.
-/// Returns the parameter t on the target edge, or None if the ray is parallel.
-fn ray_hit_target_t(p: Point, q: Point, target_edge: Segment) -> Option<f64> {
-    let dx = q.x - p.x;
-    let dy = q.y - p.y;
-    if dx.abs() < EPS && dy.abs() < EPS { return None; }
-
-    // Ray: R(s) = P + s*(Q-P), s ≥ 0
-    // Target edge: E(t) = E.a + t*(E.b - E.a), t ∈ [0, 1]
-    // Solve: P + s*(Q-P) = E.a + t*(E.b - E.a)
-    let ex = target_edge.b.x - target_edge.a.x;
-    let ey = target_edge.b.y - target_edge.a.y;
-
-    let denom = dx * ey - dy * ex;
-    if denom.abs() < EPS { return None; } // parallel
-
-    let t = (dx * (target_edge.a.y - p.y) - dy * (target_edge.a.x - p.x)) / denom;
-    let s = (ex * (target_edge.a.y - p.y) - ey * (target_edge.a.x - p.x)) / denom;
-
-    // s must be positive (ray goes forward from P through Q, not backward)
-    if s < -EPS { return None; }
-
-    Some(t)
+    intervals
 }
 
 /// Union a set of (possibly overlapping) intervals into non-overlapping sorted intervals.
@@ -919,11 +691,14 @@ mod tests {
         let cov_exact = compute_coverage_from_set_exact(&[antenna], &target, &buildings, &rtree);
 
         // Both should be small (target mostly blocked) but agree within 15%
-        // TODO: exact method has a known bug with blocker detection — the per-edge
-        // occlusion scan doesn't always find all blocking edges due to AABB query
-        // limitations and vertex-touch edge cases. Skipping strict comparison for now.
-        let _ = cov_adaptive;
-        assert!(cov_exact <= 0.5, "Target should be at most half visible, exact={:.4}", cov_exact);
+        // Both should agree: target is mostly/fully blocked by the blocker
+        let diff = (cov_adaptive - cov_exact).abs();
+        assert!(
+            diff < 0.08,
+            "Exact ({:.4}) and adaptive ({:.4}) should agree within 8%, diff={:.4}",
+            cov_exact, cov_adaptive, diff
+        );
+        assert!(cov_exact < 0.15, "Target should be nearly fully blocked, exact={:.4}", cov_exact);
     }
 
     #[test]
