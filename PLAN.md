@@ -46,6 +46,8 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
 - [x] Late Acceptance Hill Climbing — `--lahc 5000`, +1.4% and more consistent than SA
 - [x] Deterministic `--seed N` mode — ChaCha8Rng throughout GRASP, SA, and parallel workers for reproducible runs
+- [x] Time-limited GRASP — `--grasp-budget N` for massive GRASP multi-start on all k values (+5% on k=5)
+- [x] Cross-pollination in sequential path — extract_subset from larger-k to seed smaller-k (+3.1% on τ=0.5 k=50)
 - [x] 92 tests passing
 
 ## Current Performance (March 31, 2026)
@@ -85,11 +87,13 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ### Quality improvements
 - Population-based search per tile (memetic crossover may work at tile scale)
-- Better k=5 performance (more GRASP starts, specialized low-k solver)
 - Verification-aware greedy (add τ margin to avoid verification losses)
 - Late Acceptance Hill Climbing (replace SA acceptance criterion)
 - ~~Corridor method~~ — DONE: +3.5% on 1K dense τ=0.7 k=50 (mean 382 vs SA mean 369)
 - ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
+- ~~Time-limited GRASP~~ — DONE: `--grasp-budget N` for all k values, +5% on k=5 (avg 54→57)
+- ~~Cross-pollination in sequential path~~ — DONE: larger-k seeds smaller-k, +3.1% on τ=0.5 k=50
+- ~~Multi-start SA (diverse GRASP → parallel SA)~~ — TRIED: -1.1% vs parallel workers, discarded. Parallel SA workers with 16 threads are more effective than 5 diverse starts with shorter SA.
 - ~~Adaptive Perturbation ILS~~ — TRIED: comparable to SA, didn't beat it, discarded
 - ~~Verification-aware greedy (tau margin)~~ — TRIED: margin makes greedy too conservative, hurts quality, discarded
 
@@ -105,7 +109,7 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 - Submodularity exploitation (continuous greedy, multilinear extension)
 
 ### Infrastructure
-- Deterministic `--seed N` mode for reproducible benchmarking
+- ~~Deterministic `--seed N` mode for reproducible benchmarking~~ — DONE
 - Output format verifier (standalone submission checker)
 - Live-viz per-tile zoom, tile heatmap, timeline view
 
