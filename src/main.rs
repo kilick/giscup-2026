@@ -22,6 +22,7 @@ mod precompute;
 mod scheduler;
 mod svg;
 mod tiling;
+mod upper_bound;
 mod visibility;
 #[cfg(test)]
 mod tests;
@@ -2068,6 +2069,23 @@ fn main() {
     let total_sub = tau_values.len() * k_count;
     let mut sub_solutions: Vec<Option<crate::optimizer::Solution>> = vec![None; total_sub];
     let mut sub_greedy_scores: Vec<usize> = vec![0; total_sub];
+
+    // ── LP upper bound (optional, --features lp) ─────────────────────────
+    #[cfg(feature = "lp")]
+    if let Some(ref vt) = vis_table {
+        info!("=== LP Upper Bounds ===");
+        let sampled_for_lp: Vec<crate::coverage::SampledBuilding> = buildings.iter()
+            .map(|b| crate::coverage::SampledBuilding::from_polygon(b, effective_spu))
+            .collect();
+        for &tau in &tau_values {
+            for &k in &k_values {
+                let (bound, elapsed) = crate::upper_bound::lp::compute_lp_upper_bound(
+                    vt, &sampled_for_lp, k, tau, candidates.len(),
+                );
+                info!("  τ={tau} k={k}: LP upper bound = {bound}/{n} ({:.1}s)", elapsed);
+            }
+        }
+    }
 
     info!("=== Phase 1: Breadth-first greedy for all {} tau values ===", tau_values.len());
 

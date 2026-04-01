@@ -19,4 +19,5 @@ pub mod optimizer;
 pub mod precompute;
 pub mod svg;
 pub mod tiling;
+pub mod upper_bound;
 pub mod visibility;
