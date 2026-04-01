@@ -110,7 +110,7 @@ When `--time-budget` is set, a scheduler coordinates parallel SA workers across 
 
 ```
 src/
-  main.rs         CLI, orchestration, solves all 9 sub-problems
+  main.rs         CLI, orchestration, auto-tune, solves all 9 sub-problems
   lib.rs          Library crate re-exports for benchmarks and integration tests
   geometry.rs     Point, Segment, Polygon, intersection tests, R-tree wrappers
   visibility.rs   Line-of-sight computation with convex-building fix
@@ -122,11 +122,12 @@ src/
   live_viz.rs     Real-time SSE browser dashboard for solver state (--live-viz)
   io.rs           Input parsing (JSON/CSV), submission output formatting
   svg.rs          SVG rendering with edge illumination, coverage labels, sight lines
-  tests.rs        70 edge-case tests covering geometry, visibility, and coverage
+  tests.rs        92 edge-case tests covering geometry, visibility, and coverage
   bin/
     gen_dataset.rs  Synthetic dataset generator (reproducible, SAT collision detection)
     visualize.rs    SVG renderer for buildings and solver results
     animate.rs      HTML convergence animation with interactive playback
+    verify.rs       Submission verifier: checks perimeter placement, computes exact coverage
 ```
 
 ## Quick Start: 5-Minute Search with Visualization
@@ -220,6 +221,12 @@ cargo run --release --bin animate -- \
   --output animation.html \
   --tau 0.5 --k 100 --spacing 5.0 --step 5
 
+# Verify a submission (independently computes exact coverage)
+cargo run --release --bin verify -- \
+  --input data/test.json \
+  --submission submission.txt \
+  --tau 0.3,0.5,0.7 --k 50,100,200
+
 # Run tests
 cargo test
 ```
@@ -248,6 +255,7 @@ cargo test
 | `--live-viz` | *(none)* | Start real-time browser dashboard on localhost (optional port, default 9876) |
 | `--gpu` | `false` | Use GPU (CUDA) for visibility precompute. Build with `--features cuda` |
 | `--adaptive` | `false` | Adaptive parallel search: runs multiple SA instances with evolutionary parameter tuning |
+| `--auto` | `false` | Auto-tune all parameters based on dataset size, density, tau, and k |
 
 ## Input Format
 

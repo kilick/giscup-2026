@@ -200,6 +200,7 @@ achieves near-optimal results.
 | Iterative SA loop | Multiple SA rounds on imperfect tiles until deadline | — |
 | Adaptive parallel search | Evolutionary parameter tuning across parallel SA runs (+1.6%) | — |
 | GPU SA delta evaluation | CUDA parallel delta eval, ~11x iterations/sec on 2K buildings | — |
+| Auto-tune (`--auto`) | Dataset-adaptive parameter selection (tiling/SA/LAHC/GRASP) | — |
 
 ### Visibility computation
 
@@ -233,7 +234,7 @@ SA can regress solution quality due to approximate scoring via sampled coverage 
 
 ### Test coverage
 
-80 tests covering:
+92 tests covering:
 - Visibility edge cases (tangent touches, vertex grazes, collinear segments)
 - Convex self-occlusion (Phase 2 midpoint check)
 - Concave polygon containment, visibility, coverage

@@ -47,6 +47,7 @@ export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 | `src/bin/gen_dataset.rs` | Synthetic dataset generator (`cargo run --bin gen_dataset`) |
 | `src/bin/visualize.rs` | Standalone SVG renderer for buildings and results (`cargo run --bin visualize`) |
 | `src/bin/animate.rs` | HTML convergence animation with interactive playback |
+| `src/bin/verify.rs` | Submission verifier: parses output, checks perimeter placement, independently computes coverage (`cargo run --bin verify`) |
 
 ## Critical Correctness Invariants
 
@@ -140,7 +141,7 @@ Fixed benchmark datasets in `data/benchmarks/` (10 seeded datasets, 20-750 build
 2. `cargo test` — all green
 3. `cargo build --release`
 4. Quick test run on small subset to verify I/O format
-5. Run all 9 sub-problems (`RUST_LOG=info`)
-6. Visually spot-check results with `--visualize-dir`
-7. Verify output format: 3 lines per sub-problem, antenna coords on building boundaries
+5. Run all 9 sub-problems with auto-tuning: `RUST_LOG=info cargo run --release -- --input data/competition.json --output submission.txt --tau 0.3,0.5,0.7 --k 50,100,200 --time-budget 3600 --auto`
+6. Verify submission: `cargo run --release --bin verify -- --input data/competition.json --submission submission.txt --tau 0.3,0.5,0.7 --k 50,100,200`
+7. Visually spot-check results with `--visualize-dir`
 8. Zip source + instructions + `submission.txt` → submit

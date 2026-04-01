@@ -48,6 +48,8 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Deterministic `--seed N` mode — ChaCha8Rng throughout GRASP, SA, and parallel workers for reproducible runs
 - [x] Time-limited GRASP — `--grasp-budget N` for massive GRASP multi-start on all k values (+5% on k=5)
 - [x] Cross-pollination in sequential path — extract_subset from larger-k to seed smaller-k (+3.1% on τ=0.5 k=50)
+- [x] Competition-day auto-tuning — `--auto` flag selects tiling/GRASP/SA/LAHC/spacing based on dataset
+- [x] Submission verifier — `cargo run --bin verify` independently validates all scores
 - [x] 92 tests passing
 
 ## Current Performance (March 31, 2026)
@@ -80,22 +82,23 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 ## Next Up
 
 1. **Sample dataset** (March 31 — TODAY) — calibrate to real data
-2. **Competition-day auto-tuning** — profile dataset, auto-select configuration
-3. **Adaptive perturbation ILS** — escalating kicks to escape local optima
+2. **Adaptive perturbation ILS** — escalating kicks to escape local optima
 
 ## Future Ideas
 
 ### Quality improvements
-- Population-based search per tile (memetic crossover may work at tile scale)
 - Verification-aware greedy (add τ margin to avoid verification losses)
 - Late Acceptance Hill Climbing (replace SA acceptance criterion)
 - ~~Corridor method~~ — DONE: +3.5% on 1K dense τ=0.7 k=50 (mean 382 vs SA mean 369)
 - ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
 - ~~Time-limited GRASP~~ — DONE: `--grasp-budget N` for all k values, +5% on k=5 (avg 54→57)
 - ~~Cross-pollination in sequential path~~ — DONE: larger-k seeds smaller-k, +3.1% on τ=0.5 k=50
+- ~~Competition-day auto-tuning~~ — DONE: `--auto` flag, selects tiling/GRASP/SA/LAHC parameters
+- ~~Output format verifier~~ — DONE: `cargo run --bin verify` independently validates submissions
 - ~~Multi-start SA (diverse GRASP → parallel SA)~~ — TRIED: -1.1% vs parallel workers, discarded. Parallel SA workers with 16 threads are more effective than 5 diverse starts with shorter SA.
 - ~~Adaptive Perturbation ILS~~ — TRIED: comparable to SA, didn't beat it, discarded
 - ~~Verification-aware greedy (tau margin)~~ — TRIED: margin makes greedy too conservative, hurts quality, discarded
+- ~~Population-based search per tile~~ — TRIED: memetic crossover per tile regressed 5% vs plain SA (2419 vs 2523 on 10K sparse). GRASP time better spent on SA rounds.
 
 ### GPU (remaining)
 - Parallel GPU tile streaming (overlap transfers with kernel execution)
@@ -110,7 +113,7 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 
 ### Infrastructure
 - ~~Deterministic `--seed N` mode for reproducible benchmarking~~ — DONE
-- Output format verifier (standalone submission checker)
+- ~~Output format verifier~~ — DONE: `cargo run --bin verify`
 - Live-viz per-tile zoom, tile heatmap, timeline view
 
 ## Competition Timeline
