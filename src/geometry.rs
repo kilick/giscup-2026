@@ -44,7 +44,6 @@ impl Point {
     }
 
     /// Cross product of vectors (self→a) × (self→b).
-    #[cfg(test)]
     #[inline]
     pub fn cross(self, a: Point, b: Point) -> f64 {
         (a.x - self.x) * (b.y - self.y) - (a.y - self.y) * (b.x - self.x)
