@@ -8,28 +8,43 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 
 ## Completed
 
-### Core solver
-- [x] Core geometry engine, two-phase visibility, union coverage tracking
+### Geometry & visibility
+- [x] Core geometry engine (`Point`, `Segment`, `Polygon`, R-tree wrappers)
+- [x] Two-phase visibility: edge-crossing + midpoint interior check
+- [x] Generalized Phase 2: multi-point check against ALL buildings in AABB (fixes shared-edge and vertex-to-vertex pass-through bugs)
+- [x] Union coverage tracking (`CoverageState` — incremental per-sample bitmask)
+- [x] CCW winding normalization at parse time
+- [x] Adaptive binary-search coverage (`compute_coverage_from_set_adaptive`)
+
+### Greedy & construction
 - [x] Greedy submodular placement with snapshot reuse across k values
 - [x] Lazy greedy with vis_table — priority queue + O(1) bitset lookups (1000x on 2K buildings)
+- [x] Precomputed visibility table — exact `is_visible` per candidate-sample pair, packed u64 bitsets
 - [x] GRASP multi-start with backtracking for low-k sub-problems
-- [x] Precomputed visibility table — exact `is_visible` per candidate-sample pair
+- [x] Time-limited GRASP — `--grasp-budget N`, +5% on k=5
 
 ### SA refinement
 - [x] Simulated annealing with 7 move types (gradient, Levy, swap, gap, chain, targeted, slide)
 - [x] Large Neighborhood Search — destroy-and-repair local regions every 5000 iters
+- [x] Time-based SA with auto-calibrated cooling rate (`--time-budget`)
 - [x] Adaptive restart strategy — `--sa-restart never/adaptive/reheat/always`
 - [x] Adaptive parallel search — `--adaptive` flag, evolutionary parameter tuning (+1.6%)
-- [x] Corridor method — fix most antennas, re-optimize 3-5 at a time (+3.5% over SA on 1K dense τ=0.7 k=50)
+- [x] Corridor method — fix most antennas, re-optimize 3-5 at a time (+3.5%)
+- [x] Late Acceptance Hill Climbing — `--lahc 5000`, +1.4% and more consistent than SA
 
-### Scaling (tiled solver)
-- [x] Spatial tile partitioning — parallel per-tile solving for 5K+ buildings
+### Post-processing
+- [x] Verification rescue — exact-verify all buildings with adaptive binary-search, rescue borderline buildings by adjusting nearby antennas (+1 building on τ=0.5 k=10 test, catches 50+ under-counted buildings)
+- [x] SA regression guard — revert SA if exact verification shows regression vs pre-SA solution
+- [x] Cross-pollination — extract_subset from larger-k to seed smaller-k (+3.1%)
+- [x] k-monotonicity enforcement — k=200 ≥ k=100 ≥ k=50 guaranteed via `extend_solution`
+
+### Scaling (tiled solver, ≥ 5K buildings)
+- [x] Spatial tile partitioning — ~300 buildings/tile, parallel per-tile solving
 - [x] DP antenna allocation — knapsack DP distributes k optimally across tiles
 - [x] Iterative SA loop — multiple SA rounds on imperfect tiles until deadline
 - [x] Parallel tile precompute + greedy via Rayon
 - [x] Breadth-first greedy — all τ values get greedy before any get SA
-- [x] k-monotonicity enforcement — k=200 ≥ k=100 ≥ k=50 guaranteed
-- [x] Global deadline — all phases respect `--time-budget`
+- [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
 - [x] Candidate cap at 10K, interruptible batched greedy for huge datasets
 
 ### GPU acceleration (`--gpu --features cuda`)
@@ -38,30 +53,27 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] GPU SA delta evaluation — vis_table + SA state on GPU, 11x iterations/sec on 2K buildings
 - [x] GPU SA in tiled solver — adaptive CPU/GPU (GPU when few tiles, CPU parallel when many)
 
-### Infrastructure
-- [x] Live visualization dashboard — SSE browser dashboard (`--live-viz`) with tile overlay
-- [x] Correctness test suite — 6 validation tests (exact verification, monotonicity, etc.)
+### Infrastructure & testing
+- [x] 92 tests: edge cases, concave polygons, brute-force optimality, scaling, correctness validation, spec figure tests
+- [x] Competition spec figure tests — 20 tests covering all Definition 1 cases (tangent, vertex graze, interior, shared edges/vertices, corridor, concave polygons, IEEE 754 precision)
+- [x] Live visualization dashboard — particle effects, antenna movement trails, building flash effects, progress ring, convergence chart, HiDPI rendering (`--live-viz`)
 - [x] Automated benchmark suite — `bash scripts/benchmark.sh` with regression detection
 - [x] Clustered dataset generator — `--clusters N` with per-cluster street orientation
-- [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
-- [x] Late Acceptance Hill Climbing — `--lahc 5000`, +1.4% and more consistent than SA
-- [x] Deterministic `--seed N` mode — ChaCha8Rng throughout GRASP, SA, and parallel workers for reproducible runs
-- [x] Time-limited GRASP — `--grasp-budget N` for massive GRASP multi-start on all k values (+5% on k=5)
-- [x] Cross-pollination in sequential path — extract_subset from larger-k to seed smaller-k (+3.1% on τ=0.5 k=50)
-- [x] Competition-day auto-tuning — `--auto` flag selects tiling/GRASP/SA/LAHC/spacing based on dataset
+- [x] Deterministic `--seed N` mode — ChaCha8Rng throughout for reproducible runs
+- [x] Competition-day auto-tuning — `--auto` flag selects all parameters based on dataset
 - [x] Submission verifier — `cargo run --bin verify` independently validates all scores
-- [x] 92 tests passing
+- [x] SVG visualizer, HTML convergence animation
 
-## Current Performance (March 31, 2026)
+## Current Performance (April 1, 2026)
 
 ### Small datasets (monolithic solver, < 5K buildings)
 
 | Dataset | τ=0.3 k=50 | τ=0.5 k=50 | τ=0.7 k=50 | τ=0.7 k=200 | Time |
 |---------|-----------|-----------|-----------|------------|------|
-| 100 sparse | 100% | 100% | 100% | 100% | ~300s (SA) |
-| 500 sparse | 100% | 100% | 100% | 100% | ~300s (SA) |
-| 1K sparse | 100% | 100% | 98.8% | 100% | ~300s (SA) |
-| 1K dense | 98.8% | 87.4% | 56.6% | 99.8% | ~300s (SA) |
+| 100 sparse | 100% | 100% | 100% | 100% | ~300s |
+| 500 sparse | 100% | 100% | 100% | 100% | ~300s |
+| 1K sparse | 100% | 100% | 98.8% | 100% | ~300s |
+| 1K dense | 98.8% | 87.4% | 56.6% | 99.8% | ~300s |
 
 ### Large datasets (tiled solver, ≥ 5K buildings)
 
@@ -72,53 +84,80 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 | 50K sparse | 27.0% | 89.1% | 9.1% | 33.2% | ~160s |
 | 100K sparse | 14.4% | 55.5% | 5.2% | 19.3% | ~250s |
 
-Large dataset scores are physically limited by k/n ratio (200 antennas for 100K buildings = each antenna covers 500 buildings). Scores scale linearly with k/n.
+Large dataset scores are physically limited by k/n ratio (200 antennas for 100K buildings = each antenna must cover ~500 buildings).
 
-### Architecture
+### Solver architecture
 
-- **< 5K buildings**: Monolithic solver — full precompute (GPU or CPU), lazy greedy, GRASP+backtracking, SA with all move types, parallel SA workers
-- **≥ 5K buildings**: Tiled solver — spatial partition into ~300-building tiles, parallel precompute+greedy via Rayon, DP antenna allocation, iterative per-tile SA
+- **< 5K buildings**: Monolithic — full precompute, lazy greedy, GRASP+backtracking, SA (7 moves + LNS), corridor, parallel SA workers, verification rescue
+- **≥ 5K buildings**: Tiled — spatial partition into ~300-building tiles, parallel precompute+greedy via Rayon, DP allocation, iterative per-tile SA, cross-tile boundary optimization
 
 ## Next Up
 
-1. **Sample dataset** (March 31 — TODAY) — calibrate to real data
-2. **Adaptive perturbation ILS** — escalating kicks to escape local optima
+1. **Sample dataset** — expected any day now from competition organizers. When it drops: parse, check building count/density, run full 9-sub-problem sweep, calibrate parameters, verify I/O format matches judge expectations.
+
+2. **Parallelize verification rescue** — currently sequential per building. Each borderline building's rescue is independent — can parallelize with Rayon for 4-8x speedup.
+
+3. **Incremental exact verification during SA** — every N iterations, exact-verify the top 10 borderline buildings and use exact scores to bias move selection toward rescuing them. Closes the sample/exact gap during search rather than only post-hoc.
 
 ## Future Ideas
 
-### Quality improvements
-- Verification-aware greedy (add τ margin to avoid verification losses)
-- Late Acceptance Hill Climbing (replace SA acceptance criterion)
-- ~~Corridor method~~ — DONE: +3.5% on 1K dense τ=0.7 k=50 (mean 382 vs SA mean 369)
-- ~~Cross-tile boundary optimization~~ — DONE: boundary SA + cross-tile verification
-- ~~Time-limited GRASP~~ — DONE: `--grasp-budget N` for all k values, +5% on k=5 (avg 54→57)
-- ~~Cross-pollination in sequential path~~ — DONE: larger-k seeds smaller-k, +3.1% on τ=0.5 k=50
-- ~~Competition-day auto-tuning~~ — DONE: `--auto` flag, selects tiling/GRASP/SA/LAHC parameters
-- ~~Output format verifier~~ — DONE: `cargo run --bin verify` independently validates submissions
-- ~~Multi-start SA (diverse GRASP → parallel SA)~~ — TRIED: -1.1% vs parallel workers, discarded. Parallel SA workers with 16 threads are more effective than 5 diverse starts with shorter SA.
-- ~~Adaptive Perturbation ILS~~ — TRIED: comparable to SA, didn't beat it, discarded
-- ~~Verification-aware greedy (tau margin)~~ — TRIED: margin makes greedy too conservative, hurts quality, discarded
-- ~~Population-based search per tile~~ — TRIED: memetic crossover per tile regressed 5% vs plain SA (2419 vs 2523 on 10K sparse). GRASP time better spent on SA rounds.
+### High value — likely to improve competition score
 
-### GPU (remaining)
-- Parallel GPU tile streaming (overlap transfers with kernel execution)
-- GPU global quality evaluation (cross-tile interactions)
-- Two-level greedy parallelism (thread-block per candidate for 100K+ buildings)
-- RTX ray-tracing (deferred — 2D problem doesn't map well to RT cores)
+- **Adaptive candidate density** — currently uniform spacing. Dense/occluded areas benefit from finer sampling; open areas need less. Use local building density or occlusion complexity to set per-edge spacing. Catches antenna positions that uniform 5m spacing misses.
 
-### Algorithmic research
-- Exact visibility intervals (angular sweep instead of sampling)
-- Integer programming formulation (LP relaxation for upper bounds)
-- Submodularity exploitation (continuous greedy, multilinear extension)
+- **Pre-SA candidate filtering** — before SA, prune candidates that provably can't improve any near-threshold building. Reduces search space, speeds up SA iterations, especially for large k.
 
-### Infrastructure
-- ~~Deterministic `--seed N` mode for reproducible benchmarking~~ — DONE
-- ~~Output format verifier~~ — DONE: `cargo run --bin verify`
-- Live-viz per-tile zoom, tile heatmap, timeline view
+- **Time allocation optimizer** — with 9 sub-problems and a fixed budget, allocate more time to sub-problems with the highest marginal improvement potential. Currently uses fixed fractions; a dynamic scheduler that shifts budget from solved sub-problems (100%) to unsolved ones would help.
+
+- **Multi-resolution solve** — coarse solve (large spacing, few samples) to find approximate antenna layout, then refine with fine resolution in the neighborhood of the coarse solution. Gets the benefits of large search radius (coarse) and precision (fine) without paying full cost.
+
+- **Warm-start SA from corridor** — corridor refinement often finds good multi-antenna rearrangements. Use corridor output as SA warm-start with a short reheat to explore the local basin.
+
+### Medium value — worth exploring
+
+- **Exact visibility intervals** — replace sampling with angular sweep: for each antenna, compute exact visible arcs on each building using an event-driven sweep line. Eliminates all sampling error. Complex to implement but would give perfect judge-matching coverage. The literature has O(n log n) algorithms for this.
+
+- **Edge-aware sample density** — instead of uniform samples per unit length, sample more densely near visibility transition points (building corners, occlusion boundaries). Reduces sample count while improving accuracy at critical points.
+
+- **Candidate regeneration during SA** — after SA converges, regenerate candidates with finer spacing around the best antenna positions. Re-run SA on the denser candidate set for precision improvement without paying the full precompute cost.
+
+- **Building importance ranking** — some buildings are much easier to service than others (isolated, small, few occluders). Prioritize candidate generation and SA moves toward "almost serviced" buildings rather than hopeless ones.
+
+- **Upper bound computation** — LP relaxation of the antenna placement problem gives an upper bound on achievable score. Useful for knowing how close to optimal we are and when to stop searching.
+
+### Lower value / research
+
+- **Integer programming formulation** — ILP with binary variables for candidate selection. Solvable for small instances; LP relaxation for bounds on larger ones.
+- **Submodularity exploitation** — continuous greedy, multilinear extension for tighter approximation guarantees beyond (1-1/e).
+- **RTX ray-tracing for visibility** — hardware-accelerated visibility queries via OptiX. The 2D problem doesn't map naturally to RT cores but might work with extrusion to 3D.
+- **Parallel GPU tile streaming** — overlap GPU transfers with kernel execution for pipelined per-tile precompute.
+
+## Tried & Discarded
+
+These approaches were implemented, benchmarked, and found to not improve over our current methods:
+
+| Approach | Result | Why it failed |
+|----------|--------|---------------|
+| Multi-start SA (diverse GRASP → parallel SA) | -1.1% | Parallel SA workers with 16 threads beat 5 diverse starts with shorter SA |
+| Adaptive Perturbation ILS | ~0% | Comparable to SA, didn't beat it — SA's gradient moves more effective than random perturbations |
+| Verification-aware greedy (τ margin) | Negative | Margin makes greedy too conservative, under-places antennas near threshold buildings |
+| Population-based search per tile | -5% | Memetic crossover per tile regressed vs plain SA (2419 vs 2523 on 10K sparse) |
 
 ## Competition Timeline
 
 | Date | Event |
 |------|-------|
-| **March 31, 2026** | **Sample dataset released — TODAY** |
+| March 31, 2026 | Sample dataset expected (not yet released) |
 | August 15–16, 2026 | Competition — 24-hour window |
+
+## Competition Day Checklist
+
+1. Download dataset → `data/`
+2. `cargo test` — all green
+3. `cargo build --release`
+4. Quick test run on small subset to verify I/O format
+5. `RUST_LOG=info cargo run --release -- --input data/competition.json --output submission.txt --tau 0.3,0.5,0.7 --k 50,100,200 --time-budget 3600 --auto`
+6. `cargo run --release --bin verify -- --input data/competition.json --submission submission.txt --tau 0.3,0.5,0.7 --k 50,100,200`
+7. Visually spot-check with `--visualize-dir`
+8. If GPU available: rebuild with `--features cuda`, rerun with `--gpu`
+9. Zip source + instructions + `submission.txt` → submit

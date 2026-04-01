@@ -189,22 +189,24 @@ mod edge_cases {
 
     #[test]
     fn sight_line_grazes_building_corner_not_blocked() {
-        // Sight line passes exactly through a corner of the blocker building.
+        // Sight line passes exactly through a corner of the blocker building
+        // but does NOT enter its interior — true vertex graze.
         // According to the spec, this does NOT block visibility.
         //
-        //    Antenna (0,0) → Target (6,6)
-        //    Blocker has corner at (3,3)
-        let blocker = make_rect(1, 3.0, 3.0, 2.0, 2.0); // corners at (3,3),(5,3),(5,5),(3,5)
-        let ant_bld = make_rect(0, -1.0, -1.0, 1.0, 1.0);
-        let tgt_bld = make_rect(2, 6.0, 6.0, 1.0, 1.0);
+        // Blocker at (3,3)-(5,5). Line from (1,5) to (5,1) passes through
+        // corner (3,3). Before (3,3) the line is to the left of the blocker;
+        // after (3,3) it's below. The interior is never entered.
+        let blocker = make_rect(1, 3.0, 3.0, 2.0, 2.0);
+        let ant_bld = make_rect(0, 0.0, 4.0, 2.0, 2.0);  // antenna near (1,5)
+        let tgt_bld = make_rect(2, 4.0, 0.0, 2.0, 2.0);  // target near (5,1)
         let buildings = vec![ant_bld, blocker, tgt_bld];
         let rtree = build_rtree(&buildings);
 
-        let antenna = Point::new(0.0, 0.0);
-        let target  = Point::new(6.0, 6.0);
+        let antenna = Point::new(1.0, 5.0);
+        let target  = Point::new(5.0, 1.0);
         assert!(
             is_visible(antenna, target, 2, &buildings, &rtree),
-            "Sight line through building corner should NOT be blocked"
+            "Sight line through building corner (true graze) should NOT be blocked"
         );
     }
 
@@ -1493,5 +1495,706 @@ mod correctness {
             "SA reduced score: greedy={} sa={}",
             greedy_score, sa_sol.service_score
         );
+    }
+}
+
+// ======================================================================
+// Competition spec figure tests
+// ======================================================================
+//
+// These tests recreate the exact scenarios from the GIS Cup 2026 problem
+// definition figures (https://sigspatial2026.sigspatial.org/giscup/).
+//
+// Figure 1 (Definition 1): Three visibility cases with one building:
+//   - tangent to edge → visible
+//   - through vertex → visible
+//   - through interior → blocked
+//
+// Figure 4/5: Composite scene scoring with τ-monotonicity.
+//
+// Additional spec-derived tests: shared edges, shared vertices,
+// corridor grazes, concave polygon combined cases.
+
+#[cfg(test)]
+mod spec_figures {
+    use crate::geometry::*;
+    use crate::visibility::*;
+    use rstar::RTree;
+
+    fn make_rect(id: usize, x: f64, y: f64, w: f64, h: f64) -> Polygon {
+        Polygon::new(id, vec![
+            Point::new(x,     y),
+            Point::new(x + w, y),
+            Point::new(x + w, y + h),
+            Point::new(x,     y + h),
+        ])
+    }
+
+    fn build_rtree(buildings: &[Polygon]) -> RTree<PolygonEnvelope> {
+        RTree::bulk_load(buildings.iter().map(PolygonEnvelope::from_polygon).collect())
+    }
+
+    // ------------------------------------------------------------------
+    // Figure 1: Definition 1 — three visibility cases
+    //
+    // Building: rectangle (4,0)→(12,0)→(12,8)→(4,8)
+    //
+    // Case 1 (p→s): line at y=0 tangent to bottom edge → visible
+    // Case 2 (q→r): line through vertex (4,8) only → visible
+    // Case 3 (r→s): line enters top edge, exits right edge → blocked
+    //
+    // Small helper buildings host the observation points.
+    // ------------------------------------------------------------------
+
+    fn figure1_setup() -> (Vec<Polygon>, RTree<PolygonEnvelope>) {
+        let main_bld = Polygon::new(0, vec![
+            Point::new(4.0, 0.0),
+            Point::new(12.0, 0.0),
+            Point::new(12.0, 8.0),
+            Point::new(4.0, 8.0),
+        ]);
+        // Helper buildings for observation points
+        let p_bld = make_rect(1, -2.0, -1.0, 2.0, 2.0); // p=(0,0) on right edge
+        let s_bld = make_rect(2, 16.0, -1.0, 2.0, 2.0);  // s=(16,0) on left edge
+        let q_bld = make_rect(3, -2.0, 3.0, 2.0, 2.0);    // q=(0,4) on right edge
+        let r_bld = make_rect(4, 7.0, 12.0, 2.0, 2.0);    // r=(8,12) on bottom edge
+        let buildings = vec![main_bld, p_bld, s_bld, q_bld, r_bld];
+        let rtree = build_rtree(&buildings);
+        (buildings, rtree)
+    }
+
+    /// Figure 1, Case 1: p→s — line tangent to building's bottom edge.
+    /// Per Definition 1: tangent to edge does NOT block visibility.
+    #[test]
+    fn figure1_tangent_to_edge_visible() {
+        let (buildings, rtree) = figure1_setup();
+        let p = Point::new(0.0, 0.0);   // on p_bld (id=1)
+        let s = Point::new(16.0, 0.0);  // on s_bld (id=2)
+        // Line at y=0 is collinear with main building's bottom edge (4,0)→(12,0).
+        // This is a tangent touch — should NOT block.
+        assert!(
+            is_visible(p, s, 2, &buildings, &rtree),
+            "p→s: tangent to bottom edge should NOT block (Definition 1)"
+        );
+        // Also check reverse direction
+        assert!(
+            is_visible(s, p, 1, &buildings, &rtree),
+            "s→p: tangent to bottom edge should NOT block (reverse)"
+        );
+    }
+
+    /// Figure 1, Case 2: q→r — line passes through vertex (4,8) only.
+    /// Per Definition 1: vertex touch does NOT block visibility.
+    #[test]
+    fn figure1_vertex_graze_visible() {
+        let (buildings, rtree) = figure1_setup();
+        let q = Point::new(0.0, 4.0);   // on q_bld (id=3)
+        let r = Point::new(8.0, 12.0);  // on r_bld (id=4)
+        // Line from (0,4) to (8,12) has slope 1. Passes through (4,8),
+        // which is vertex of main building. Vertex touch only → not blocked.
+        assert!(
+            is_visible(q, r, 4, &buildings, &rtree),
+            "q→r: line through vertex (4,8) should NOT block (Definition 1)"
+        );
+        assert!(
+            is_visible(r, q, 3, &buildings, &rtree),
+            "r→q: reverse vertex graze should NOT block"
+        );
+    }
+
+    /// Figure 1, Case 3: r→s — line enters through top edge, exits through
+    /// right edge of the building — passes through interior → BLOCKED.
+    #[test]
+    fn figure1_interior_blocked() {
+        let (buildings, rtree) = figure1_setup();
+        let r = Point::new(8.0, 12.0);  // on r_bld (id=4)
+        let s = Point::new(16.0, 0.0);  // on s_bld (id=2)
+        // Line from (8,12) to (16,0) crosses:
+        //   - top edge at (10.67, 8), t_sight=1/3, t_edge=0.167 → interior crossing
+        //   - right edge at (12, 6), t_sight=0.5, t_edge=0.75 → interior crossing
+        assert!(
+            !is_visible(r, s, 2, &buildings, &rtree),
+            "r→s: line through building interior MUST be blocked (Definition 1)"
+        );
+        assert!(
+            !is_visible(s, r, 4, &buildings, &rtree),
+            "s→r: reverse also blocked"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Shared edges between adjacent buildings
+    //
+    // Real urban data (GlobalMLBuildingFootprints) often has row houses
+    // sharing exact edges. Test that visibility through shared boundaries
+    // is handled correctly.
+    // ------------------------------------------------------------------
+
+    /// Two buildings sharing a full edge. A sight line FROM a far building
+    /// TO the shared edge must cross the first building's interior → blocked.
+    #[test]
+    fn shared_edge_visibility_across_building() {
+        // Building A: (0,0)→(10,0)→(10,10)→(0,10)
+        // Building B: (10,0)→(20,0)→(20,10)→(10,10)
+        // They share the edge at x=10.
+        //
+        // Antenna on building C at (25,5). Target at (10,5) on building B's
+        // left edge. Sight line from (25,5) to (10,5) enters building B at
+        // its right edge (20,5) → blocked.
+        let bld_a = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let bld_b = make_rect(1, 10.0, 0.0, 10.0, 10.0);
+        let bld_c = make_rect(2, 25.0, 0.0, 5.0, 10.0);
+        let buildings = vec![bld_a, bld_b, bld_c];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(25.0, 5.0);
+        let target = Point::new(10.0, 5.0);
+        assert!(
+            !is_visible(antenna, target, 1, &buildings, &rtree),
+            "Sight line from C through B's interior to shared edge should be blocked"
+        );
+    }
+
+    /// Sight line parallel to and along a shared edge between two buildings.
+    /// The line runs along the boundary, not through any interior → visible.
+    #[test]
+    fn shared_edge_sight_line_along_boundary() {
+        // Buildings A and B share edge at x=10.
+        // Antenna at (10, 0) on vertex of A (and B).
+        // Target at (10, 10) on vertex of A (and B).
+        // Sight line runs along x=10, entirely on the shared boundary.
+        let bld_a = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let bld_b = make_rect(1, 10.0, 0.0, 10.0, 10.0);
+        let buildings = vec![bld_a, bld_b];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(10.0, 0.0);
+        let target = Point::new(10.0, 10.0);
+        // Both points are on building A's right edge and building B's left edge.
+        // The line lies entirely on the shared boundary.
+        assert!(
+            is_visible(antenna, target, 0, &buildings, &rtree),
+            "Sight line along shared boundary should NOT be blocked"
+        );
+        assert!(
+            is_visible(antenna, target, 1, &buildings, &rtree),
+            "Same line, target building B — should also be visible"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Shared vertex between buildings
+    // ------------------------------------------------------------------
+
+    /// Two buildings sharing a corner vertex. Sight line grazes the shared
+    /// vertex but does not enter any building's interior → visible.
+    #[test]
+    fn shared_vertex_graze_not_blocked() {
+        // Building A at (0,0)-(5,5), Building B at (5,5)-(10,10).
+        // They share vertex (5,5).
+        // Sight line from (0,10) to (10,0) passes through (5,5).
+        let bld_a = make_rect(0, 0.0, 0.0, 5.0, 5.0);
+        let bld_b = make_rect(1, 5.0, 5.0, 5.0, 5.0);
+        // Observation buildings
+        let obs_lo = make_rect(2, 9.0, -2.0, 3.0, 3.0); // observer at (10,0)
+        let obs_hi = make_rect(3, -2.0, 9.0, 3.0, 3.0);  // observer at (0,10)
+        let buildings = vec![bld_a, bld_b, obs_lo, obs_hi];
+        let rtree = build_rtree(&buildings);
+
+        let p1 = Point::new(0.0, 10.0);  // on obs_hi
+        let p2 = Point::new(10.0, 0.0);  // on obs_lo
+        // Line from (0,10) to (10,0) passes through (5,5) = shared vertex.
+        // Vertex touch only → not blocked.
+        assert!(
+            is_visible(p1, p2, 2, &buildings, &rtree),
+            "Sight line through shared vertex should NOT be blocked"
+        );
+    }
+
+    /// Antenna placed exactly on a shared vertex should see perimeter of
+    /// both buildings that share that vertex.
+    #[test]
+    fn antenna_on_shared_vertex_sees_both_buildings() {
+        let bld_a = make_rect(0, 0.0, 0.0, 5.0, 5.0);
+        let bld_b = make_rect(1, 5.0, 5.0, 5.0, 5.0);
+        let buildings = vec![bld_a.clone(), bld_b.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(5.0, 5.0); // shared vertex
+
+        // Should see portions of building A's perimeter
+        let cov_a = compute_coverage(antenna, &bld_a, &buildings, &rtree);
+        assert!(cov_a > 0.1, "Antenna on shared vertex should see building A, got {cov_a}");
+
+        // Should see portions of building B's perimeter
+        let cov_b = compute_coverage(antenna, &bld_b, &buildings, &rtree);
+        assert!(cov_b > 0.1, "Antenna on shared vertex should see building B, got {cov_b}");
+    }
+
+    // ------------------------------------------------------------------
+    // Corridor of buildings — sight line grazes multiple vertices
+    // ------------------------------------------------------------------
+
+    /// Sight line passes through vertices of multiple buildings aligned
+    /// diagonally. The line enters each building at one corner and exits
+    /// at the opposite corner, passing through the interior → BLOCKED.
+    ///
+    /// This is NOT a vertex graze (which stays exterior). The y=x line
+    /// passes through the interior of each rectangle whose lower-left
+    /// and upper-right corners are on y=x.
+    #[test]
+    fn sight_line_through_diagonal_buildings_blocked() {
+        // Four small buildings with diagonal corners on y=x.
+        let b0 = make_rect(0, 2.0, 2.0, 1.0, 1.0);
+        let b1 = make_rect(1, 4.0, 4.0, 1.0, 1.0);
+        let b2 = make_rect(2, 6.0, 6.0, 1.0, 1.0);
+        let b3 = make_rect(3, 8.0, 8.0, 1.0, 1.0);
+        let obs_start = make_rect(4, -1.0, -1.0, 1.0, 1.0);
+        let obs_end   = make_rect(5, 10.0, 10.0, 1.0, 1.0);
+        let buildings = vec![b0, b1, b2, b3, obs_start, obs_end];
+        let rtree = build_rtree(&buildings);
+
+        let start = Point::new(0.0, 0.0);
+        let end   = Point::new(10.0, 10.0);
+        // The y=x line enters each building at its lower-left vertex
+        // and exits at the upper-right vertex, passing through the interior.
+        // For b0: enters (2,2), exits (3,3), interior point (2.5,2.5) is inside.
+        assert!(
+            !is_visible(start, end, 5, &buildings, &rtree),
+            "Sight line through building interiors (vertex-to-vertex) should be blocked"
+        );
+    }
+
+    /// TRUE vertex graze: sight line passes through corners of buildings
+    /// that are positioned so the line only touches a single vertex of
+    /// each building (not entering the interior).
+    #[test]
+    fn sight_line_grazes_single_corners_not_blocked() {
+        // Buildings positioned with only ONE corner on the y=x line.
+        // The line touches each corner but doesn't enter the interior.
+        //
+        // b0: upper-right corner at (3,3) → building at (2,2)-(3,3)
+        //   BUT this has both (2,2) and (3,3) on y=x, so line enters interior!
+        //
+        // Instead: position buildings with only the UPPER-LEFT corner on y=x.
+        // b0: corner at (3,3) is upper-left → building at (3,2)-(4,3)
+        //   Line y=x touches (3,3) which is the upper-left corner.
+        //   Next point on line: (3.5, 3.5). Building spans x=3..4, y=2..3.
+        //   y=3.5 > 3 → outside the building. ✓
+        let b0 = make_rect(0, 3.0, 2.0, 1.0, 1.0); // upper-left corner at (3,3)
+        let b1 = make_rect(1, 6.0, 5.0, 1.0, 1.0); // upper-left corner at (6,6)
+        let obs_start = make_rect(2, -1.0, -1.0, 1.0, 1.0);
+        let obs_end   = make_rect(3, 10.0, 10.0, 1.0, 1.0);
+        let buildings = vec![b0, b1, obs_start, obs_end];
+        let rtree = build_rtree(&buildings);
+
+        let start = Point::new(0.0, 0.0);
+        let end   = Point::new(10.0, 10.0);
+        // The y=x line touches upper-left corners (3,3) and (6,6).
+        // The buildings extend below and to the right of these corners,
+        // so the line stays above and to the left → true vertex graze.
+        assert!(
+            is_visible(start, end, 3, &buildings, &rtree),
+            "True vertex graze (single corner touch) should NOT be blocked"
+        );
+    }
+
+    /// Corridor with one building straddling the sight line → blocked.
+    #[test]
+    fn corridor_with_one_blocker_is_blocked() {
+        let b0 = make_rect(0, 3.0, 2.0, 1.0, 1.0); // grazes only
+        let b1 = make_rect(1, 3.5, 3.5, 2.0, 2.0); // straddles the diagonal
+        let b2 = make_rect(2, 6.0, 5.0, 1.0, 1.0); // grazes only
+        let obs_start = make_rect(3, -1.0, -1.0, 1.0, 1.0);
+        let obs_end   = make_rect(4, 10.0, 10.0, 1.0, 1.0);
+        let buildings = vec![b0, b1, b2, obs_start, obs_end];
+        let rtree = build_rtree(&buildings);
+
+        let start = Point::new(0.0, 0.0);
+        let end   = Point::new(10.0, 10.0);
+        // b1 at (3.5,3.5)-(5.5,5.5) straddles the y=x line.
+        // The line enters through one edge and exits through another
+        // → interior crossing → blocked.
+        assert!(
+            !is_visible(start, end, 4, &buildings, &rtree),
+            "Building straddling the sight line should block it"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Concave polygon: all three Figure 1 cases in one building
+    // ------------------------------------------------------------------
+
+    /// A concave (L-shaped) building where the same building creates all
+    /// three visibility cases from Figure 1 depending on observation angle.
+    #[test]
+    fn concave_building_three_cases() {
+        // L-shaped building (CCW):
+        //   (0,0)→(20,0)→(20,10)→(10,10)→(10,20)→(0,20)
+        //
+        // The "notch" (exterior) is the rectangle (10,10)→(20,20).
+        let l_shape = Polygon::new(0, vec![
+            Point::new(0.0, 0.0),
+            Point::new(20.0, 0.0),
+            Point::new(20.0, 10.0),
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 20.0),
+            Point::new(0.0, 20.0),
+        ]);
+        let obs_right  = make_rect(1, 25.0, 0.0, 5.0, 5.0);
+        let obs_top    = make_rect(2, 0.0, 25.0, 5.0, 5.0);
+        let obs_notch  = make_rect(3, 13.0, 23.0, 5.0, 5.0);
+        let buildings = vec![l_shape, obs_right, obs_top, obs_notch];
+        let rtree = build_rtree(&buildings);
+
+        // Case 1: direct view of right edge from nearby observer
+        let from_right = Point::new(25.0, 5.0);
+        let target_bottom = Point::new(20.0, 5.0); // right edge of L at (20, 5)
+        assert!(
+            is_visible(from_right, target_bottom, 0, &buildings, &rtree),
+            "Direct view of L-shape's right edge should be visible"
+        );
+
+        // Case 2: vertex graze through (10,20) — line enters from above the
+        // L's top arm, grazes vertex (10,20), and continues into the exterior
+        // notch area. Both sides of the vertex are exterior.
+        //
+        //   From (5,25) on obs_top to (15,15) in the notch.
+        //   Line: (5,25)→(15,15), direction (10,-10).
+        //   At (10,20): t = (5-10)/(-10) = 0.5. ✓ Passes through vertex.
+        //   Both (5,25) and (15,15) are outside the L-shape.
+        //   The vertex (10,20) connects edges (10,10)→(10,20) and (10,20)→(0,20).
+        //   Both edge intersections are at t_edge endpoints → not interior crossings.
+        //   The line stays in the exterior (above the L and in the notch).
+        let from_above = Point::new(5.0, 25.0);    // on obs_top
+        let into_notch = Point::new(15.0, 15.0);    // in the exterior notch
+        assert!(
+            is_visible(from_above, into_notch, 3, &buildings, &rtree),
+            "Sight line grazing vertex (10,20) should NOT be blocked (vertex graze)"
+        );
+
+        // Case 3: through interior of the L-shape's bottom arm.
+        let target_top = Point::new(0.0, 25.0);    // on obs_top
+        let from_bottom = Point::new(25.0, 2.5);    // on obs_right
+        // Line from (25,2.5) to (0,25): crosses the L-shape's bottom arm.
+        assert!(
+            !is_visible(from_bottom, target_top, 2, &buildings, &rtree),
+            "Sight line through L-shape interior should be blocked"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Self-occlusion: antenna on building boundary, target on opposite side
+    // through the same building's interior
+    // ------------------------------------------------------------------
+
+    /// Antenna on bottom edge, target on top edge of the SAME convex building.
+    /// Sight line passes through interior → blocked (Phase 2 catches this).
+    #[test]
+    fn self_occlusion_opposite_sides_blocked() {
+        let bld = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![bld];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(5.0, 0.0);  // bottom edge midpoint
+        let target  = Point::new(5.0, 10.0); // top edge midpoint
+        // Midpoint (5,5) is inside the building → Phase 2 should catch this.
+        assert!(
+            !is_visible(antenna, target, 0, &buildings, &rtree),
+            "Sight line through own building interior should be blocked"
+        );
+    }
+
+    /// Antenna on bottom edge, target on same edge (own building).
+    /// Sight line stays on the boundary → NOT blocked.
+    #[test]
+    fn self_visibility_same_edge_not_blocked() {
+        let bld = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![bld];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(2.0, 0.0);
+        let target  = Point::new(8.0, 0.0);
+        // Both on bottom edge. Midpoint (5,0) is on the boundary.
+        // Collinearity guard should skip Phase 2.
+        assert!(
+            is_visible(antenna, target, 0, &buildings, &rtree),
+            "Sight line along same edge should NOT be blocked"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Cross-building occlusion through antenna's own building
+    //
+    // This tests a subtle case: antenna on building A, target on building B,
+    // but the sight line passes through building A's interior. Phase 1
+    // misses this when both endpoints are on building A's boundary (t=0
+    // and t=1 excluded). Phase 2 only checks the TARGET building.
+    //
+    // This scenario arises with adjacent buildings sharing edges.
+    // ------------------------------------------------------------------
+
+    /// Antenna on building A, target on adjacent building B through shared
+    /// edge. The sight line passes entirely through building A's interior.
+    ///
+    /// Phase 2 (generalized) checks the midpoint against ALL buildings in
+    /// the AABB query, catching this cross-building occlusion.
+    #[test]
+    fn cross_building_through_antenna_building() {
+        // Building A: (0,0)→(10,0)→(10,10)→(0,10)
+        // Building B: (10,0)→(20,0)→(20,10)→(10,10)
+        // They share the edge at x=10.
+        let bld_a = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let bld_b = make_rect(1, 10.0, 0.0, 10.0, 10.0);
+        let buildings = vec![bld_a, bld_b];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(0.0, 5.0);  // on building A's left edge
+        let target  = Point::new(10.0, 5.0); // on shared edge (building B's left)
+        // The sight line goes straight through building A's interior.
+        // Midpoint (5,5) is inside building A → blocked.
+        assert!(
+            !is_visible(antenna, target, 1, &buildings, &rtree),
+            "Sight line through antenna's own building interior should be blocked"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Composite scene: τ-monotonicity and scoring
+    // ------------------------------------------------------------------
+
+    /// Figures 4/5 principle: same antenna placement evaluated at different
+    /// τ values. Higher τ → fewer serviced buildings (Definition 4).
+    #[test]
+    fn composite_scene_tau_monotonicity() {
+        // 8 buildings in a scattered layout with 3 antennas.
+        // Some buildings are close to antennas (high coverage),
+        // some are far (low coverage).
+        let buildings = vec![
+            make_rect(0,  0.0,  0.0,  5.0, 5.0),  // close to ant1
+            make_rect(1,  8.0,  0.0,  5.0, 5.0),  // near ant1
+            make_rect(2, 20.0,  0.0,  5.0, 5.0),  // far from all
+            make_rect(3,  0.0, 15.0,  5.0, 5.0),  // close to ant2
+            make_rect(4,  8.0, 15.0,  5.0, 5.0),  // near ant2
+            make_rect(5, 20.0, 15.0,  5.0, 5.0),  // far from all
+            make_rect(6,  0.0, 30.0,  5.0, 5.0),  // close to ant3
+            make_rect(7,  8.0, 30.0,  5.0, 5.0),  // near ant3
+        ];
+        let rtree = build_rtree(&buildings);
+
+        // Three antennas, each near a pair of buildings
+        let antennas = vec![
+            Point::new(5.0, 2.5),   // between buildings 0 and 1
+            Point::new(5.0, 17.5),  // between buildings 3 and 4
+            Point::new(5.0, 32.5),  // between buildings 6 and 7
+        ];
+
+        // Compute scores at different τ values
+        let mut scores = Vec::new();
+        for &tau in &[0.1, 0.3, 0.5, 0.7, 0.9] {
+            let count = buildings.iter().filter(|b| {
+                compute_coverage_from_set(&antennas, b, &buildings, &rtree) >= tau
+            }).count();
+            scores.push((tau, count));
+        }
+
+        // τ-monotonicity: score(τ_low) >= score(τ_high)
+        for w in scores.windows(2) {
+            let (tau_lo, score_lo) = w[0];
+            let (tau_hi, score_hi) = w[1];
+            assert!(
+                score_lo >= score_hi,
+                "τ-monotonicity violated: score({tau_lo:.1})={score_lo} < score({tau_hi:.1})={score_hi}"
+            );
+        }
+
+        // At τ=0.1, most buildings should be serviced (easy threshold)
+        assert!(scores[0].1 >= 4, "At τ=0.1, should service ≥4 buildings, got {}", scores[0].1);
+        // At τ=0.9, very few or none should be serviced (hard threshold)
+        assert!(scores[4].1 <= scores[0].1, "τ=0.9 should service ≤ τ=0.1");
+    }
+
+    /// Multiple antennas covering different parts of a building.
+    /// Union coverage should exceed any single antenna's coverage.
+    /// (Definition 3 / Figure 3 principle)
+    #[test]
+    fn definition3_union_coverage_from_multiple_antennas() {
+        // One large building, three antennas on different sides.
+        let bld = make_rect(0, 0.0, 0.0, 20.0, 20.0);
+        let buildings = vec![bld.clone()];
+        let rtree = build_rtree(&buildings);
+
+        let ant1 = Point::new(10.0, 0.0);  // bottom edge
+        let ant2 = Point::new(20.0, 10.0); // right edge
+        let ant3 = Point::new(10.0, 20.0); // top edge
+
+        let cov1 = compute_coverage(ant1, &bld, &buildings, &rtree);
+        let cov2 = compute_coverage(ant2, &bld, &buildings, &rtree);
+        let cov3 = compute_coverage(ant3, &bld, &buildings, &rtree);
+        let cov_all = compute_coverage_from_set(&[ant1, ant2, ant3], &bld, &buildings, &rtree);
+
+        // Each antenna sees roughly one side (~25% of perimeter)
+        assert!(cov1 > 0.15 && cov1 < 0.50,
+            "Single antenna should see ~25% of a square, got {cov1}");
+
+        // Three antennas covering 3 of 4 sides should see ~75%
+        assert!(cov_all > 0.65,
+            "Three antennas on 3 sides should cover >65%, got {cov_all}");
+        assert!(cov_all > cov1.max(cov2).max(cov3),
+            "Union coverage ({cov_all}) must exceed best single ({}, {}, {})",
+            cov1, cov2, cov3);
+    }
+
+    // ------------------------------------------------------------------
+    // Nearly-tangent sight line (floating-point robustness)
+    // ------------------------------------------------------------------
+
+    /// Sight line passes extremely close to a building corner but does not
+    /// enter the interior. Tests floating-point robustness near the EPS
+    /// boundary of segment_crosses_interior.
+    #[test]
+    fn nearly_tangent_float_robustness() {
+        let blocker = make_rect(0, 5.0, 5.0, 2.0, 2.0); // (5,5)-(7,7)
+        let obs_a = make_rect(1, -1.0, -1.0, 1.0, 1.0);
+        let obs_b = make_rect(2, 12.0, 12.0, 1.0, 1.0);
+        let buildings = vec![blocker, obs_a, obs_b];
+        let rtree = build_rtree(&buildings);
+
+        // Line passes just barely past the corner (5,5): from (0, 0.001) to (10, 4.999)
+        // This should NOT intersect the blocker's interior.
+        let a = Point::new(0.0, 0.001);
+        let b = Point::new(10.0, 4.999);
+        // At x=5: y = 0.001 + 5 * (4.999 - 0.001) / 10 = 0.001 + 2.499 = 2.5
+        // This is well below the blocker (y=5..7) → clearly visible.
+        assert!(
+            is_visible(a, b, 2, &buildings, &rtree),
+            "Line passing well below building corner should be visible"
+        );
+
+        // Line that just barely misses the corner: from (0, 0) to (10, 10.0 + 1e-6)
+        // This passes through (5, 5.0000005) — right at the corner, just barely outside.
+        let c = Point::new(0.0, 0.0);
+        let d = Point::new(10.0, 10.0 + 1e-6);
+        // At the blocker corner (5, 5): y on line = 5.0 + 5e-7 ≈ 5.0
+        // This is right at the vertex — should be treated as a graze, not blocked.
+        let vis = is_visible(c, d, 2, &buildings, &rtree);
+        // We don't assert a specific result here because this is at the floating-point
+        // boundary. We just verify it doesn't panic or produce inconsistent results.
+        let _ = vis; // accepted either way
+    }
+
+    // ------------------------------------------------------------------
+    // Buildings with many vertices (complex polygon from real data)
+    // ------------------------------------------------------------------
+
+    /// Building with 8 vertices (like the complex polygon in Figure 1's
+    /// LOS.svg). Verify coverage computation doesn't break on high-vertex
+    /// polygons.
+    #[test]
+    fn complex_polygon_coverage() {
+        // Recreate the Figure 1 building shape (simplified from LOS.svg):
+        // A polygon with notches on left and right sides.
+        let complex = Polygon::new(0, vec![
+            Point::new(4.0, 0.0),    // bottom-left
+            Point::new(12.0, 0.0),   // bottom-right
+            Point::new(12.0, 3.0),   // right side up
+            Point::new(10.0, 4.5),   // right notch in
+            Point::new(12.0, 6.0),   // right notch out
+            Point::new(12.0, 8.0),   // top-right
+            Point::new(4.0, 8.0),    // top-left
+            Point::new(4.0, 5.5),    // left side down
+            Point::new(5.5, 4.5),    // left notch in
+            Point::new(5.5, 3.5),    // left notch
+            Point::new(4.0, 2.5),    // left notch out
+        ]);
+        assert!(complex.signed_area() > 0.0, "Complex polygon should be CCW");
+        assert!(complex.vertices.len() == 11, "Should have 11 vertices");
+
+        let buildings = vec![complex.clone()];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna on bottom edge
+        let antenna = Point::new(8.0, 0.0);
+        let cov = compute_coverage(antenna, &complex, &buildings, &rtree);
+        assert!(cov > 0.0, "Complex polygon should have non-zero coverage from bottom antenna");
+        assert!(cov < 1.0, "Single antenna can't see entire complex polygon");
+
+        // Antenna on top edge
+        let antenna_top = Point::new(8.0, 8.0);
+        let cov_top = compute_coverage(antenna_top, &complex, &buildings, &rtree);
+        assert!(cov_top > 0.0, "Coverage from top should be non-zero");
+
+        // Union of both
+        let cov_union = compute_coverage_from_set(
+            &[antenna, antenna_top], &complex, &buildings, &rtree
+        );
+        assert!(
+            cov_union >= cov.max(cov_top) - EPS,
+            "Union coverage should >= max single: union={cov_union}, max={}",
+            cov.max(cov_top)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Definition 5: antenna placement constraint
+    // ------------------------------------------------------------------
+
+    /// Verify that the perimeter() method handles the complex polygon
+    /// correctly (sum of all edge lengths).
+    #[test]
+    fn complex_polygon_perimeter() {
+        let tri = Polygon::new(0, vec![
+            Point::new(0.0, 0.0),
+            Point::new(3.0, 0.0),
+            Point::new(0.0, 4.0),
+        ]);
+        // 3-4-5 right triangle: perimeter = 3 + 4 + 5 = 12
+        assert!((tri.perimeter() - 12.0).abs() < 1e-6);
+
+        // Pentagon
+        let pent = Polygon::new(0, vec![
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(3.0, 1.0),
+            Point::new(1.0, 3.0),
+            Point::new(-1.0, 1.0),
+        ]);
+        assert!(pent.perimeter() > 0.0, "Pentagon should have positive perimeter");
+    }
+
+    // ------------------------------------------------------------------
+    // IEEE 754 precision: competition requires double precision
+    // ------------------------------------------------------------------
+
+    /// Points at coordinates with many decimal places should still produce
+    /// correct visibility results (spec requires IEEE 754 doubles).
+    #[test]
+    fn ieee754_precision_visibility() {
+        // Buildings at precise fractional coordinates
+        let bld = Polygon::new(0, vec![
+            Point::new(1.23456789012345, 2.34567890123456),
+            Point::new(5.67890123456789, 2.34567890123456),
+            Point::new(5.67890123456789, 6.78901234567890),
+            Point::new(1.23456789012345, 6.78901234567890),
+        ]);
+        let obs = Polygon::new(1, vec![
+            Point::new(8.0, 4.0),
+            Point::new(10.0, 4.0),
+            Point::new(10.0, 6.0),
+            Point::new(8.0, 6.0),
+        ]);
+        let buildings = vec![bld, obs];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna on observer building, looking at the precise-coordinate building
+        let antenna = Point::new(8.0, 5.0);
+        let target  = Point::new(5.67890123456789, 4.56789012345678);
+        let vis = is_visible(antenna, target, 0, &buildings, &rtree);
+        assert!(vis, "Direct line of sight to right edge should be visible");
+
+        // Target on the far side (through interior) should be blocked
+        let target_far = Point::new(1.23456789012345, 4.56789012345678);
+        let vis_far = is_visible(antenna, target_far, 0, &buildings, &rtree);
+        assert!(!vis_far, "Line through building interior should be blocked even with precise coordinates");
     }
 }

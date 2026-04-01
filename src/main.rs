@@ -36,7 +36,7 @@ use crate::optimizer::{
     simulated_annealing_timed, simulated_annealing_timed_seeded,
     perturb_solution, extract_subset,
     iterated_greedy, memetic_search, corridor_refinement, extend_solution,
-    Candidate, compute_serviced_buildings,
+    Candidate, compute_serviced_buildings, verification_rescue,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -483,6 +483,7 @@ fn solve_tiled(
             moves_by_type: [0; 4], accepted_by_type: [0; 4],
             elapsed_secs: 0.0, levy_scale: 0.0,
             tiles: Some(viz_tiles),
+            last_move: None, newly_serviced: 0, time_budget: 0.0,
         });
     }
 
@@ -2653,14 +2654,16 @@ fn main() {
             let flat_idx = tau_idx * k_count + ki;
             let tau = tau_values[tau_idx];
             let k = k_values[ki];
-            let solution = sub_solutions[flat_idx].as_ref().unwrap();
+            let solution = sub_solutions[flat_idx].as_ref().unwrap().clone();
 
             let greedy_score = sub_greedy_scores[flat_idx];
 
-            // Verification pass — skip for large datasets or tight deadlines
-            let skip_verification = global_deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() < 30)
-                .unwrap_or(false)
+            // Verification + rescue pass
+            // Skip for large datasets or tight deadlines
+            let remaining_secs = global_deadline
+                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs())
+                .unwrap_or(999);
+            let skip_verification = remaining_secs < 15
                 || (use_time_budget && n >= 5000);
 
             let (verified_score, verified_ids);
@@ -2668,18 +2671,22 @@ fn main() {
                 verified_ids = solution.serviced_buildings.clone();
                 verified_score = solution.service_score;
             } else {
-                timer.start(format!("Verify τ={tau} k={k}"));
-                let mut v_ids: Vec<usize> = Vec::new();
-                for (bid, building) in buildings.iter().enumerate() {
-                    let cov = compute_coverage_from_set(
-                        &solution.antennas, building, &buildings, &rtree,
-                    );
-                    if cov >= tau {
-                        v_ids.push(bid);
-                    }
+                timer.start(format!("Verify+rescue τ={tau} k={k}"));
+                // Run verification rescue: exact verify + targeted antenna
+                // adjustment for borderline buildings
+                let rescue_deadline = global_deadline.unwrap_or_else(||
+                    Instant::now() + std::time::Duration::from_secs(remaining_secs.min(30))
+                );
+                let rescued = verification_rescue(
+                    solution.clone(), tau, &buildings, &candidates, &rtree,
+                    rescue_deadline,
+                );
+                verified_ids = rescued.serviced_buildings.clone();
+                verified_score = rescued.service_score;
+                // Update solution if rescue improved it
+                if rescued.service_score >= solution.service_score {
+                    sub_solutions[flat_idx] = Some(rescued);
                 }
-                verified_score = v_ids.len();
-                verified_ids = v_ids;
             }
 
             phase_scores.push((

@@ -3,75 +3,129 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>GIS Cup 2026 — Live SA Dashboard</title>
+<title>GIS Cup 2026 — Live Solver</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; overflow: hidden; }
-  body { background: #0f0f1a; color: #ccc; font-family: 'Menlo', 'Consolas', monospace; font-size: 12px;
-         padding: 4px; display: flex; flex-direction: column; }
-  h1 { font-size: 13px; color: #8af; text-align: center; margin-bottom: 4px; flex-shrink: 0; }
-  #grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; gap: 4px;
-          flex: 1; min-height: 0; }
-  /* Left column: map fills full height */
-  #map-panel { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px;
-               display: flex; flex-direction: column; min-height: 0; }
-  /* Right column: stacked charts */
-  #right-col { display: flex; flex-direction: column; gap: 4px; min-height: 0; }
-  .panel { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px;
+  body { background: #0a0a16; color: #ccc; font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
+         font-size: 11px; display: flex; flex-direction: column; }
+
+  /* ─── Header bar ─── */
+  #header { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px;
+            background: linear-gradient(90deg, #0d0d1f, #141430); border-bottom: 1px solid #252550;
+            flex-shrink: 0; }
+  #header h1 { font-size: 13px; color: #7af; font-weight: 600; letter-spacing: 0.5px; }
+  #header-right { display: flex; align-items: center; gap: 16px; }
+  .header-stat { color: #8899bb; font-size: 11px; }
+  .header-stat b { color: #aaccff; }
+  #conn { font-size: 9px; padding: 2px 8px; border-radius: 10px; }
+  .conn-open { background: #0d2b0d; color: #4a4; border: 1px solid #1a4a1a; }
+  .conn-closed { background: #2b0d0d; color: #a44; border: 1px solid #4a1a1a; animation: pulse-red 1.5s infinite; }
+  @keyframes pulse-red { 50% { opacity: 0.5; } }
+
+  /* ─── Main grid ─── */
+  #grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 4px; flex: 1; min-height: 0; padding: 4px; }
+
+  /* ─── Panels ─── */
+  .panel { background: #111122; border: 1px solid #1e1e40; border-radius: 6px;
            display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-  .panel-title { font-size: 10px; color: #6a8; margin-bottom: 2px; text-transform: uppercase; letter-spacing: 1px; flex-shrink: 0; }
-  canvas { display: block; width: 100%; flex: 1; min-height: 0; border-radius: 3px; }
-  #status { background: #161628; border: 1px solid #2a2a4a; border-radius: 4px; padding: 4px 12px;
-            margin-top: 4px; text-align: center; font-size: 12px; color: #adf; flex-shrink: 0; }
-  #status .label { color: #668; }
-  #conn { position: fixed; top: 4px; right: 8px; font-size: 10px; padding: 2px 6px; border-radius: 3px; z-index: 10; }
-  .conn-open { background: #1a3a1a; color: #5a5; }
-  .conn-closed { background: #3a1a1a; color: #a55; }
-  .bar-row { display: flex; align-items: center; margin: 2px 0; }
-  .bar-label { width: 60px; color: #889; font-size: 10px; }
-  .bar-track { flex: 1; height: 14px; background: #1a1a2e; border-radius: 3px; overflow: hidden; position: relative; }
-  .bar-fill { height: 100%; border-radius: 3px; transition: width 0.15s; }
-  .bar-text { position: absolute; right: 4px; top: 0px; font-size: 10px; color: #ccc; }
-  .bar-count { width: 55px; text-align: right; color: #668; font-size: 10px; padding-left: 4px; }
-  /* Right panels get weighted flex: convergence biggest, others smaller */
-  #chart-panel { flex: 3; }
+  .panel-head { display: flex; justify-content: space-between; align-items: center;
+                padding: 5px 8px; border-bottom: 1px solid #1a1a38; flex-shrink: 0; }
+  .panel-title { font-size: 10px; color: #5a8; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 600; }
+  .panel-badge { font-size: 10px; color: #68a; }
+  canvas { display: block; width: 100%; flex: 1; min-height: 0; }
+
+  /* ─── Map panel: full left column ─── */
+  #map-panel { grid-row: 1 / -1; }
+
+  /* ─── Right column ─── */
+  #right-col { display: flex; flex-direction: column; gap: 4px; min-height: 0; }
+  #chart-panel { flex: 4; }
   #stats-panel { flex: 2; }
   #heatmap-panel { flex: 2; }
+
+  /* ─── Move stat bars ─── */
+  .bar-row { display: flex; align-items: center; margin: 1px 0; padding: 0 8px; }
+  .bar-label { width: 65px; color: #778; font-size: 10px; }
+  .bar-track { flex: 1; height: 16px; background: #0d0d1e; border-radius: 4px; overflow: hidden; position: relative; }
+  .bar-fill { height: 100%; border-radius: 4px; transition: width 0.2s ease; }
+  .bar-text { position: absolute; right: 5px; top: 1px; font-size: 10px; color: #ddd; text-shadow: 0 0 4px #000; }
+  .bar-count { width: 55px; text-align: right; color: #556; font-size: 10px; padding-left: 4px; }
+
+  /* ─── Progress ring ─── */
+  #progress-container { position: relative; width: 48px; height: 48px; flex-shrink: 0; }
+  #progress-ring { transform: rotate(-90deg); }
+  #progress-text { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+                   font-size: 11px; font-weight: bold; color: #5aba80; }
+
+  /* ─── Bottom status ─── */
+  #status { background: linear-gradient(90deg, #0d0d1f, #111128, #0d0d1f);
+            border-top: 1px solid #252550; padding: 5px 12px; text-align: center;
+            font-size: 11px; color: #8aadee; flex-shrink: 0; }
+  #status .label { color: #556688; }
+  #status .val { color: #aaccff; font-weight: 600; }
+  #status .sep { color: #333355; margin: 0 6px; }
 </style>
 </head>
 <body>
-<h1>GIS Cup 2026 — Live SA Dashboard</h1>
+
+<div id="header">
+  <h1>GIS Cup 2026 — Live Solver</h1>
+  <div id="header-right">
+    <div id="score-display" class="header-stat"></div>
+    <div id="speed-display" class="header-stat"></div>
+    <svg id="progress-container" viewBox="0 0 48 48">
+      <circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a3a" stroke-width="3"/>
+      <circle id="progress-ring" cx="24" cy="24" r="20" fill="none" stroke="#5aba80" stroke-width="3"
+              stroke-dasharray="125.66" stroke-dashoffset="125.66" stroke-linecap="round"
+              style="transform:rotate(-90deg);transform-origin:center;transition:stroke-dashoffset 0.3s"/>
+    </svg>
+    <div id="conn" class="conn-closed">disconnected</div>
+  </div>
+</div>
+
 <div id="grid">
-  <div id="map-panel">
-    <div class="panel-title">Antenna Map</div>
+  <div class="panel" id="map-panel">
+    <div class="panel-head">
+      <span class="panel-title">Antenna Map</span>
+      <span class="panel-badge" id="map-badge"></span>
+    </div>
     <canvas id="map"></canvas>
   </div>
   <div id="right-col">
     <div class="panel" id="chart-panel">
-      <div class="panel-title">Convergence</div>
+      <div class="panel-head">
+        <span class="panel-title">Convergence</span>
+        <span class="panel-badge" id="chart-badge"></span>
+      </div>
       <canvas id="chart"></canvas>
     </div>
     <div class="panel" id="stats-panel">
-      <div class="panel-title">Move Acceptance</div>
-      <div id="move-stats" style="flex-shrink:0">
-        <div class="bar-row"><span class="bar-label">Slide</span><div class="bar-track"><div class="bar-fill" id="bar-slide" style="width:0;background:#4a9"></div><span class="bar-text" id="pct-slide">-</span></div><span class="bar-count" id="cnt-slide"></span></div>
-        <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:#49a"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
-        <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:#94a"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
-        <div class="bar-row"><span class="bar-label">Swap</span><div class="bar-track"><div class="bar-fill" id="bar-swap" style="width:0;background:#a94"></div><span class="bar-text" id="pct-swap">-</span></div><span class="bar-count" id="cnt-swap"></span></div>
-        <div class="bar-row" style="margin-top:4px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:#48f"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
-        <div id="levy-info" style="margin-top:6px;font-size:10px;color:#889"></div>
+      <div class="panel-head">
+        <span class="panel-title">Move Acceptance</span>
+        <span class="panel-badge" id="stats-badge"></span>
       </div>
-      <div class="panel-title" style="margin-top:6px">Coverage Distribution</div>
+      <div id="move-stats" style="flex-shrink:0;padding:2px 0">
+        <div class="bar-row"><span class="bar-label">Slide</span><div class="bar-track"><div class="bar-fill" id="bar-slide" style="width:0;background:linear-gradient(90deg,#2a8a5a,#4aba7a)"></div><span class="bar-text" id="pct-slide">-</span></div><span class="bar-count" id="cnt-slide"></span></div>
+        <div class="bar-row"><span class="bar-label">Targeted</span><div class="bar-track"><div class="bar-fill" id="bar-targeted" style="width:0;background:linear-gradient(90deg,#2a5a8a,#4a8aba)"></div><span class="bar-text" id="pct-targeted">-</span></div><span class="bar-count" id="cnt-targeted"></span></div>
+        <div class="bar-row"><span class="bar-label">Global</span><div class="bar-track"><div class="bar-fill" id="bar-global" style="width:0;background:linear-gradient(90deg,#7a2a8a,#aa5aba)"></div><span class="bar-text" id="pct-global">-</span></div><span class="bar-count" id="cnt-global"></span></div>
+        <div class="bar-row"><span class="bar-label">Swap</span><div class="bar-track"><div class="bar-fill" id="bar-swap" style="width:0;background:linear-gradient(90deg,#8a6a2a,#baa04a)"></div><span class="bar-text" id="pct-swap">-</span></div><span class="bar-count" id="cnt-swap"></span></div>
+        <div class="bar-row" style="margin-top:3px"><span class="bar-label" style="color:#adf">Overall</span><div class="bar-track"><div class="bar-fill" id="bar-overall" style="width:0;background:linear-gradient(90deg,#2a4a9a,#5a7aee)"></div><span class="bar-text" id="pct-overall">-</span></div><span class="bar-count" id="cnt-overall"></span></div>
+      </div>
+      <div class="panel-head" style="margin-top:2px"><span class="panel-title">Coverage Distribution</span></div>
       <canvas id="covdist"></canvas>
     </div>
     <div class="panel" id="heatmap-panel">
-      <div class="panel-title">Per-Building Coverage Heatmap</div>
+      <div class="panel-head">
+        <span class="panel-title">Building Coverage</span>
+        <span class="panel-badge" id="hm-badge"></span>
+      </div>
       <canvas id="heatmap"></canvas>
     </div>
   </div>
 </div>
-<div id="status">Waiting for solver data...</div>
-<div id="conn" class="conn-closed">disconnected</div>
+
+<div id="status">Waiting for solver data…</div>
 
 <script>
 "use strict";
@@ -80,7 +134,7 @@
 const BUILDINGS = /*BUILDINGS_JSON*/;
 const TX_BASE = /*TRANSFORM_JSON*/;
 
-// ─── Dynamic world→canvas coordinate transform ──────────────────────────────
+// ─── Coordinate transform ────────────────────────────────────────────────────
 let mapScale = 1;
 function wx(x) { return (TX_BASE.pad + (x - TX_BASE.min_x) * TX_BASE.scale) * mapScale; }
 function wy(y) { return (TX_BASE.pad + TX_BASE.draw_h - (y - TX_BASE.min_y) * TX_BASE.scale) * mapScale; }
@@ -88,180 +142,235 @@ function wy(y) { return (TX_BASE.pad + TX_BASE.draw_h - (y - TX_BASE.min_y) * TX
 let BLDG_PTS = [];
 function rebuildBldgPts() {
   BLDG_PTS = BUILDINGS.map(b => ({
-    id: b.id,
-    pts: b.pts.map(p => [wx(p[0]), wy(p[1])])
+    id: b.id, pts: b.pts.map(p => [wx(p[0]), wy(p[1])])
   }));
 }
 
 // ─── State ───────────────────────────────────────────────────────────────────
 let latest = null;
 const history = [];
-const events = [];         // {idx, label, color} — markers on convergence chart
-const MAX_HISTORY = 5000;
-let tiles = null;          // tile layout from solver (set once)
-let selectedTile = -1;     // -1 = show all, >= 0 = zoom to tile
+const events = [];
+const MAX_HISTORY = 6000;
+let tiles = null;
+let selectedTile = -1;
 let prevTauK = "";
 let prevPhase = "";
 let prevRestartNum = -1;
 let prevBest = 0;
+let prevCoverage = null;
+let frameCount = 0;
+
+// Particles for visual effects
+const particles = [];
+const trails = [];     // antenna movement trails
+const flashes = [];    // building flash effects
+const MAX_PARTICLES = 200;
+const MAX_TRAILS = 50;
+
+// Speed tracking
+let iterHistory = [];  // {time, iter} for speed calculation
+let iterSpeed = 0;
 
 // ─── SSE connection ──────────────────────────────────────────────────────────
 const connEl = document.getElementById("conn");
-let evtSource = null;
 
 function connect() {
-  evtSource = new EventSource("/events");
+  const evtSource = new EventSource("/events");
   evtSource.onopen = () => { connEl.textContent = "connected"; connEl.className = "conn-open"; };
-  evtSource.onerror = () => { connEl.textContent = "disconnected"; connEl.className = "conn-closed"; };
+  evtSource.onerror = () => { connEl.textContent = "reconnecting…"; connEl.className = "conn-closed"; };
   evtSource.onmessage = (e) => {
     const d = JSON.parse(e.data);
     latest = d;
 
-    // Capture tile layout (sent once)
-    if (d.tiles && d.tiles.length > 0 && !tiles) {
-      tiles = d.tiles;
+    if (d.tiles && d.tiles.length > 0 && !tiles) tiles = d.tiles;
+
+    // Speed tracking
+    const now = performance.now();
+    iterHistory.push({ time: now, iter: d.iter });
+    while (iterHistory.length > 1 && now - iterHistory[0].time > 3000) iterHistory.shift();
+    if (iterHistory.length >= 2) {
+      const dt = (iterHistory[iterHistory.length-1].time - iterHistory[0].time) / 1000;
+      const di = iterHistory[iterHistory.length-1].iter - iterHistory[0].iter;
+      iterSpeed = dt > 0 ? di / dt : 0;
     }
 
-    // Detect sub-problem change → full reset
+    // Detect sub-problem change
     const key = d.tau + "," + d.k;
     if (key !== prevTauK) {
-      history.length = 0;
-      events.length = 0;
-      prevPhase = "";
-      prevRestartNum = -1;
-      prevBest = 0;
-      prevTauK = key;
+      history.length = 0; events.length = 0; trails.length = 0; particles.length = 0; flashes.length = 0;
+      prevPhase = ""; prevRestartNum = -1; prevBest = 0; prevCoverage = null;
+      prevTauK = key; iterHistory = [];
+    }
+
+    // Detect newly serviced buildings (flash effect)
+    if (prevCoverage && d.coverage) {
+      for (let i = 0; i < d.coverage.length; i++) {
+        const wasServiced = prevCoverage[i] >= d.tau;
+        const isServiced = d.coverage[i] >= d.tau;
+        if (isServiced && !wasServiced) {
+          spawnBuildingFlash(i);
+          spawnParticleBurst(i, 6);
+        }
+      }
+    }
+    prevCoverage = d.coverage ? [...d.coverage] : null;
+
+    // Detect antenna movement (trail effect)
+    if (d.move_from && d.move_to) {
+      trails.push({
+        fx: d.move_from[0], fy: d.move_from[1],
+        tx: d.move_to[0], ty: d.move_to[1],
+        age: 0, maxAge: 60, type: d.move_type || 0
+      });
+      if (trails.length > MAX_TRAILS) trails.shift();
     }
 
     const idx = history.length;
-    history.push({
-      iter: d.iter,
-      score: d.score,
-      best: d.best,
-      temp: d.temp,
-      elapsed: d.elapsed,
-    });
+    history.push({ iter: d.iter, score: d.score, best: d.best, temp: d.temp, elapsed: d.elapsed });
 
-    // ─── Detect interesting events for convergence markers ───────────
-    // Phase change
+    // Event markers
     if (d.phase !== prevPhase) {
-      const label = d.phase === "sa_restart" ? `restart #${d.restart_num || 0}`
-                  : d.phase === "sa_timed" ? "SA start"
-                  : d.phase === "sa" ? "SA start"
-                  : d.phase;
+      const label = d.phase === "sa_restart" ? `restart #${d.restart_num||0}` : d.phase === "sa_timed" ? "SA timed" : d.phase.toUpperCase();
       events.push({ idx, label, color: "#f8a" });
       prevPhase = d.phase;
     }
-    // SA restart number change (within sa_restart/sa_timed phases)
     if (d.restart_num !== undefined && d.restart_num !== prevRestartNum && prevRestartNum >= 0) {
       events.push({ idx, label: `restart #${d.restart_num}`, color: "#f8a" });
     }
     if (d.restart_num !== undefined) prevRestartNum = d.restart_num;
-
-    // New best score
     if (d.best > prevBest && prevBest > 0) {
-      events.push({ idx, label: `+${d.best - prevBest}`, color: "#5aba80" });
+      events.push({ idx, label: `▲${d.best - prevBest}`, color: "#5aba80" });
     }
     prevBest = d.best;
-
-    // Temperature reset (indicates restart — temp jumps back up)
     if (history.length > 2) {
       const prev = history[history.length - 2];
-      if (d.temp > prev.temp * 5 && prev.temp > 0.001) {
-        events.push({ idx, label: "T reset", color: "#fa5" });
-      }
+      if (d.temp > prev.temp * 5 && prev.temp > 0.001) events.push({ idx, label: "T↑", color: "#fa5" });
     }
-
     if (history.length > MAX_HISTORY) {
-      // Shift history and adjust event indices
       history.shift();
       for (const ev of events) ev.idx--;
-      // Remove events that scrolled off
       while (events.length > 0 && events[0].idx < 0) events.shift();
     }
   };
 }
 connect();
 
-// ─── Canvas contexts ─────────────────────────────────────────────────────────
-const mapCv = document.getElementById("map");
-const mapCtx = mapCv.getContext("2d");
-const chartCv = document.getElementById("chart");
-const chartCtx = chartCv.getContext("2d");
-const covCv = document.getElementById("covdist");
-const covCtx = covCv.getContext("2d");
-const hmCv = document.getElementById("heatmap");
-const hmCtx = hmCv.getContext("2d");
+// ─── Particle system ─────────────────────────────────────────────────────────
+function spawnBuildingFlash(buildingIdx) {
+  flashes.push({ id: buildingIdx, age: 0, maxAge: 40 });
+}
 
-// ─── Resize canvases to fill their panels ────────────────────────────────────
+function spawnParticleBurst(buildingIdx, count) {
+  if (buildingIdx >= BLDG_PTS.length) return;
+  const b = BLDG_PTS[buildingIdx];
+  if (!b || !b.pts || b.pts.length === 0) return;
+  // Center of building
+  let cx = 0, cy = 0;
+  for (const p of b.pts) { cx += p[0]; cy += p[1]; }
+  cx /= b.pts.length; cy /= b.pts.length;
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 0.5 + Math.random() * 2;
+    particles.push({
+      x: cx, y: cy, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+      age: 0, maxAge: 30 + Math.random() * 30, size: 1.5 + Math.random() * 2,
+      color: Math.random() > 0.5 ? "#5aba80" : "#8aeeba"
+    });
+    if (particles.length > MAX_PARTICLES) particles.shift();
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.02; // gravity
+    p.vx *= 0.98; // drag
+    p.age++;
+    if (p.age > p.maxAge) particles.splice(i, 1);
+  }
+  for (let i = flashes.length - 1; i >= 0; i--) {
+    flashes[i].age++;
+    if (flashes[i].age > flashes[i].maxAge) flashes.splice(i, 1);
+  }
+  for (const t of trails) t.age++;
+}
+
+// ─── Canvases ────────────────────────────────────────────────────────────────
+const mapCv = document.getElementById("map"), mapCtx = mapCv.getContext("2d");
+const chartCv = document.getElementById("chart"), chartCtx = chartCv.getContext("2d");
+const covCv = document.getElementById("covdist"), covCtx = covCv.getContext("2d");
+const hmCv = document.getElementById("heatmap"), hmCtx = hmCv.getContext("2d");
+
 const REF_SIZE = TX_BASE.pad * 2 + TX_BASE.draw_h;
 function resizeCanvases() {
   [mapCv, chartCv, covCv, hmCv].forEach(cv => {
-    const rect = cv.getBoundingClientRect();
-    cv.width = Math.round(rect.width);
-    cv.height = Math.round(rect.height);
+    const r = cv.getBoundingClientRect();
+    cv.width = Math.round(r.width * devicePixelRatio);
+    cv.height = Math.round(r.height * devicePixelRatio);
+    cv.getContext("2d").scale(devicePixelRatio, devicePixelRatio);
   });
-  const mapDim = Math.min(mapCv.width, mapCv.height);
+  const mapDim = Math.min(mapCv.width / devicePixelRatio, mapCv.height / devicePixelRatio);
   mapScale = mapDim / REF_SIZE;
   rebuildBldgPts();
 }
 resizeCanvases();
 window.addEventListener("resize", resizeCanvases);
 
-// ─── Map click handler: select/deselect tiles ────────────────────────────────
+// Map click for tile selection
 mapCv.addEventListener("click", (e) => {
   if (!tiles || tiles.length === 0) return;
   const rect = mapCv.getBoundingClientRect();
-  const cx = e.clientX - rect.left;
-  const cy = e.clientY - rect.top;
-
-  if (selectedTile >= 0) {
-    // Click again to deselect (zoom out)
-    selectedTile = -1;
-    rebuildBldgPts();
-    return;
-  }
-
-  // Find which tile was clicked
+  const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+  if (selectedTile >= 0) { selectedTile = -1; rebuildBldgPts(); return; }
   for (const t of tiles) {
-    const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]); // note: wy flips Y
+    const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]);
     const x1 = wx(t.bounds[2]), y1 = wy(t.bounds[1]);
-    const left = Math.min(x0, x1), right = Math.max(x0, x1);
-    const top = Math.min(y0, y1), bottom = Math.max(y0, y1);
-    if (cx >= left && cx <= right && cy >= top && cy <= bottom) {
-      selectedTile = t.id;
-      return;
-    }
+    const l = Math.min(x0,x1), r = Math.max(x0,x1), tp = Math.min(y0,y1), bt = Math.max(y0,y1);
+    if (cx >= l && cx <= r && cy >= tp && cy <= bt) { selectedTile = t.id; return; }
   }
 });
 
-// ─── Tile color palette ──────────────────────────────────────────────────────
-const TILE_COLORS = [
-  "rgba(100,150,255,0.08)", "rgba(255,150,100,0.08)", "rgba(100,255,150,0.08)",
-  "rgba(255,100,255,0.08)", "rgba(255,255,100,0.08)", "rgba(100,255,255,0.08)",
-];
-
 // ─── Colors ──────────────────────────────────────────────────────────────────
-function covColor(cov, tau) {
-  if (cov >= tau) return "rgba(45, 160, 90, 0.85)";
-  if (cov >= tau - 0.2 && cov > 0) return "rgba(200, 160, 40, 0.80)";
-  return "rgba(74, 111, 165, 0.70)";
+function covColor(c, tau) {
+  if (c >= tau) { const f = Math.min(1, (c - tau) / (1 - tau + 0.01)); return `rgba(${30+f*20|0},${130+f*70|0},${60+f*30|0},0.85)`; }
+  if (c >= tau * 0.6 && c > 0) { const f = (c - tau*0.6) / (tau*0.4 + 0.01); return `rgba(${160+f*40|0},${120+f*40|0},${30},0.75)`; }
+  return `rgba(${50+c*60|0},${70+c*80|0},${140},0.6)`;
 }
-function covStroke(cov, tau) {
-  if (cov >= tau) return "#5aba80";
-  if (cov >= tau - 0.2 && cov > 0) return "#c8a030";
-  return "#7ba3d4";
+function covStroke(c, tau) {
+  if (c >= tau) return "#5aba80";
+  if (c >= tau * 0.6 && c > 0) return "#c8a030";
+  return "#5577aa";
 }
+const TRAIL_COLORS = ["#4aba7a", "#4a8aba", "#aa5aba", "#baa04a"];
 
-// ─── Draw: Antenna Map ───────────────────────────────────────────────────────
+// ─── Draw: Map ───────────────────────────────────────────────────────────────
 function drawMap(d) {
-  const W = mapCv.width, H = mapCv.height;
-  mapCtx.fillStyle = "#1a1a2e";
+  const W = mapCv.width / devicePixelRatio, H = mapCv.height / devicePixelRatio;
+  mapCtx.fillStyle = "#0e0e1e";
   mapCtx.fillRect(0, 0, W, H);
 
-  const tau = d.tau;
-  const cov = d.coverage || [];
+  const tau = d.tau, cov = d.coverage || [];
 
+  // Building flashes (behind buildings)
+  for (const f of flashes) {
+    if (f.id >= BLDG_PTS.length) continue;
+    const b = BLDG_PTS[f.id];
+    const alpha = 1 - f.age / f.maxAge;
+    const expand = f.age * 0.3;
+    mapCtx.save();
+    mapCtx.shadowColor = `rgba(90, 240, 130, ${alpha * 0.8})`;
+    mapCtx.shadowBlur = 10 + expand * 2;
+    mapCtx.beginPath();
+    mapCtx.moveTo(b.pts[0][0], b.pts[0][1]);
+    for (let i = 1; i < b.pts.length; i++) mapCtx.lineTo(b.pts[i][0], b.pts[i][1]);
+    mapCtx.closePath();
+    mapCtx.fillStyle = `rgba(90, 240, 130, ${alpha * 0.4})`;
+    mapCtx.fill();
+    mapCtx.restore();
+  }
+
+  // Buildings
   for (const b of BLDG_PTS) {
     const pts = b.pts;
     if (pts.length < 2) continue;
@@ -272,345 +381,318 @@ function drawMap(d) {
     const c = cov[b.id] || 0;
     mapCtx.fillStyle = covColor(c, tau);
     mapCtx.strokeStyle = covStroke(c, tau);
-    mapCtx.lineWidth = 1;
+    mapCtx.lineWidth = 0.8;
     mapCtx.fill();
     mapCtx.stroke();
   }
 
+  // Movement trails
+  for (const t of trails) {
+    if (t.age > t.maxAge) continue;
+    const alpha = (1 - t.age / t.maxAge) * 0.6;
+    const col = TRAIL_COLORS[t.type % TRAIL_COLORS.length];
+    mapCtx.strokeStyle = col.replace(")", `,${alpha})`).replace("rgb", "rgba");
+    mapCtx.lineWidth = 1.5;
+    mapCtx.setLineDash([4, 3]);
+    mapCtx.beginPath();
+    mapCtx.moveTo(wx(t.fx), wy(t.fy));
+    mapCtx.lineTo(wx(t.tx), wy(t.ty));
+    mapCtx.stroke();
+    mapCtx.setLineDash([]);
+    // Arrowhead
+    const dx = wx(t.tx) - wx(t.fx), dy = wy(t.ty) - wy(t.fy);
+    const len = Math.sqrt(dx*dx + dy*dy);
+    if (len > 5) {
+      const ax = dx/len, ay = dy/len;
+      const tx = wx(t.tx), ty = wy(t.ty);
+      mapCtx.fillStyle = col.replace(")", `,${alpha})`).replace("rgb", "rgba");
+      mapCtx.beginPath();
+      mapCtx.moveTo(tx, ty);
+      mapCtx.lineTo(tx - ax*6 - ay*3, ty - ay*6 + ax*3);
+      mapCtx.lineTo(tx - ax*6 + ay*3, ty - ay*6 - ax*3);
+      mapCtx.fill();
+    }
+  }
+
+  // Antennas with glow
   if (d.antennas) {
     for (const [ax, ay] of d.antennas) {
       const cx = wx(ax), cy = wy(ay);
+      // Outer glow
+      const grad = mapCtx.createRadialGradient(cx, cy, 0, cx, cy, 12 * mapScale);
+      grad.addColorStop(0, "rgba(255, 80, 80, 0.3)");
+      grad.addColorStop(1, "rgba(255, 80, 80, 0)");
+      mapCtx.fillStyle = grad;
+      mapCtx.fillRect(cx - 12*mapScale, cy - 12*mapScale, 24*mapScale, 24*mapScale);
+      // Dot
       mapCtx.beginPath();
-      mapCtx.arc(cx, cy, 8 * mapScale, 0, 2 * Math.PI);
-      mapCtx.fillStyle = "rgba(255, 68, 68, 0.2)";
+      mapCtx.arc(cx, cy, 3 * mapScale, 0, 2 * Math.PI);
+      mapCtx.fillStyle = "#ff5555";
       mapCtx.fill();
-      mapCtx.beginPath();
-      mapCtx.arc(cx, cy, 3.5 * mapScale, 0, 2 * Math.PI);
-      mapCtx.fillStyle = "#ff4444";
-      mapCtx.strokeStyle = "#fff";
-      mapCtx.lineWidth = 0.8;
-      mapCtx.fill();
+      mapCtx.strokeStyle = "rgba(255,255,255,0.6)";
+      mapCtx.lineWidth = 0.7;
       mapCtx.stroke();
     }
   }
 
-  // ─── Tile grid overlay ────────────────────────────────────────────────
+  // Particles
+  for (const p of particles) {
+    const alpha = 1 - p.age / p.maxAge;
+    mapCtx.beginPath();
+    mapCtx.arc(p.x, p.y, p.size * alpha, 0, 2 * Math.PI);
+    mapCtx.fillStyle = p.color.replace(")", `,${alpha})`).replace("#", "");
+    // Convert hex to rgba for alpha
+    const hex = p.color;
+    const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), bl = parseInt(hex.slice(5,7),16);
+    mapCtx.fillStyle = `rgba(${r},${g},${bl},${alpha})`;
+    mapCtx.fill();
+  }
+
+  // Tile overlay
   if (tiles && tiles.length > 0) {
+    const TILE_COLORS = [
+      "rgba(80,120,255,0.06)","rgba(255,120,80,0.06)","rgba(80,255,120,0.06)",
+      "rgba(255,80,255,0.06)","rgba(255,255,80,0.06)","rgba(80,255,255,0.06)",
+    ];
     for (const t of tiles) {
       const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]);
       const x1 = wx(t.bounds[2]), y1 = wy(t.bounds[1]);
-      const left = Math.min(x0, x1), top = Math.min(y0, y1);
-      const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
-
-      // Tile fill (alternating colors)
+      const left = Math.min(x0,x1), top = Math.min(y0,y1);
+      const w = Math.abs(x1-x0), h = Math.abs(y1-y0);
       mapCtx.fillStyle = TILE_COLORS[t.id % TILE_COLORS.length];
       mapCtx.fillRect(left, top, w, h);
-
-      // Tile border
-      const isSelected = (t.id === selectedTile);
-      mapCtx.strokeStyle = isSelected ? "#ff0" : "rgba(255,255,255,0.15)";
-      mapCtx.lineWidth = isSelected ? 2 : 0.5;
+      const isSel = t.id === selectedTile;
+      mapCtx.strokeStyle = isSel ? "#ff0" : "rgba(255,255,255,0.1)";
+      mapCtx.lineWidth = isSel ? 2 : 0.4;
       mapCtx.strokeRect(left, top, w, h);
-
-      // Tile label (only if tiles are large enough to read)
-      if (w > 30 && h > 20) {
-        mapCtx.fillStyle = isSelected ? "#ff0" : "rgba(255,255,255,0.3)";
-        mapCtx.font = "9px monospace";
-        mapCtx.textAlign = "left";
-        mapCtx.fillText(`T${t.id}`, left + 2, top + 10);
-        if (isSelected) {
-          mapCtx.fillText(`${t.n} bld, k=${t.k}, score=${t.score}`, left + 2, top + 20);
-        }
-      }
     }
   }
 
-  // ─── Overlay text ────────────────────────────────────────────────────
-  mapCtx.fillStyle = "rgba(15, 15, 26, 0.7)";
-  const overlayW = tiles ? 320 : 240;
-  mapCtx.fillRect(4, 4, overlayW, tiles ? 34 : 20);
-  mapCtx.fillStyle = "#adf";
-  mapCtx.font = "12px monospace";
+  // Overlay
+  mapCtx.fillStyle = "rgba(10,10,22,0.75)";
+  mapCtx.fillRect(4, 4, 220, 22);
+  mapCtx.fillStyle = "#8aadee";
+  mapCtx.font = "bold 12px monospace";
   mapCtx.textAlign = "left";
   const nAnt = d.antennas ? d.antennas.length : 0;
-  mapCtx.fillText(`Antennas: ${nAnt}/${d.k}  Score: ${d.score}/${d.n}`, 8, 18);
-  if (tiles) {
-    const tileInfo = selectedTile >= 0
-      ? `Tile ${selectedTile} selected (click to deselect)`
-      : `${tiles.length} tiles (click to select)`;
-    mapCtx.fillStyle = "#8af";
-    mapCtx.fillText(tileInfo, 8, 32);
-  }
+  mapCtx.fillText(`${nAnt}/${d.k} antennas  ·  ${d.score}/${d.n} serviced`, 8, 19);
+
+  document.getElementById("map-badge").textContent = `τ=${d.tau} k=${d.k}`;
 }
 
-// ─── Draw: Convergence Chart with Event Markers ──────────────────────────────
+// ─── Draw: Convergence Chart ─────────────────────────────────────────────────
 function drawChart(hist) {
-  const W = chartCv.width, H = chartCv.height;
-  const pad = { l: 45, r: 50, t: 10, b: 25 };
-  const pw = W - pad.l - pad.r;
-  const ph = H - pad.t - pad.b;
+  const W = chartCv.width / devicePixelRatio, H = chartCv.height / devicePixelRatio;
+  const pad = { l: 42, r: 48, t: 8, b: 20 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
 
-  chartCtx.fillStyle = "#1a1a2e";
+  chartCtx.fillStyle = "#0e0e1e";
   chartCtx.fillRect(0, 0, W, H);
-
-  if (hist.length < 2) {
-    chartCtx.fillStyle = "#668";
-    chartCtx.font = "13px monospace";
-    chartCtx.fillText("Waiting for data...", W/2 - 70, H/2);
-    return;
-  }
+  if (hist.length < 2) { chartCtx.fillStyle="#445"; chartCtx.font="12px monospace"; chartCtx.fillText("Waiting…", W/2-30, H/2); return; }
 
   const n = latest ? latest.n : 1;
   const maxScore = n;
   const maxTemp = Math.max(hist[0].temp, 0.01);
 
-  // Grid lines
-  chartCtx.strokeStyle = "#222240";
-  chartCtx.lineWidth = 0.5;
+  // Grid
+  chartCtx.strokeStyle = "#181838"; chartCtx.lineWidth = 0.5;
   for (let i = 0; i <= 4; i++) {
-    const y = pad.t + ph * (1 - i / 4);
-    chartCtx.beginPath(); chartCtx.moveTo(pad.l, y); chartCtx.lineTo(pad.l + pw, y); chartCtx.stroke();
+    const y = pad.t + ph * (1 - i/4);
+    chartCtx.beginPath(); chartCtx.moveTo(pad.l, y); chartCtx.lineTo(pad.l+pw, y); chartCtx.stroke();
   }
 
-  // ─── Event markers (vertical lines + labels) ────────────────────────
+  // Event markers
   chartCtx.font = "9px monospace";
   for (const ev of events) {
     if (ev.idx < 0 || ev.idx >= hist.length) continue;
-    const x = pad.l + (ev.idx / (hist.length - 1)) * pw;
-    chartCtx.strokeStyle = ev.color;
-    chartCtx.globalAlpha = 0.5;
-    chartCtx.lineWidth = 1;
-    chartCtx.setLineDash([3, 3]);
-    chartCtx.beginPath();
-    chartCtx.moveTo(x, pad.t);
-    chartCtx.lineTo(x, pad.t + ph);
-    chartCtx.stroke();
-    chartCtx.setLineDash([]);
-    chartCtx.globalAlpha = 0.8;
-    chartCtx.fillStyle = ev.color;
-    chartCtx.textAlign = "left";
-    // Stagger labels to avoid overlap
-    const labelY = pad.t + 10 + (events.indexOf(ev) % 3) * 10;
-    chartCtx.fillText(ev.label, x + 2, labelY);
+    const x = pad.l + (ev.idx / (hist.length-1)) * pw;
+    chartCtx.strokeStyle = ev.color; chartCtx.globalAlpha = 0.4; chartCtx.lineWidth = 1;
+    chartCtx.setLineDash([3,3]);
+    chartCtx.beginPath(); chartCtx.moveTo(x, pad.t); chartCtx.lineTo(x, pad.t+ph); chartCtx.stroke();
+    chartCtx.setLineDash([]); chartCtx.globalAlpha = 0.85;
+    chartCtx.fillStyle = ev.color; chartCtx.textAlign = "left";
+    chartCtx.fillText(ev.label, x+2, pad.t + 10 + (events.indexOf(ev)%3)*10);
     chartCtx.globalAlpha = 1;
   }
 
+  // Best score area fill
+  chartCtx.beginPath();
+  chartCtx.moveTo(pad.l, pad.t + ph);
+  for (let i = 0; i < hist.length; i++) {
+    const x = pad.l + (i/(hist.length-1))*pw;
+    const y = pad.t + ph * (1 - hist[i].best / maxScore);
+    chartCtx.lineTo(x, y);
+  }
+  chartCtx.lineTo(pad.l + pw, pad.t + ph);
+  chartCtx.closePath();
+  const areaGrad = chartCtx.createLinearGradient(0, pad.t, 0, pad.t + ph);
+  areaGrad.addColorStop(0, "rgba(90, 186, 128, 0.25)");
+  areaGrad.addColorStop(1, "rgba(90, 186, 128, 0.02)");
+  chartCtx.fillStyle = areaGrad;
+  chartCtx.fill();
+
   // Score lines
-  function plotLine(key, color) {
-    chartCtx.beginPath();
-    chartCtx.strokeStyle = color;
-    chartCtx.lineWidth = 1.5;
+  function plotLine(key, color, width) {
+    chartCtx.beginPath(); chartCtx.strokeStyle = color; chartCtx.lineWidth = width;
     for (let i = 0; i < hist.length; i++) {
-      const x = pad.l + (i / (hist.length - 1)) * pw;
+      const x = pad.l + (i/(hist.length-1))*pw;
       const y = pad.t + ph * (1 - hist[i][key] / maxScore);
-      if (i === 0) chartCtx.moveTo(x, y); else chartCtx.lineTo(x, y);
+      if (i===0) chartCtx.moveTo(x,y); else chartCtx.lineTo(x,y);
     }
     chartCtx.stroke();
   }
-  plotLine("score", "rgba(100, 160, 255, 0.6)");
-  plotLine("best", "#5aba80");
+  plotLine("score", "rgba(100,160,255,0.5)", 1);
+  plotLine("best", "#5aba80", 2);
 
-  // Temperature line (right axis, log scale)
-  chartCtx.beginPath();
-  chartCtx.strokeStyle = "rgba(255, 100, 80, 0.5)";
-  chartCtx.lineWidth = 1;
-  const logMax = Math.log10(maxTemp + 1e-9);
-  const logMin = Math.log10(0.001);
+  // Temperature
+  chartCtx.beginPath(); chartCtx.strokeStyle = "rgba(255,100,80,0.4)"; chartCtx.lineWidth = 1;
+  const logMax = Math.log10(maxTemp+1e-9), logMin = Math.log10(0.001);
   for (let i = 0; i < hist.length; i++) {
-    const x = pad.l + (i / (hist.length - 1)) * pw;
+    const x = pad.l + (i/(hist.length-1))*pw;
     const logT = Math.log10(Math.max(hist[i].temp, 1e-9));
-    const frac = (logT - logMin) / (logMax - logMin);
+    const frac = (logT-logMin)/(logMax-logMin);
     const y = pad.t + ph * (1 - Math.max(0, Math.min(1, frac)));
-    if (i === 0) chartCtx.moveTo(x, y); else chartCtx.lineTo(x, y);
+    if (i===0) chartCtx.moveTo(x,y); else chartCtx.lineTo(x,y);
   }
   chartCtx.stroke();
 
-  // Axis labels
-  chartCtx.fillStyle = "#668";
-  chartCtx.font = "10px monospace";
-  chartCtx.textAlign = "right";
-  for (let i = 0; i <= 4; i++) {
-    const y = pad.t + ph * (1 - i / 4) + 3;
-    chartCtx.fillText(Math.round(maxScore * i / 4).toString(), pad.l - 4, y);
-  }
+  // Axes
+  chartCtx.fillStyle = "#556"; chartCtx.font = "9px monospace"; chartCtx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) chartCtx.fillText(Math.round(maxScore*i/4), pad.l-3, pad.t + ph*(1-i/4)+3);
   chartCtx.textAlign = "left";
-  chartCtx.fillStyle = "rgba(255,100,80,0.6)";
-  chartCtx.fillText("T=" + maxTemp.toFixed(1), pad.l + pw + 4, pad.t + 10);
-  chartCtx.fillText("T=0.001", pad.l + pw + 4, pad.t + ph);
+  chartCtx.fillStyle = "rgba(255,100,80,0.5)";
+  chartCtx.fillText("T="+maxTemp.toFixed(1), pad.l+pw+3, pad.t+10);
 
   // Legend
-  chartCtx.textAlign = "left";
-  chartCtx.fillStyle = "#5aba80";
-  chartCtx.fillText("\u2501 best", pad.l + 4, pad.t + 12);
-  chartCtx.fillStyle = "rgba(100,160,255,0.8)";
-  chartCtx.fillText("\u2501 current", pad.l + 60, pad.t + 12);
-  chartCtx.fillStyle = "rgba(255,100,80,0.6)";
-  chartCtx.fillText("\u2501 temp", pad.l + 130, pad.t + 12);
+  chartCtx.textAlign = "left"; chartCtx.font = "9px monospace";
+  chartCtx.fillStyle="#5aba80"; chartCtx.fillText("━ best", pad.l+4, pad.t+10);
+  chartCtx.fillStyle="rgba(100,160,255,0.8)"; chartCtx.fillText("━ current", pad.l+55, pad.t+10);
 
-  // X-axis
-  chartCtx.fillStyle = "#668";
-  chartCtx.textAlign = "center";
-  const lastH = hist[hist.length - 1];
-  const firstH = hist[0];
-  chartCtx.fillText(`${lastH.elapsed.toFixed(0)}s / iter ${fmtK(lastH.iter)}`, pad.l + pw / 2, H - 4);
+  document.getElementById("chart-badge").textContent = `${hist.length} samples`;
 }
 
-function fmtK(n) {
-  if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(1) + "K";
-  return n.toString();
-}
-
-// ─── Draw: Move Stats Bars ───────────────────────────────────────────────────
+// ─── Draw: Move Stats ────────────────────────────────────────────────────────
 function drawMoveStats(d) {
-  const bars = ["bar-slide", "bar-targeted", "bar-global", "bar-swap"];
-  const pcts = ["pct-slide", "pct-targeted", "pct-global", "pct-swap"];
-  const cnts = ["cnt-slide", "cnt-targeted", "cnt-global", "cnt-swap"];
-
+  const bars=["bar-slide","bar-targeted","bar-global","bar-swap"];
+  const pcts=["pct-slide","pct-targeted","pct-global","pct-swap"];
+  const cnts=["cnt-slide","cnt-targeted","cnt-global","cnt-swap"];
   for (let i = 0; i < 4; i++) {
-    const total = d.moves_by_type[i];
-    const acc = d.accepted_by_type[i];
-    const rate = total > 0 ? acc / total : 0;
-    document.getElementById(bars[i]).style.width = (rate * 100) + "%";
-    document.getElementById(pcts[i]).textContent = total > 0 ? (rate * 100).toFixed(1) + "%" : "-";
+    const total = d.moves_by_type[i], acc = d.accepted_by_type[i];
+    const rate = total > 0 ? acc/total : 0;
+    document.getElementById(bars[i]).style.width = (rate*100)+"%";
+    document.getElementById(pcts[i]).textContent = total > 0 ? (rate*100).toFixed(1)+"%" : "-";
     document.getElementById(cnts[i]).textContent = fmtK(total);
   }
-
-  const rate = d.moves_total > 0 ? d.moves_accepted / d.moves_total : 0;
-  document.getElementById("bar-overall").style.width = (rate * 100) + "%";
-  document.getElementById("pct-overall").textContent = d.moves_total > 0 ? (rate * 100).toFixed(1) + "%" : "-";
+  const rate = d.moves_total > 0 ? d.moves_accepted/d.moves_total : 0;
+  document.getElementById("bar-overall").style.width = (rate*100)+"%";
+  document.getElementById("pct-overall").textContent = d.moves_total > 0 ? (rate*100).toFixed(1)+"%" : "-";
   document.getElementById("cnt-overall").textContent = fmtK(d.moves_total);
-
-  const levyEl = document.getElementById("levy-info");
-  if (d.levy_scale > 0) {
-    levyEl.textContent = `L\u00E9vy scale: ${d.levy_scale.toFixed(0)} (${(d.levy_scale > 0 ? "~63% within " + d.levy_scale.toFixed(0) + " units" : "uniform")})`;
-  } else {
-    levyEl.textContent = "Move dist: uniform random";
-  }
+  document.getElementById("stats-badge").textContent = d.levy_scale > 0 ? `Lévy σ=${d.levy_scale.toFixed(0)}` : "";
 }
 
 // ─── Draw: Coverage Distribution ─────────────────────────────────────────────
 function drawCovDist(d) {
-  const W = covCv.width, H = covCv.height;
-  const pad = { l: 30, r: 10, t: 5, b: 16 };
-  const pw = W - pad.l - pad.r;
-  const ph = H - pad.t - pad.b;
+  const W = covCv.width/devicePixelRatio, H = covCv.height/devicePixelRatio;
+  const pad={l:28,r:8,t:4,b:14}; const pw=W-pad.l-pad.r, ph=H-pad.t-pad.b;
+  covCtx.fillStyle="#0e0e1e"; covCtx.fillRect(0,0,W,H);
+  const cov = d.coverage||[]; if (!cov.length) return;
 
-  covCtx.fillStyle = "#1a1a2e";
-  covCtx.fillRect(0, 0, W, H);
-
-  const cov = d.coverage || [];
-  if (cov.length === 0) return;
-
-  const nBins = 20;
-  const bins = new Array(nBins).fill(0);
-  for (const c of cov) {
-    const idx = Math.min(nBins - 1, Math.floor(c * nBins));
-    bins[idx]++;
-  }
+  const nBins = 20, bins = new Array(nBins).fill(0);
+  for (const c of cov) bins[Math.min(nBins-1, Math.floor(c*nBins))]++;
   const maxBin = Math.max(...bins, 1);
-
   const barW = pw / nBins;
+
   for (let i = 0; i < nBins; i++) {
-    const x = pad.l + i * barW;
-    const h = (bins[i] / maxBin) * ph;
-    const midCov = (i + 0.5) / nBins;
+    const x = pad.l + i*barW, h = (bins[i]/maxBin)*ph;
+    const midCov = (i+0.5)/nBins;
     covCtx.fillStyle = covColor(midCov, d.tau);
-    covCtx.fillRect(x, pad.t + ph - h, barW - 1, h);
+    covCtx.fillRect(x, pad.t+ph-h, barW-1, h);
   }
-
+  // τ line
   const tauX = pad.l + d.tau * pw;
-  covCtx.strokeStyle = "#f44";
-  covCtx.lineWidth = 1.5;
-  covCtx.setLineDash([4, 3]);
-  covCtx.beginPath();
-  covCtx.moveTo(tauX, pad.t);
-  covCtx.lineTo(tauX, pad.t + ph);
-  covCtx.stroke();
+  covCtx.strokeStyle = "#f44"; covCtx.lineWidth = 1.5; covCtx.setLineDash([4,3]);
+  covCtx.beginPath(); covCtx.moveTo(tauX, pad.t); covCtx.lineTo(tauX, pad.t+ph); covCtx.stroke();
   covCtx.setLineDash([]);
-
-  covCtx.fillStyle = "#f66";
-  covCtx.font = "10px monospace";
-  covCtx.textAlign = "center";
-  covCtx.fillText("\u03C4=" + d.tau.toFixed(1), tauX, pad.t + ph + 12);
+  covCtx.fillStyle="#f66"; covCtx.font="9px monospace"; covCtx.textAlign="center";
+  covCtx.fillText("τ="+d.tau.toFixed(1), tauX, pad.t+ph+11);
 }
 
 // ─── Draw: Heatmap ───────────────────────────────────────────────────────────
 function drawHeatmap(d) {
-  const W = hmCv.width, H = hmCv.height;
-  const pad = { l: 10, r: 10, t: 5, b: 16 };
-  const pw = W - pad.l - pad.r;
-  const ph = H - pad.t - pad.b;
+  const W = hmCv.width/devicePixelRatio, H = hmCv.height/devicePixelRatio;
+  const pad={l:8,r:8,t:4,b:14}; const pw=W-pad.l-pad.r, ph=H-pad.t-pad.b;
+  hmCtx.fillStyle="#0e0e1e"; hmCtx.fillRect(0,0,W,H);
+  const cov = d.coverage||[]; if (!cov.length) return;
 
-  hmCtx.fillStyle = "#1a1a2e";
-  hmCtx.fillRect(0, 0, W, H);
-
-  const cov = d.coverage || [];
-  if (cov.length === 0) return;
-
-  const sorted = cov.map((c, i) => [c, i]).sort((a, b) => b[0] - a[0]);
-  const n = sorted.length;
-  const cellW = Math.max(1, pw / n);
+  const sorted = cov.map((c,i)=>[c,i]).sort((a,b)=>b[0]-a[0]);
+  const n = sorted.length, cellW = Math.max(0.5, pw/n);
 
   for (let i = 0; i < n; i++) {
-    const x = pad.l + i * cellW;
-    const c = sorted[i][0];
-    let r, g, b;
-    if (c >= d.tau) {
-      r = 30; g = 140 + c * 60; b = 60;
-    } else if (c >= d.tau - 0.2 && c > 0) {
-      r = 200; g = 160; b = 40;
-    } else {
-      const f = Math.max(0, c) * 2;
-      r = 40 + f * 60; g = 60 + f * 80; b = 120 + f * 40;
-    }
+    const x = pad.l + i*cellW, c = sorted[i][0];
+    let r,g,b;
+    if (c >= d.tau) { const f = Math.min(1,(c-d.tau)/(1-d.tau+0.01)); r=25+f*15; g=120+f*80; b=55+f*20; }
+    else if (c > 0.01) { const f = c/d.tau; r=50+f*150; g=50+f*110; b=30+f*10; }
+    else { r=30; g=30; b=50; }
     hmCtx.fillStyle = `rgb(${r|0},${g|0},${b|0})`;
-    const barH = Math.max(1, c * ph);
-    hmCtx.fillRect(x, pad.t + ph - barH, Math.max(1, cellW - 0.5), barH);
+    hmCtx.fillRect(x, pad.t + ph*(1-c), Math.max(0.5, cellW-0.3), ph*c);
   }
-
-  const tauY = pad.t + ph * (1 - d.tau);
-  hmCtx.strokeStyle = "rgba(255,68,68,0.7)";
-  hmCtx.lineWidth = 1;
-  hmCtx.setLineDash([4, 3]);
-  hmCtx.beginPath();
-  hmCtx.moveTo(pad.l, tauY);
-  hmCtx.lineTo(pad.l + pw, tauY);
-  hmCtx.stroke();
+  // τ line
+  const tauY = pad.t + ph*(1-d.tau);
+  hmCtx.strokeStyle="rgba(255,80,80,0.6)"; hmCtx.lineWidth=1; hmCtx.setLineDash([3,3]);
+  hmCtx.beginPath(); hmCtx.moveTo(pad.l,tauY); hmCtx.lineTo(pad.l+pw,tauY); hmCtx.stroke();
   hmCtx.setLineDash([]);
+  hmCtx.fillStyle="#f66"; hmCtx.font="9px monospace"; hmCtx.textAlign="right";
+  hmCtx.fillText("τ", pad.l-2, tauY+3);
 
-  hmCtx.fillStyle = "#f66";
-  hmCtx.font = "10px monospace";
-  hmCtx.textAlign = "right";
-  hmCtx.fillText("\u03C4", pad.l - 2, tauY + 3);
-
-  hmCtx.fillStyle = "#668";
-  hmCtx.textAlign = "center";
-  hmCtx.fillText(`${n} buildings sorted by coverage`, pad.l + pw / 2, H - 2);
+  // Count
+  const serviced = cov.filter(c => c >= d.tau).length;
+  document.getElementById("hm-badge").textContent = `${serviced}/${n} serviced`;
 }
 
-// ─── Status bar ──────────────────────────────────────────────────────────────
+// ─── Header + Status ─────────────────────────────────────────────────────────
+function updateHeader(d) {
+  const pct = d.n > 0 ? (d.best/d.n*100).toFixed(1) : "0";
+  document.getElementById("score-display").innerHTML = `<b>${d.best}</b>/<b>${d.n}</b> (${pct}%)`;
+  document.getElementById("speed-display").textContent = iterSpeed > 0 ? `${fmtK(Math.round(iterSpeed))}/s` : "";
+
+  // Progress ring
+  const frac = d.n > 0 ? d.best / d.n : 0;
+  const circumference = 2 * Math.PI * 20; // r=20
+  document.getElementById("progress-ring").style.strokeDashoffset = circumference * (1 - frac);
+  const ringColor = frac > 0.9 ? "#5aba80" : frac > 0.5 ? "#baa04a" : "#5a7aee";
+  document.getElementById("progress-ring").style.stroke = ringColor;
+}
+
 function updateStatus(d) {
-  const pct = d.n > 0 ? (d.score / d.n * 100).toFixed(1) : "0.0";
-  const phase = d.phase === "sa_restart" ? `SA restart #${d.restart_num || 0}` : d.phase.toUpperCase();
-  document.getElementById("status").innerHTML =
-    `<span class="label">Phase:</span> ${phase} &nbsp;|&nbsp; ` +
-    `<span class="label">\u03C4=</span>${d.tau} <span class="label">k=</span>${d.k} &nbsp;|&nbsp; ` +
-    `<span class="label">Iter:</span> ${fmtK(d.iter)} &nbsp;|&nbsp; ` +
-    `<span class="label">Score:</span> ${d.score}/${d.n} (${pct}%) &nbsp;|&nbsp; ` +
-    `<span class="label">Best:</span> ${d.best} &nbsp;|&nbsp; ` +
-    `<span class="label">T=</span>${d.temp.toFixed(4)} &nbsp;|&nbsp; ` +
-    `<span class="label">Elapsed:</span> ${d.elapsed.toFixed(1)}s`;
+  const phase = d.phase === "sa_restart" ? `SA restart #${d.restart_num||0}` : d.phase.replace("_"," ").toUpperCase();
+  const el = document.getElementById("status");
+  el.innerHTML =
+    `<span class="label">Phase</span> <span class="val">${phase}</span><span class="sep">│</span>` +
+    `<span class="label">τ=</span><span class="val">${d.tau}</span> <span class="label">k=</span><span class="val">${d.k}</span><span class="sep">│</span>` +
+    `<span class="label">Iter</span> <span class="val">${fmtK(d.iter)}</span><span class="sep">│</span>` +
+    `<span class="label">Score</span> <span class="val">${d.score}/${d.n}</span><span class="sep">│</span>` +
+    `<span class="label">Best</span> <span class="val">${d.best}</span><span class="sep">│</span>` +
+    `<span class="label">T=</span><span class="val">${d.temp.toFixed(4)}</span><span class="sep">│</span>` +
+    `<span class="label">Time</span> <span class="val">${d.elapsed.toFixed(1)}s</span>`;
+}
+
+function fmtK(n) {
+  if (n >= 1e6) return (n/1e6).toFixed(1)+"M";
+  if (n >= 1e3) return (n/1e3).toFixed(1)+"K";
+  return n.toString();
 }
 
 // ─── Render loop ─────────────────────────────────────────────────────────────
 function renderLoop() {
+  frameCount++;
+  updateParticles();
   if (latest) {
     drawMap(latest);
     drawChart(history);
     drawMoveStats(latest);
     drawCovDist(latest);
     drawHeatmap(latest);
+    updateHeader(latest);
     updateStatus(latest);
   }
   requestAnimationFrame(renderLoop);

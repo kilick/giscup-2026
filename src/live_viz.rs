@@ -63,6 +63,12 @@ pub struct VizSnapshot {
     pub levy_scale: f64,
     /// Tile layout (sent once when tiling is active).
     pub tiles: Option<Vec<VizTile>>,
+    /// Last accepted move: (from_x, from_y, to_x, to_y, move_type_idx)
+    pub last_move: Option<([f64; 2], [f64; 2], u8)>,
+    /// Number of buildings newly serviced since last snapshot
+    pub newly_serviced: u32,
+    /// Time budget in seconds (0 = not set)
+    pub time_budget: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +136,18 @@ impl VizSnapshot {
             write!(s, "{:.3}", c).unwrap();
         }
         s.push_str("]");
+
+        // Last move info
+        if let Some((from, to, mtype)) = &self.last_move {
+            write!(s, ",\"move_from\":[{:.4},{:.4}],\"move_to\":[{:.4},{:.4}],\"move_type\":{}",
+                from[0], from[1], to[0], to[1], mtype).unwrap();
+        }
+        if self.newly_serviced > 0 {
+            write!(s, ",\"newly_serviced\":{}", self.newly_serviced).unwrap();
+        }
+        if self.time_budget > 0.0 {
+            write!(s, ",\"time_budget\":{:.1}", self.time_budget).unwrap();
+        }
 
         // Tiles (optional, sent when tiling is active)
         if let Some(ref tiles) = self.tiles {

@@ -171,7 +171,7 @@ fn binary_search_transition(
 pub fn is_visible(
     antenna: Point,
     target: Point,
-    target_building_id: usize,
+    _target_building_id: usize,
     buildings: &[Polygon],
     rtree: &RTree<PolygonEnvelope>,
 ) -> bool {
@@ -196,34 +196,52 @@ pub fn is_visible(
         }
     }
 
-    // Phase 2: midpoint interior check.
+    // Phase 2: multi-point interior check against ALL nearby buildings.
     //
-    // The edge-crossing check misses the case where BOTH endpoints of the
-    // sight line lie on the boundary of the same CONVEX building:
-    //   - the entry crossing is at t ≈ 0 (excluded by the strict t > EPS test)
-    //   - the exit crossing is at t ≈ 1 (excluded by t < 1 - EPS)
-    //   - the interior of the segment still passes through the building body.
+    // Phase 1 misses cases where the sight line enters/exits a building
+    // through vertices or endpoints (t ≈ 0 or t ≈ 1 excluded by the strict
+    // interior test). This happens when:
+    //   (a) Both endpoints lie on the same building (self-occlusion through
+    //       a convex building — the original Phase 2 case).
+    //   (b) The sight line passes through the antenna's own building to reach
+    //       an adjacent building sharing an edge (cross-building occlusion).
+    //   (c) The sight line passes through a building by entering and exiting
+    //       through vertices (vertex-to-vertex pass-through).
     //
-    // Fix: check if the midpoint of the sight line is strictly inside the
-    // target building.
+    // Fix: sample the sight line at t = 1/4, 1/2, 3/4 and check each sample
+    // against ALL buildings in the AABB query. If any sample is strictly
+    // inside any building, the sight line is blocked.
     //
-    // Guard: skip this check when the segment lies along one of the building's
-    // edges (collinear with it).  In that case the entire segment is on the
-    // boundary — no interior crossing — and `contains` is unreliable for
-    // boundary points.
+    // Guards:
+    //   1. Skip a building when both endpoints lie on the same edge (collinear
+    //      sight line — segment is on the boundary, `contains` is unreliable).
+    //   2. Skip a (building, sample) pair when the sample point is on the
+    //      building boundary (vertex or edge). `contains` returns unreliable
+    //      results for boundary points — but if the line only touches the
+    //      boundary, Phase 1 already handled it correctly.
     let dist = antenna.dist(target);
-    if dist > EPS && target_building_id < buildings.len() {
-        let target_bld = &buildings[target_building_id];
-        let on_edge = target_bld.edges().any(|e| {
-            // Both points lie on this edge SEGMENT (not just the infinite line)?
-            let closest_ant = e.closest_point(antenna);
-            let closest_tgt = e.closest_point(target);
-            antenna.dist(closest_ant) < 1e-6 && target.dist(closest_tgt) < 1e-6
-        });
-        if !on_edge {
-            let mid = antenna.lerp(target, 0.5);
-            if target_bld.contains(mid) {
-                return false;
+    if dist > EPS {
+        let samples = [
+            antenna.lerp(target, 0.25),
+            antenna.lerp(target, 0.5),
+            antenna.lerp(target, 0.75),
+        ];
+        for envelope in rtree.locate_in_envelope_intersecting(&query_aabb) {
+            let bld = &buildings[envelope.polygon_id];
+            // Guard 1: both endpoints on same edge → collinear, skip building
+            let on_same_edge = bld.edges().any(|e| {
+                antenna.dist(e.closest_point(antenna)) < 1e-6
+                    && target.dist(e.closest_point(target)) < 1e-6
+            });
+            if on_same_edge { continue; }
+            for &pt in &samples {
+                // Guard 2: sample point on building boundary → skip
+                let on_boundary = bld.edges().any(|e| {
+                    pt.dist(e.closest_point(pt)) < 1e-6
+                });
+                if !on_boundary && bld.contains(pt) {
+                    return false;
+                }
             }
         }
     }
