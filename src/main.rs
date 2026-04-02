@@ -1081,7 +1081,11 @@ fn solve_tiled(
 
             // Track per-tile scores for identifying imperfect tiles.
             // Initialize from the greedy/DP results.
+            // Skip tiles with 0 allocation — they have no antennas so score is 0.
             let mut tile_scores: Vec<usize> = (0..n_tiles).map(|ti| {
+                if tile_allocations[ti] == 0 {
+                    return 0;
+                }
                 let tile_ants: Vec<Point> = selected.iter()
                     .filter(|&&(_, t, _)| t == ti)
                     .map(|&(p, _, _)| p)
