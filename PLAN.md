@@ -67,6 +67,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Exact visibility via per-edge occlusion analysis (WIP — works for simple cases, blocker AABB bug pending)
 - [x] Parallel verification rescue — Rayon parallelism, 21x speedup (8.4s → 0.4s on 750 buildings)
 - [x] `is_visible_fast` for precompute — Phase 1 + lightweight Phase 2 (1.3x per call)
+- [x] Per-tile range limit — half-diagonal range for tiled precompute (10K: >120s→23s, 100K: timeout→77s)
 - [x] Hot-path profiling binary (`bin/profile_hotpaths`) — call-level latency analysis
 
 ## Current Performance (April 1, 2026)

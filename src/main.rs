@@ -628,6 +628,19 @@ fn solve_tiled(
             }).unwrap_or(false);
 
             let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+                // Per-tile range limit: half the tile's building diagonal
+                let tile_range = {
+                    let mut mn_x = f64::MAX; let mut mn_y = f64::MAX;
+                    let mut mx_x = f64::MIN; let mut mx_y = f64::MIN;
+                    for b in &prep.local_buildings {
+                        for v in &b.vertices {
+                            mn_x = mn_x.min(v.x); mn_y = mn_y.min(v.y);
+                            mx_x = mx_x.max(v.x); mx_y = mx_y.max(v.y);
+                        }
+                    }
+                    let diag = ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt();
+                    Some(diag / 2.0)
+                };
                 let sampled_for_table: Vec<SampledBuilding> = prep.local_buildings
                     .iter()
                     .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
@@ -650,20 +663,20 @@ fn solve_tiled(
                             gpu_fail += 1;
                             Some(Arc::new(VisibilityTable::build(
                                 &prep.candidates, &prep.local_buildings, &sampled_for_table,
-                                &prep.local_rtree, None, precompute_spu,
+                                &prep.local_rtree, tile_range, precompute_spu,
                             )))
                         }
                     }
                 } else {
                     Some(Arc::new(VisibilityTable::build(
                         &prep.candidates, &prep.local_buildings, &sampled_for_table,
-                        &prep.local_rtree, None, precompute_spu,
+                        &prep.local_rtree, tile_range, precompute_spu,
                     )))
                 };
                 #[cfg(not(feature = "cuda"))]
                 let vis_result = Some(Arc::new(VisibilityTable::build(
                     &prep.candidates, &prep.local_buildings, &sampled_for_table,
-                    &prep.local_rtree, None, precompute_spu,
+                    &prep.local_rtree, tile_range, precompute_spu,
                 )));
                 vis_result
             } else {
@@ -699,13 +712,26 @@ fn solve_tiled(
             }).unwrap_or(false);
 
             let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+                // Per-tile range limit: half the tile's building diagonal
+                let tile_range = {
+                    let mut mn_x = f64::MAX; let mut mn_y = f64::MAX;
+                    let mut mx_x = f64::MIN; let mut mx_y = f64::MIN;
+                    for b in &prep.local_buildings {
+                        for v in &b.vertices {
+                            mn_x = mn_x.min(v.x); mn_y = mn_y.min(v.y);
+                            mx_x = mx_x.max(v.x); mx_y = mx_y.max(v.y);
+                        }
+                    }
+                    let diag = ((mx_x - mn_x).powi(2) + (mx_y - mn_y).powi(2)).sqrt();
+                    Some(diag / 2.0)
+                };
                 let sampled_for_table: Vec<SampledBuilding> = prep.local_buildings
                     .iter()
                     .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
                     .collect();
                 Some(Arc::new(VisibilityTable::build(
                     &prep.candidates, &prep.local_buildings, &sampled_for_table,
-                    &prep.local_rtree, None, precompute_spu,
+                    &prep.local_rtree, tile_range, precompute_spu,
                 )))
             } else {
                 None
