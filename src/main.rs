@@ -1463,15 +1463,21 @@ fn solve_tiled(
                                 }
                                 if local_candidates.is_empty() { return None; }
 
-                                // Build mini vis_table
-                                let local_sampled: Vec<SampledBuilding> = local_buildings
-                                    .iter()
-                                    .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
-                                    .collect();
-                                let local_vis_table = VisibilityTable::build(
-                                    &local_candidates, &local_buildings, &local_sampled,
-                                    &local_rtree, None, precompute_spu,
-                                );
+                                // Build mini vis_table only for larger boundary regions
+                                // where the SA savings outweigh the build cost. For small
+                                // regions with short SA budgets, skip and use direct is_visible.
+                                let local_vis_table = if local_candidates.len() * local_buildings.len() > 5000 {
+                                    let local_sampled: Vec<SampledBuilding> = local_buildings
+                                        .iter()
+                                        .map(|b| SampledBuilding::from_polygon(b, precompute_spu))
+                                        .collect();
+                                    Some(VisibilityTable::build(
+                                        &local_candidates, &local_buildings, &local_sampled,
+                                        &local_rtree, None, precompute_spu,
+                                    ))
+                                } else {
+                                    None
+                                };
 
                                 // Current boundary antenna positions
                                 let boundary_ants: Vec<Point> = region.antenna_indices
@@ -1514,7 +1520,7 @@ fn solve_tiled(
                                     &local_rtree,
                                     sa_dl,
                                     5.0, // moderate temperature
-                                    Some(&local_vis_table),
+                                    local_vis_table.as_ref(),
                                     precompute_spu,
                                     None,
                                     0.1,
