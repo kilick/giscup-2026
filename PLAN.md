@@ -76,7 +76,7 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Per-tile range limit — half-diagonal range for tiled precompute (10K: >120s→23s, 100K: timeout→77s)
 - [x] Hot-path profiling binary (`bin/profile_hotpaths`) — call-level latency analysis
 
-## Current Performance (April 1, 2026)
+## Current Performance (April 2, 2026)
 
 ### Small datasets (monolithic solver, < 5K buildings)
 
@@ -97,6 +97,17 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 | 100K sparse | 14.4% | 55.5% | 5.2% | 19.3% | ~250s |
 
 Large dataset scores are physically limited by k/n ratio (200 antennas for 100K buildings = each antenna must cover ~500 buildings).
+
+### Competition simulation (1500 buildings, 8 clusters, rotated, 30 min/sub)
+
+| | k=50 | k=100 | k=200 |
+|---|---|---|---|
+| τ=0.3 | 54.5% | 84.3% | 100% |
+| τ=0.5 | 36.6% | 64.5% | 94.8% |
+| τ=0.7 | 19.8% | 36.4% | 68.9% |
+
+Verification: 8395/8396 verified (1 false positive on τ=0.3 k=100 borderline).
+Bugs found and fixed: antenna padding to exactly k, parallel SA worker contention.
 
 ### Solver architecture
 
