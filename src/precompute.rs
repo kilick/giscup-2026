@@ -12,7 +12,7 @@
 
 use crate::coverage::SampledBuilding;
 use crate::geometry::{Point, Polygon, PolygonEnvelope};
-use crate::visibility::is_visible;
+use crate::visibility::is_visible_fast;
 use log::info;
 use rayon::prelude::*;
 use rstar::RTree;
@@ -151,7 +151,7 @@ impl VisibilityTable {
                     let mut any_visible = false;
 
                     for (si, &(pt, _weight)) in sb.samples.iter().enumerate() {
-                        if is_visible(cand.position, pt, sb.id, buildings, rtree) {
+                        if is_visible_fast(cand.position, pt, sb.id, buildings, rtree) {
                             bits[si / 64] |= 1u64 << (si % 64);
                             any_visible = true;
                         }
