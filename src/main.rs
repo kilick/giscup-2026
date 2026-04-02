@@ -805,7 +805,10 @@ fn solve_tiled(
             // queue picks the k antennas with highest marginal gain across
             // all tiles. This concentrates antennas in high-ROI tiles rather
             // than spreading them thinly (which fails when k << n_tiles).
-            let k_per_tile = 20.min(k).max(3);
+            // Adaptive menu depth: scale with k/n_tiles ratio.
+            // For k=200 across 361 tiles (0.55 avg), a 20-deep menu is wasteful.
+            // Use 2*(k/n_tiles)+2, clamped to [3, 20].
+            let k_per_tile = (2 * k / n_tiles + 2).max(3).min(20).min(k);
 
             info!(
                 "  Tiled solve τ={tau} k={k}: {} tiles, k_per_tile={} (menu budget)",
