@@ -859,28 +859,103 @@ fn solve_tiled(
                     }
                 }).collect();
 
+            // Phase 1b: Cross-tile bonus estimation.
+            // For each tile's menu antennas, estimate how many buildings in
+            // adjacent tiles they could service. Uses a fast distance heuristic:
+            // count neighbor buildings within antenna's visibility range.
+            // This augments the DP scores to favor boundary-straddling antennas.
+            let cross_tile_bonus: Vec<Vec<usize>> = if n_tiles > 1 {
+                // Build adjacency: for each tile, list of adjacent tile indices
+                let tile_w = tiles[0].bounds.2 - tiles[0].bounds.0;
+                let tile_h = tiles[0].bounds.3 - tiles[0].bounds.1;
+                let edge_tol = tile_w.max(tile_h) * 0.01;
+                let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_tiles];
+                for i in 0..n_tiles {
+                    for j in (i+1)..n_tiles {
+                        let (ai0, ai1, ai2, ai3) = tiles[i].bounds;
+                        let (aj0, aj1, aj2, aj3) = tiles[j].bounds;
+                        let shares_x = (ai2 - aj0).abs() < edge_tol || (aj2 - ai0).abs() < edge_tol;
+                        let shares_y = (ai3 - aj1).abs() < edge_tol || (aj3 - ai1).abs() < edge_tol;
+                        let overlaps_y = ai1 < aj3 + edge_tol && aj1 < ai3 + edge_tol;
+                        let overlaps_x = ai0 < aj2 + edge_tol && aj0 < ai2 + edge_tol;
+                        if (shares_x && overlaps_y) || (shares_y && overlaps_x) {
+                            adjacency[i].push(j);
+                            adjacency[j].push(i);
+                        }
+                    }
+                }
+
+                let vis_range = tile_w.max(tile_h) * 0.5; // heuristic visibility range
+                let vr2 = vis_range * vis_range;
+
+                tile_menus.iter().enumerate().map(|(ti, menu)| {
+                    if menu.antennas.is_empty() || adjacency[ti].is_empty() {
+                        return vec![0; menu.antennas.len() + 1];
+                    }
+                    // Collect buildings from adjacent tiles near the boundary
+                    let tb = tiles[ti].bounds;
+                    let border_dist = tile_w.max(tile_h) * 0.2;
+                    let mut neighbor_blds: Vec<(f64, f64)> = Vec::new(); // centroids
+                    for &nti in &adjacency[ti] {
+                        for &bid in &tiles[nti].building_indices {
+                            let bld = &buildings[bid];
+                            let nv = bld.vertices.len() as f64;
+                            let cx = bld.vertices.iter().map(|v| v.x).sum::<f64>() / nv;
+                            let cy = bld.vertices.iter().map(|v| v.y).sum::<f64>() / nv;
+                            let near_edge = (cx - tb.0).abs() < border_dist
+                                         || (cx - tb.2).abs() < border_dist
+                                         || (cy - tb.1).abs() < border_dist
+                                         || (cy - tb.3).abs() < border_dist;
+                            if near_edge { neighbor_blds.push((cx, cy)); }
+                        }
+                    }
+                    if neighbor_blds.is_empty() {
+                        return vec![0; menu.antennas.len() + 1];
+                    }
+
+                    // Estimate cumulative bonus: count neighbor buildings within
+                    // visibility range of any antenna in the first n positions
+                    let mut bonus = Vec::with_capacity(menu.antennas.len() + 1);
+                    bonus.push(0);
+                    for n_ant in 1..=menu.antennas.len() {
+                        let count = neighbor_blds.iter().filter(|&&(cx, cy)| {
+                            menu.antennas[..n_ant].iter().any(|ant| {
+                                let dx = ant.x - cx;
+                                let dy = ant.y - cy;
+                                dx * dx + dy * dy < vr2
+                            })
+                        }).count();
+                        // Heavy discount (~10%) since distance doesn't guarantee coverage
+                        bonus.push(count / 10);
+                    }
+                    bonus
+                }).collect()
+            } else {
+                tile_menus.iter().map(|m| vec![0; m.antennas.len() + 1]).collect()
+            };
+
+            let total_cross_bonus: usize = cross_tile_bonus.iter()
+                .map(|b| b.last().copied().unwrap_or(0))
+                .sum();
+            if total_cross_bonus > 0 {
+                info!("  Cross-tile bonus estimate: ~{} extra buildings from boundary antennas", total_cross_bonus);
+            }
+
             // Phase 2: DP-based optimal allocation across tiles.
             //
-            // At high τ (e.g., 0.7), a single antenna often can't service any
-            // building (needs 70% perimeter visible). This means marginal gain
-            // of the first antenna is 0, but the 2nd-5th antennas have high
-            // cumulative gain. A naive per-antenna priority queue gets stuck
-            // picking 0-gain first antennas. Instead, we solve the allocation
-            // as a small knapsack DP:
-            //
-            //   dp[j] = max buildings serviced using exactly j antennas
-            //   For each tile, try allocating 0..menu_len antennas to it
-            //
-            // With ~36 tiles and k=200, this is O(T * K * menu_len) ≈ 144K ops.
+            // dp[j] = max buildings serviced using exactly j antennas
+            // For each tile, try allocating 0..menu_len antennas to it
+            // Scores include cross-tile bonus estimates.
 
-            // Build cumulative score arrays per tile
-            let tile_cum_scores: Vec<Vec<usize>> = tile_menus.iter().map(|menu| {
+            // Build cumulative score arrays per tile (own + cross-tile bonus)
+            let tile_cum_scores: Vec<Vec<usize>> = tile_menus.iter().enumerate().map(|(ti, menu)| {
                 let mut cum = Vec::with_capacity(menu.antennas.len() + 1);
-                cum.push(0); // 0 antennas → 0 buildings
+                cum.push(0);
                 let mut total = 0usize;
-                for &g in &menu.marginal_gains {
+                for (i, &g) in menu.marginal_gains.iter().enumerate() {
                     total += g;
-                    cum.push(total);
+                    let bonus = cross_tile_bonus[ti].get(i + 1).copied().unwrap_or(0);
+                    cum.push(total + bonus);
                 }
                 cum
             }).collect();

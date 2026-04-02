@@ -122,10 +122,10 @@ When the competition sample dataset drops: profile building count, density, poly
 complexity, shared edges. Tune spacing, GRASP budget, SA temperature, tile size, and
 candidate cap. May reveal bottlenecks our synthetic benchmarks don't capture.
 
-### 5. Tiled solver boundary improvements (medium value for large datasets)
-Improve inter-tile antenna sharing: allow antennas placed on tile boundaries to count
-toward both tiles. Better DP allocation with cross-tile coverage estimation. Matters
-most if competition dataset is large (10K+ buildings).
+### ~~5. Tiled solver boundary improvements~~ — DONE (+34 buildings on 10K, +0.34%, merged)
+Cross-tile bonus estimation in DP allocation: count nearby buildings in adjacent tiles
+for each tile's menu antennas (distance heuristic, 10% discount). Biases DP to allocate
+more antennas to tiles with boundary-straddling coverage potential.
 
 ### Lower value / research
 - **Stochastic greedy** ("Lazier Than Lazy Greedy") — sample (n/k)·log(1/ε) candidates per round for linear-time greedy. Our greedy is already <1s so minimal win. *Ref: Mirzasoleiman et al. (2015).*
