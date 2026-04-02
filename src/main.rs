@@ -808,7 +808,13 @@ fn solve_tiled(
             // Adaptive menu depth: scale with k/n_tiles ratio.
             // For k=200 across 361 tiles (0.55 avg), a 20-deep menu is wasteful.
             // Use 2*(k/n_tiles)+2, clamped to [3, 20].
-            let k_per_tile = (2 * k / n_tiles + 2).max(3).min(20).min(k);
+            let mut k_per_tile = (2 * k / n_tiles + 2).max(3).min(20).min(k);
+            // For easy thresholds (τ≤0.3), each antenna covers many buildings
+            // so fewer greedy rounds suffice. Scale down by 60%.
+            if tau <= 0.3 + 1e-9 {
+                k_per_tile = (k_per_tile as f64 * 0.6).ceil() as usize;
+                k_per_tile = k_per_tile.max(3);
+            }
 
             info!(
                 "  Tiled solve τ={tau} k={k}: {} tiles, k_per_tile={} (menu budget)",
