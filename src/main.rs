@@ -3404,6 +3404,43 @@ fn main() {
     }
     timer.finish();
 
+    // ── Pad solutions to exactly k antennas ─────────────────────────────────
+    // The spec requires exactly k antenna coordinates. Greedy may stop early
+    // when 100% coverage is achieved, leaving fewer than k antennas. Pad by
+    // adding unused building perimeter points (doesn't affect score).
+    for result in &mut results {
+        if result.antennas.len() < result.k {
+            let deficit = result.k - result.antennas.len();
+            info!("  Padding τ={} k={}: {} → {} antennas (+{} filler)",
+                result.tau, result.k, result.antennas.len(), result.k, deficit);
+            let existing: std::collections::HashSet<u64> = result.antennas.iter()
+                .map(|p| {
+                    let xb = p.x.to_bits();
+                    let yb = p.y.to_bits();
+                    xb ^ yb.rotate_left(32)
+                })
+                .collect();
+            let mut added = 0usize;
+            'outer: for bld in &buildings {
+                for edge in bld.edges() {
+                    let len = edge.length();
+                    if len < 1e-9 { continue; }
+                    let n_samples = ((len / 5.0).ceil() as usize).max(1);
+                    for i in 0..n_samples {
+                        let t = (i as f64 + 0.5) / n_samples as f64;
+                        let pt = edge.at(t);
+                        let hash = pt.x.to_bits() ^ pt.y.to_bits().rotate_left(32);
+                        if !existing.contains(&hash) {
+                            result.antennas.push(pt);
+                            added += 1;
+                            if added >= deficit { break 'outer; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ── Write final submission ────────────────────────────────────────────────
     timer.start("Write output");
     info!("Writing final submission to {:?}", args.output);
