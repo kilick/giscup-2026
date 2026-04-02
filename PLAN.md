@@ -46,6 +46,12 @@ from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 
 - [x] Breadth-first greedy — all τ values get greedy before any get SA
 - [x] Cross-tile boundary optimization — boundary SA + cross-tile verification (+3.7% on 10K)
 - [x] Candidate cap at 10K, interruptible batched greedy for huge datasets
+- [x] Skip empty-allocation tiles in Phase 3 score init
+- [x] Sort tiles by precompute cost for better Rayon scheduling (largest first)
+- [x] Adaptive menu depth — k_per_tile scales with k/n_tiles ratio (3-20)
+- [x] Reduced menu depth for easy sub-problems (τ≤0.3: 60% scaling)
+- [x] Cached cross-tile adjacency + neighbor buildings across sub-problems
+- [x] Conditional vis_table build for boundary regions (skip when small)
 
 ### GPU acceleration (`--gpu --features cuda`)
 - [x] GPU visibility precompute — CUDA kernel, 9x faster on 1K buildings
