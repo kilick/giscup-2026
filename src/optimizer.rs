@@ -66,6 +66,33 @@ impl CandidateGrid {
         }
         best_ci
     }
+
+    /// Find the K nearest candidates to `(tx, ty)`, searching up to a 5x5 neighborhood.
+    /// Returns up to `k` candidate indices sorted by distance (nearest first).
+    pub fn nearest_k(&self, tx: f64, ty: f64, candidates: &[Candidate], k: usize) -> Vec<usize> {
+        let gx = (tx / self.cell_size).floor() as i32;
+        let gy = (ty / self.cell_size).floor() as i32;
+        // Search 3x3 first, expand to 5x5 if we don't find enough
+        let mut hits: Vec<(usize, f64)> = Vec::with_capacity(k * 2);
+        for &radius in &[1i32, 2] {
+            hits.clear();
+            for dx in -radius..=radius {
+                for dy in -radius..=radius {
+                    if let Some(cell) = self.cells.get(&(gx + dx, gy + dy)) {
+                        for &ci in cell {
+                            let d2 = (candidates[ci].position.x - tx).powi(2)
+                                    + (candidates[ci].position.y - ty).powi(2);
+                            hits.push((ci, d2));
+                        }
+                    }
+                }
+            }
+            if hits.len() >= k { break; }
+        }
+        hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        hits.truncate(k);
+        hits.into_iter().map(|(ci, _)| ci).collect()
+    }
 }
 
 /// SA restart strategy for the restart loop.
@@ -1087,7 +1114,11 @@ pub fn simulated_annealing(
     let mut moves_by_type: [u64; 4] = [0, 0, 0, 0]; // slide, targeted, global, swap
     let mut accepted_by_type: [u64; 4] = [0, 0, 0, 0];
 
-    let _redundancy_placeholder = 0; // reserved for future use
+    // Redundancy-weighted antenna selection: antennas whose coverage overlaps
+    // with other antennas are more likely to be moved (they're "expendable").
+    let mut redundancy = vec![1.0f64; k];
+    let mut redundancy_cumsum = Vec::with_capacity(k);
+    let redundancy_interval = 2000usize;
 
     for iter in 0..max_iterations {
         // Refresh near-threshold list and gap building (cheap, every 500 iters)
@@ -1106,6 +1137,29 @@ pub fn simulated_annealing(
                         gap_building = Some(b);
                     }
                 }
+            }
+        }
+
+        // Refresh redundancy scores (less often — more expensive)
+        if iter % redundancy_interval == 0 {
+            for a in 0..k {
+                let mut redundant = 0u32;
+                let mut total = 0u32;
+                for b in 0..n_buildings {
+                    for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                        if sees {
+                            total += 1;
+                            if vis_count[b][s] > 1 { redundant += 1; }
+                        }
+                    }
+                }
+                redundancy[a] = if total > 0 { (redundant as f64 / total as f64).max(0.01) } else { 1.0 };
+            }
+            redundancy_cumsum.clear();
+            let mut cum = 0.0;
+            for &r in &redundancy {
+                cum += r;
+                redundancy_cumsum.push(cum);
             }
         }
 
@@ -1260,7 +1314,14 @@ pub fn simulated_annealing(
             }
         }
 
-        let ant_idx = rng.gen_range(0..k);
+        // Redundancy-weighted antenna selection: prefer moving expendable antennas
+        let ant_idx = if !redundancy_cumsum.is_empty() {
+            let total = *redundancy_cumsum.last().unwrap_or(&1.0);
+            let r = rng.gen::<f64>() * total;
+            redundancy_cumsum.partition_point(|&c| c < r).min(k - 1)
+        } else {
+            rng.gen_range(0..k)
+        };
         let cur_pos = current_antennas[ant_idx];
 
         let (new_cand_idx, move_type_idx, swap_partner) = sa_pick_move(

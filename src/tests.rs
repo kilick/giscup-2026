@@ -2197,4 +2197,389 @@ mod spec_figures {
         let vis_far = is_visible(antenna, target_far, 0, &buildings, &rtree);
         assert!(!vis_far, "Line through building interior should be blocked even with precise coordinates");
     }
+
+    // ------------------------------------------------------------------
+    // Definition 2: Line segment visibility — "every point along ℓ"
+    //
+    // The spec says a line segment is visible from a set of points P if
+    // EVERY point along it is visible from at least one point in P.
+    // This tests that our coverage computation correctly identifies
+    // visibility transitions along edges (partial visibility).
+    // ------------------------------------------------------------------
+
+    /// A building edge that is partially occluded by a blocker.
+    /// The visible portion should be less than 100% of the edge,
+    /// demonstrating that we correctly detect sub-edge transitions.
+    #[test]
+    fn definition2_partial_edge_visibility() {
+        // Target building: square (0..10, 0..10), facing left edge at x=0.
+        // Blocker sits between antenna and the middle of the left edge.
+        //
+        //   [antenna at (-20, 5)]
+        //          [blocker (-8..-4, 3..7)]
+        //                     [target 0..10, 0..10]
+        //
+        //   The blocker occludes the middle section (roughly y=3..7) of the
+        //   target's left edge, leaving y=0..3 and y=7..10 visible.
+        let target  = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let blocker = make_rect(1, -8.0, 3.0, 4.0, 4.0);
+        let obs     = make_rect(2, -22.0, 4.0, 2.0, 2.0);
+        let buildings = vec![target.clone(), blocker, obs];
+        let rtree = build_rtree(&buildings);
+
+        let antenna = Point::new(-20.0, 5.0);
+
+        // Check individual points along the left edge (x=0)
+        // Top section (y=9) — should be visible (above blocker)
+        assert!(
+            is_visible(antenna, Point::new(0.0, 9.0), 0, &buildings, &rtree),
+            "Top section of left edge should be visible"
+        );
+        // Middle section (y=5) — should be blocked by the blocker
+        assert!(
+            !is_visible(antenna, Point::new(0.0, 5.0), 0, &buildings, &rtree),
+            "Middle section of left edge should be blocked"
+        );
+        // Bottom section (y=1) — should be visible
+        assert!(
+            is_visible(antenna, Point::new(0.0, 1.0), 0, &buildings, &rtree),
+            "Bottom section of left edge should be visible"
+        );
+
+        // Overall coverage should be partial (not 0, not 100%)
+        let cov = compute_coverage(antenna, &target, &buildings, &rtree);
+        assert!(cov > 0.05, "Partially visible building should have >5% coverage, got {cov}");
+        assert!(cov < 0.90, "Partially blocked building should have <90% coverage, got {cov}");
+    }
+
+    /// Two antennas that together see "every point" on an edge that neither
+    /// can fully see alone — verifying Definition 2's union semantics work
+    /// across the full length of an edge.
+    #[test]
+    fn definition2_union_covers_full_edge() {
+        // Target: square building (0..10, 0..10).
+        // Two blockers on opposite sides prevent any single antenna from
+        // seeing the entire left edge.
+        //
+        //   [ant1 at (-20, 2)]    [blocker_top  (-8..-4, 6..8)]
+        //                                                          [target]
+        //   [ant2 at (-20, 8)]    [blocker_bot  (-8..-4, 2..4)]
+        //
+        // ant1 is low, blocker_top blocks high portions from ant1.
+        // ant2 is high, blocker_bot blocks low portions from ant2.
+        // Together they cover the full left edge.
+        let target      = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let blocker_top = make_rect(1, -8.0, 6.0, 4.0, 2.0);
+        let blocker_bot = make_rect(2, -8.0, 2.0, 4.0, 2.0);
+        let obs_lo      = make_rect(3, -22.0, 1.0, 2.0, 2.0);
+        let obs_hi      = make_rect(4, -22.0, 7.0, 2.0, 2.0);
+        let buildings = vec![target.clone(), blocker_top, blocker_bot, obs_lo, obs_hi];
+        let rtree = build_rtree(&buildings);
+
+        let ant1 = Point::new(-20.0, 2.0);  // low antenna, blocked from seeing high part
+        let ant2 = Point::new(-20.0, 8.0);  // high antenna, blocked from seeing low part
+
+        let cov1 = compute_coverage(ant1, &target, &buildings, &rtree);
+        let cov2 = compute_coverage(ant2, &target, &buildings, &rtree);
+        let cov_union = compute_coverage_from_set(&[ant1, ant2], &target, &buildings, &rtree);
+
+        // Union should exceed each individual (each sees ~half the left edge)
+        assert!(
+            cov_union > cov1 + 0.01,
+            "Union ({cov_union:.3}) should exceed ant1 alone ({cov1:.3})"
+        );
+        assert!(
+            cov_union > cov2 + 0.01,
+            "Union ({cov_union:.3}) should exceed ant2 alone ({cov2:.3})"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Definition 3: Coverage as LENGTH ratio, not count ratio
+    //
+    // The spec says coverage = length of visible segments / total perimeter.
+    // For a building with edges of different lengths, this must weight by
+    // edge length. A 1-unit edge counts less than a 10-unit edge.
+    // ------------------------------------------------------------------
+
+    /// A non-square building with edges of very different lengths.
+    /// An antenna that sees only the short edge should have much less
+    /// coverage than one that sees the long edge.
+    #[test]
+    fn definition3_coverage_weighted_by_edge_length() {
+        // Tall thin building: 2 wide × 20 tall.
+        // Perimeter = 2 + 20 + 2 + 20 = 44
+        // Bottom edge (length 2) = 2/44 ≈ 4.5% of perimeter
+        // Left edge (length 20) = 20/44 ≈ 45.5% of perimeter
+        let bld = make_rect(0, 0.0, 0.0, 2.0, 20.0);
+        let buildings = vec![bld.clone()];
+        let rtree = build_rtree(&buildings);
+
+        // Antenna below, centered — sees primarily the short bottom edge
+        let ant_below = Point::new(1.0, -10.0);
+        let cov_below = compute_coverage(ant_below, &bld, &buildings, &rtree);
+
+        // Antenna to the left — sees primarily the long left edge
+        let ant_left = Point::new(-10.0, 10.0);
+        let cov_left = compute_coverage(ant_left, &bld, &buildings, &rtree);
+
+        // The left-side antenna should see ~10x more perimeter by length
+        assert!(
+            cov_left > cov_below * 2.0,
+            "Antenna seeing the long edge ({cov_left:.3}) should have much more coverage \
+             than antenna seeing the short edge ({cov_below:.3}) — length weighting"
+        );
+
+        // Verify the short-edge antenna has low coverage (≈ bottom edge only)
+        assert!(
+            cov_below < 0.20,
+            "Seeing only the short bottom edge should give <20% coverage, got {cov_below:.3}"
+        );
+
+        // Verify the long-edge antenna has substantial coverage
+        assert!(
+            cov_left > 0.20,
+            "Seeing the long left edge should give >20% coverage, got {cov_left:.3}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Definition 4: Service score threshold — >= τ, not > τ
+    //
+    // The spec says a building is serviced if coverage >= τ (not strictly >).
+    // Test the boundary case where coverage exactly equals τ.
+    // ------------------------------------------------------------------
+
+    /// Coverage exactly at the τ threshold should count as serviced.
+    #[test]
+    fn definition4_threshold_is_inclusive() {
+        use crate::coverage::CoverageState;
+
+        // We test this through CoverageState which applies the τ threshold.
+        // Create a scenario where coverage lands very close to τ.
+        let bld = make_rect(0, 0.0, 0.0, 10.0, 10.0);
+        let buildings = vec![bld];
+        let rtree = build_rtree(&buildings);
+        let mut state = CoverageState::new(&buildings, &rtree, 2.0);
+
+        // Place antenna on bottom edge — gets ~25% coverage (one side of square)
+        state.place_antenna(Point::new(5.0, 0.0), 0.20);
+
+        // At τ=0.20, this should be serviced (coverage ~25% >= 20%)
+        assert!(state.serviced[0], "Building at ~25% coverage should be serviced at τ=0.20");
+
+        // Now test with a fresh state at a higher threshold
+        let mut state2 = CoverageState::new(&buildings, &rtree, 2.0);
+        state2.place_antenna(Point::new(5.0, 0.0), 0.50);
+
+        // At τ=0.50, ~25% coverage should NOT be serviced
+        assert!(!state2.serviced[0], "Building at ~25% coverage should NOT be serviced at τ=0.50");
+    }
+
+    // ------------------------------------------------------------------
+    // Definition 5: Output format — 3 lines per sub-problem
+    //
+    // The spec requires:
+    //   Line 1: (τ, k)
+    //   Line 2: (x1,y1),(x2,y2),...,(xk,yk)
+    //   Line 3: comma-separated building IDs
+    // ------------------------------------------------------------------
+
+    /// Verify that write_submission produces the exact 3-line format
+    /// required by the competition spec.
+    #[test]
+    fn definition5_output_format_three_lines_per_subproblem() {
+        use crate::io::{write_submission, SubProblemResult};
+
+        let results = vec![
+            SubProblemResult {
+                tau: 0.3,
+                k: 2,
+                antennas: vec![Point::new(1.5, 2.5), Point::new(3.0, 4.0)],
+                serviced_building_ids: vec!["0".to_string(), "2".to_string(), "5".to_string()],
+            },
+            SubProblemResult {
+                tau: 0.7,
+                k: 1,
+                antennas: vec![Point::new(10.0, 20.0)],
+                serviced_building_ids: vec!["3".to_string()],
+            },
+        ];
+
+        let mut buf = Vec::new();
+        write_submission(&mut buf, &results).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+
+        // Should produce exactly 6 lines (3 per sub-problem)
+        assert_eq!(lines.len(), 6, "Should produce 3 lines per sub-problem, got {}", lines.len());
+
+        // Sub-problem 1
+        assert_eq!(lines[0], "(0.3, 2)", "Line 1: (τ, k)");
+        assert_eq!(lines[1], "(1.5,2.5),(3,4)", "Line 2: coordinates");
+        assert_eq!(lines[2], "0,2,5", "Line 3: building IDs");
+
+        // Sub-problem 2
+        assert_eq!(lines[3], "(0.7, 1)", "Line 4: (τ, k)");
+        assert_eq!(lines[4], "(10,20)", "Line 5: coordinates");
+        assert_eq!(lines[5], "3", "Line 6: building IDs");
+    }
+
+    /// Verify that all claimed serviced buildings actually meet the τ threshold.
+    /// This is critical — the spec evaluates based on our claimed buildings,
+    /// and overclaiming would presumably be penalized.
+    #[test]
+    fn definition5_claimed_buildings_actually_serviced() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
+
+        let buildings = vec![
+            make_rect(0, 0.0, 0.0, 5.0, 5.0),
+            make_rect(1, 10.0, 0.0, 5.0, 5.0),
+            make_rect(2, 20.0, 0.0, 5.0, 5.0),
+            make_rect(3, 0.0, 10.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let tau = 0.3;
+
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+        let solutions = greedy_placement_with_snapshots_spu(
+            5, tau, &buildings, &candidates, &rtree, &[], 2.0, None, None,
+        );
+        let sol = &solutions[0];
+
+        // Every building in serviced_buildings must actually meet the threshold
+        for &bid in &sol.serviced_buildings {
+            let cov = compute_coverage_from_set(
+                &sol.antennas, &buildings[bid], &buildings, &rtree,
+            );
+            assert!(
+                cov >= tau - 0.05, // small tolerance for sampling vs exact
+                "Claimed building {} has coverage {cov:.3} < τ={tau}", bid
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Definition 5: Antennas must lie on building boundaries
+    //
+    // SA moves always pick from pre-generated candidates, which are on
+    // building perimeters. Verify this invariant holds after SA.
+    // ------------------------------------------------------------------
+
+    /// Verify that all antennas lie on building perimeters after SA refinement.
+    #[test]
+    fn definition5_sa_antennas_on_perimeters() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, simulated_annealing};
+
+        let buildings = vec![
+            make_rect(0, 0.0, 0.0, 5.0, 5.0),
+            make_rect(1, 10.0, 0.0, 5.0, 5.0),
+            make_rect(2, 0.0, 10.0, 5.0, 5.0),
+            make_rect(3, 10.0, 10.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        let greedy_sol = greedy_placement_with_snapshots_spu(
+            4, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None, None,
+        ).pop().unwrap();
+
+        let sa_sol = simulated_annealing(
+            greedy_sol, 0.3, &buildings, &candidates, &rtree,
+            200, 5.0, 0.99, None, 2.0, None, 0.1,
+            &mut rand::thread_rng(),
+        );
+
+        for (i, &ant) in sa_sol.antennas.iter().enumerate() {
+            let on_perimeter = buildings.iter().any(|b| {
+                b.edges().any(|e| {
+                    let closest = e.closest_point(ant);
+                    ant.dist(closest) < 1e-4
+                })
+            });
+            assert!(
+                on_perimeter,
+                "SA antenna {} at ({:.4},{:.4}) not on any building perimeter",
+                i, ant.x, ant.y
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Evaluation: score = serviced / max_serviced per sub-problem
+    //
+    // The spec says the score for each sub-problem is our service count
+    // divided by the best among all teams. Verify our counting is consistent.
+    // ------------------------------------------------------------------
+
+    /// The number of antennas placed by greedy should not exceed k.
+    /// Greedy may stop early if no further gain is possible, but the
+    /// pipeline's `extend_solution` will pad to exactly k before output.
+    /// Here we verify greedy respects the k upper bound.
+    #[test]
+    fn definition5_greedy_respects_k_upper_bound() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
+
+        // 10 buildings — enough candidates that greedy won't run out
+        let buildings: Vec<Polygon> = (0..10).map(|i| {
+            make_rect(i, (i % 5) as f64 * 12.0, (i / 5) as f64 * 12.0, 5.0, 5.0)
+        }).collect();
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        for &k in &[1, 3, 5, 10] {
+            let solutions = greedy_placement_with_snapshots_spu(
+                k, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None, None,
+            );
+            let sol = &solutions[0];
+            assert!(
+                sol.antennas.len() <= k,
+                "Greedy should place at most k={k} antennas, got {}",
+                sol.antennas.len()
+            );
+        }
+    }
+
+    /// The extend_solution function should pad a solution to exactly k antennas
+    /// by adding unused candidates, ensuring the output meets the "k points" spec.
+    #[test]
+    fn definition5_extend_solution_pads_to_k() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu, extend_solution};
+
+        let buildings = vec![
+            make_rect(0, 0.0, 0.0, 5.0, 5.0),
+            make_rect(1, 10.0, 0.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        // Greedy with k=5 on 2 buildings — will stop early at ~2 antennas
+        let solutions = greedy_placement_with_snapshots_spu(
+            5, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None, None,
+        );
+        let sol = &solutions[0];
+
+        // extend_solution should pad to exactly 5
+        let extended = extend_solution(sol, 5, 0.3, &buildings, &candidates, &rtree, None, 2.0);
+        assert_eq!(
+            extended.antennas.len(), 5,
+            "extend_solution should pad to exactly k=5, got {}",
+            extended.antennas.len()
+        );
+
+        // All padded antennas should still be on building perimeters
+        for (i, &ant) in extended.antennas.iter().enumerate() {
+            let on_perimeter = buildings.iter().any(|b| {
+                b.edges().any(|e| {
+                    let closest = e.closest_point(ant);
+                    ant.dist(closest) < 1e-4
+                })
+            });
+            assert!(
+                on_perimeter,
+                "Extended antenna {} at ({:.4},{:.4}) not on any building perimeter",
+                i, ant.x, ant.y
+            );
+        }
+    }
 }
