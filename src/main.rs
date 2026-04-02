@@ -583,6 +583,16 @@ fn solve_tiled(
         }
     }).collect();
 
+    // Sort tiles by precompute cost (candidates × buildings), largest first.
+    // This ensures Rayon's work-stealing starts the most expensive tiles early,
+    // avoiding a "long tail" where small tiles finish but one large tile blocks.
+    let mut tile_preps: Vec<TilePrep> = tile_preps;
+    tile_preps.sort_by(|a, b| {
+        let cost_a = a.candidates.len() * a.local_buildings.len();
+        let cost_b = b.candidates.len() * b.local_buildings.len();
+        cost_b.cmp(&cost_a) // descending
+    });
+
     // Phase B: Build vis_tables — GPU sequential or CPU parallel.
     //
     // GPU path: initialize CUDA once, process tiles sequentially through the GPU.
@@ -750,6 +760,11 @@ fn solve_tiled(
             }
         }).collect()
     };
+
+    // Re-sort tile_data back to original tile_id order so that
+    // tile_data[ti] corresponds to tiles[ti].
+    let mut tile_data = tile_data;
+    tile_data.sort_by_key(|td| td.tile_id);
 
     info!(
         "All {} tiles prepared, total candidates: {}",
