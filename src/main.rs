@@ -779,6 +779,58 @@ fn solve_tiled(
     let mut phase_scores: Vec<(String, usize, usize, Duration, Duration)> =
         Vec::with_capacity(total_sub);
 
+    // Pre-compute tile adjacency and per-tile neighbor building lists.
+    // These are purely geometric and don't depend on tau or k, so we
+    // compute them once and reuse across all sub-problems.
+    let (cached_adjacency, cached_neighbor_blds, cached_vis_range) = if n_tiles > 1 {
+        let tile_w = tiles[0].bounds.2 - tiles[0].bounds.0;
+        let tile_h = tiles[0].bounds.3 - tiles[0].bounds.1;
+        let edge_tol = tile_w.max(tile_h) * 0.01;
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_tiles];
+        for i in 0..n_tiles {
+            for j in (i+1)..n_tiles {
+                let (ai0, ai1, ai2, ai3) = tiles[i].bounds;
+                let (aj0, aj1, aj2, aj3) = tiles[j].bounds;
+                let shares_x = (ai2 - aj0).abs() < edge_tol || (aj2 - ai0).abs() < edge_tol;
+                let shares_y = (ai3 - aj1).abs() < edge_tol || (aj3 - ai1).abs() < edge_tol;
+                let overlaps_y = ai1 < aj3 + edge_tol && aj1 < ai3 + edge_tol;
+                let overlaps_x = ai0 < aj2 + edge_tol && aj0 < ai2 + edge_tol;
+                if (shares_x && overlaps_y) || (shares_y && overlaps_x) {
+                    adjacency[i].push(j);
+                    adjacency[j].push(i);
+                }
+            }
+        }
+
+        let vis_range = tile_w.max(tile_h) * 0.5;
+        let border_dist = tile_w.max(tile_h) * 0.2;
+
+        // Per-tile neighbor building centroids (buildings in adjacent tiles near this tile's border)
+        let neighbor_blds: Vec<Vec<(f64, f64)>> = (0..n_tiles).map(|ti| {
+            if adjacency[ti].is_empty() { return Vec::new(); }
+            let tb = tiles[ti].bounds;
+            let mut nblds: Vec<(f64, f64)> = Vec::new();
+            for &nti in &adjacency[ti] {
+                for &bid in &tiles[nti].building_indices {
+                    let bld = &buildings[bid];
+                    let nv = bld.vertices.len() as f64;
+                    let cx = bld.vertices.iter().map(|v| v.x).sum::<f64>() / nv;
+                    let cy = bld.vertices.iter().map(|v| v.y).sum::<f64>() / nv;
+                    let near_edge = (cx - tb.0).abs() < border_dist
+                                 || (cx - tb.2).abs() < border_dist
+                                 || (cy - tb.1).abs() < border_dist
+                                 || (cy - tb.3).abs() < border_dist;
+                    if near_edge { nblds.push((cx, cy)); }
+                }
+            }
+            nblds
+        }).collect();
+
+        (adjacency, neighbor_blds, vis_range)
+    } else {
+        (Vec::new(), Vec::new(), 0.0)
+    };
+
     for (_tau_idx, &tau) in tau_values.iter().enumerate() {
         // Check deadline
         if let Some(dl) = global_deadline {
@@ -910,58 +962,17 @@ fn solve_tiled(
                 }).collect();
 
             // Phase 1b: Cross-tile bonus estimation.
-            // For each tile's menu antennas, estimate how many buildings in
-            // adjacent tiles they could service. Uses a fast distance heuristic:
-            // count neighbor buildings within antenna's visibility range.
-            // This augments the DP scores to favor boundary-straddling antennas.
+            // Uses cached adjacency and neighbor building lists (computed once
+            // before the tau/k loops). Only the per-menu antenna distance check
+            // runs per sub-problem.
             let cross_tile_bonus: Vec<Vec<usize>> = if n_tiles > 1 {
-                // Build adjacency: for each tile, list of adjacent tile indices
-                let tile_w = tiles[0].bounds.2 - tiles[0].bounds.0;
-                let tile_h = tiles[0].bounds.3 - tiles[0].bounds.1;
-                let edge_tol = tile_w.max(tile_h) * 0.01;
-                let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_tiles];
-                for i in 0..n_tiles {
-                    for j in (i+1)..n_tiles {
-                        let (ai0, ai1, ai2, ai3) = tiles[i].bounds;
-                        let (aj0, aj1, aj2, aj3) = tiles[j].bounds;
-                        let shares_x = (ai2 - aj0).abs() < edge_tol || (aj2 - ai0).abs() < edge_tol;
-                        let shares_y = (ai3 - aj1).abs() < edge_tol || (aj3 - ai1).abs() < edge_tol;
-                        let overlaps_y = ai1 < aj3 + edge_tol && aj1 < ai3 + edge_tol;
-                        let overlaps_x = ai0 < aj2 + edge_tol && aj0 < ai2 + edge_tol;
-                        if (shares_x && overlaps_y) || (shares_y && overlaps_x) {
-                            adjacency[i].push(j);
-                            adjacency[j].push(i);
-                        }
-                    }
-                }
-
-                let vis_range = tile_w.max(tile_h) * 0.5; // heuristic visibility range
-                let vr2 = vis_range * vis_range;
+                let vr2 = cached_vis_range * cached_vis_range;
 
                 tile_menus.iter().enumerate().map(|(ti, menu)| {
-                    if menu.antennas.is_empty() || adjacency[ti].is_empty() {
+                    if menu.antennas.is_empty() || cached_neighbor_blds[ti].is_empty() {
                         return vec![0; menu.antennas.len() + 1];
                     }
-                    // Collect buildings from adjacent tiles near the boundary
-                    let tb = tiles[ti].bounds;
-                    let border_dist = tile_w.max(tile_h) * 0.2;
-                    let mut neighbor_blds: Vec<(f64, f64)> = Vec::new(); // centroids
-                    for &nti in &adjacency[ti] {
-                        for &bid in &tiles[nti].building_indices {
-                            let bld = &buildings[bid];
-                            let nv = bld.vertices.len() as f64;
-                            let cx = bld.vertices.iter().map(|v| v.x).sum::<f64>() / nv;
-                            let cy = bld.vertices.iter().map(|v| v.y).sum::<f64>() / nv;
-                            let near_edge = (cx - tb.0).abs() < border_dist
-                                         || (cx - tb.2).abs() < border_dist
-                                         || (cy - tb.1).abs() < border_dist
-                                         || (cy - tb.3).abs() < border_dist;
-                            if near_edge { neighbor_blds.push((cx, cy)); }
-                        }
-                    }
-                    if neighbor_blds.is_empty() {
-                        return vec![0; menu.antennas.len() + 1];
-                    }
+                    let neighbor_blds = &cached_neighbor_blds[ti];
 
                     // Estimate cumulative bonus: count neighbor buildings within
                     // visibility range of any antenna in the first n positions
