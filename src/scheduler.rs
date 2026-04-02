@@ -74,7 +74,14 @@ impl Scheduler {
 
             let gap = (s.n_buildings - s.best_score) as f64 / s.n_buildings as f64;
             let tau_weight = if s.tau >= 0.7 { 2.0 } else { 1.0 };
-            let staleness = if s.restarts_since_improvement > 3 { 0.3 } else { 1.0 };
+            // Decaying staleness: drops to 0.3 after 3 restarts, then continues
+            // decaying so hopelessly stuck sub-problems eventually get deprioritized
+            // in favor of ones that still have room to improve.
+            let staleness = if s.restarts_since_improvement <= 3 {
+                1.0
+            } else {
+                0.3 / (1.0 + (s.restarts_since_improvement - 3) as f64 * 0.02)
+            };
             let priority = gap * tau_weight * staleness;
 
             if priority > best_priority {

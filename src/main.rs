@@ -3119,10 +3119,19 @@ fn main() {
             let rtree_arc = Arc::new(rtree.clone());
             let vis_table_arc: &Option<Arc<VisibilityTable>> = &vis_table;
 
-            let n_workers = std::thread::available_parallelism()
+            let n_cpus = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(4);
-            info!("  Spawning {} worker threads", n_workers);
+            // Cap workers: too many threads thrash cache on shared vis_table,
+            // dropping iteration rate from ~500/s to ~70/s. Fewer workers with
+            // higher throughput each is more effective.
+            let active_subs = {
+                let states = sched.states.lock().unwrap();
+                states.iter().filter(|s| s.best_score < s.n_buildings).count()
+            };
+            let n_workers = n_cpus.min(8).min(active_subs.max(1));
+            info!("  Spawning {} worker threads ({} CPUs, {} active sub-problems)",
+                n_workers, n_cpus, active_subs);
 
             let output_path = Arc::new(args.output.clone());
 
