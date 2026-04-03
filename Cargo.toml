@@ -37,14 +37,10 @@ cudarc = { version = "0.19", optional = true, features = ["cuda-13010"] }
 # LP solver for upper bounds (optional, pure Rust — no cmake needed)
 good_lp = { version = "1.15", features = ["minilp"], default-features = false, optional = true }
 
-# Voronoi diagram computation (optional, for spatial candidate generation + SA guidance)
-voronoice = { version = "0.2", optional = true }
-
 [features]
 default = []
 cuda = ["cudarc"]
 lp = ["good_lp"]
-voronoi = ["voronoice"]
 
 [dev-dependencies]
 # Micro-benchmarks (run with: cargo bench)
