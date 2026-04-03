@@ -2582,4 +2582,175 @@ mod spec_figures {
             );
         }
     }
+
+    // ------------------------------------------------------------------
+    // Greedy early-stop: when 100% coverage is reached with fewer than k
+    // antennas, greedy stops but the solution must still report < k.
+    // The main pipeline must pad this before output.
+    // ------------------------------------------------------------------
+
+    /// Greedy should stop early when all buildings are serviced,
+    /// producing a solution with fewer than k antennas.
+    #[test]
+    fn greedy_early_stop_produces_fewer_than_k() {
+        use crate::optimizer::{generate_candidates, greedy_placement_with_snapshots_spu};
+
+        // 2 small buildings with easy τ=0.3 — greedy will service both
+        // with just a few antennas, well before reaching k=50.
+        let buildings = vec![
+            make_rect(0, 0.0, 0.0, 5.0, 5.0),
+            make_rect(1, 10.0, 0.0, 5.0, 5.0),
+        ];
+        let rtree = build_rtree(&buildings);
+        let candidates = generate_candidates(&buildings, 3.0, &rtree);
+
+        let solutions = greedy_placement_with_snapshots_spu(
+            50, 0.3, &buildings, &candidates, &rtree, &[], 2.0, None, None,
+        );
+        let sol = &solutions[0];
+
+        // Greedy should have stopped early (all buildings serviced with < 50 antennas)
+        assert!(
+            sol.antennas.len() < 50,
+            "Greedy should stop early when 100% coverage reached, got {} antennas",
+            sol.antennas.len()
+        );
+        assert_eq!(
+            sol.service_score, 2,
+            "Both buildings should be serviced"
+        );
+    }
+}
+
+// ======================================================================
+// Scheduler priority and staleness tests
+// ======================================================================
+
+#[cfg(test)]
+mod scheduler_tests {
+    use crate::scheduler::{Scheduler, SubProblemState};
+    use crate::optimizer::Solution;
+    use std::time::{Duration, Instant};
+
+    fn make_state(tau: f64, k: usize, score: usize, n: usize, restarts_no_improve: usize) -> SubProblemState {
+        SubProblemState {
+            tau,
+            k,
+            best_solution: Solution {
+                antennas: vec![],
+                serviced_buildings: vec![],
+                service_score: score,
+            },
+            best_score: score,
+            n_buildings: n,
+            restarts_since_improvement: restarts_no_improve,
+            total_restarts: restarts_no_improve,
+            original_ids: (0..n).map(|i| i.to_string()).collect(),
+            greedy_score: score,
+        }
+    }
+
+    /// Sub-problems at 100% should be skipped by pick_next.
+    #[test]
+    fn scheduler_skips_solved_subproblems() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        // All at 100%
+        sched.add_sub_problem(make_state(0.3, 50, 100, 100, 0));
+        sched.add_sub_problem(make_state(0.5, 50, 100, 100, 0));
+
+        assert!(
+            sched.pick_next().is_none(),
+            "Scheduler should return None when all sub-problems are at 100%"
+        );
+    }
+
+    /// pick_next should prefer sub-problems with higher gap and τ weight.
+    #[test]
+    fn scheduler_picks_highest_priority() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        // τ=0.3, small gap (90/100)
+        sched.add_sub_problem(make_state(0.3, 50, 90, 100, 0));
+        // τ=0.7, large gap (20/100) — should be picked (gap=0.8, tau_weight=2.0)
+        sched.add_sub_problem(make_state(0.7, 50, 20, 100, 0));
+
+        let (idx, _, tau, _) = sched.pick_next().unwrap();
+        assert_eq!(idx, 1, "Should pick τ=0.7 with larger gap");
+        assert!((tau - 0.7).abs() < 1e-9);
+    }
+
+    /// After many failed restarts, a stuck sub-problem should be deprioritized
+    /// below a fresh sub-problem with a smaller gap.
+    #[test]
+    fn scheduler_staleness_deprioritizes_stuck_subproblems() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        // τ=0.7 k=50, large gap (80%) but stuck for 100 restarts
+        sched.add_sub_problem(make_state(0.7, 50, 20, 100, 100));
+        // τ=0.5 k=100, smaller gap (40%) but fresh (0 restarts)
+        sched.add_sub_problem(make_state(0.5, 100, 60, 100, 0));
+
+        let (idx, _, tau, _) = sched.pick_next().unwrap();
+        // τ=0.7 stuck: gap=0.8, weight=2.0, staleness=0.3/(1+97*0.02)=0.3/2.94≈0.102
+        //   priority = 0.8 * 2.0 * 0.102 ≈ 0.163
+        // τ=0.5 fresh: gap=0.4, weight=1.0, staleness=1.0
+        //   priority = 0.4 * 1.0 * 1.0 = 0.4
+        // Fresh sub-problem should win
+        assert_eq!(idx, 1, "Fresh sub-problem should be preferred over stuck one");
+        assert!((tau - 0.5).abs() < 1e-9);
+    }
+
+    /// After only a few failed restarts (≤3), staleness should not penalize.
+    #[test]
+    fn scheduler_no_staleness_penalty_within_threshold() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        // τ=0.7, large gap, 3 restarts — no penalty yet
+        sched.add_sub_problem(make_state(0.7, 50, 20, 100, 3));
+        // τ=0.3, small gap, 0 restarts
+        sched.add_sub_problem(make_state(0.3, 50, 90, 100, 0));
+
+        let (idx, _, _, _) = sched.pick_next().unwrap();
+        // τ=0.7: gap=0.8, weight=2.0, staleness=1.0 → priority=1.6
+        // τ=0.3: gap=0.1, weight=1.0, staleness=1.0 → priority=0.1
+        assert_eq!(idx, 0, "Within 3 restarts, no staleness penalty should apply");
+    }
+
+    /// report() should update best score and reset staleness on improvement.
+    #[test]
+    fn scheduler_report_updates_on_improvement() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        sched.add_sub_problem(make_state(0.7, 50, 20, 100, 10));
+
+        let improved_sol = Solution {
+            antennas: vec![],
+            serviced_buildings: vec![],
+            service_score: 25,
+        };
+
+        let was_improvement = sched.report(0, improved_sol);
+        assert!(was_improvement, "Score 25 > 20 should be an improvement");
+
+        let states = sched.states.lock().unwrap();
+        assert_eq!(states[0].best_score, 25);
+        assert_eq!(states[0].restarts_since_improvement, 0, "Staleness should reset on improvement");
+        assert_eq!(states[0].total_restarts, 11);
+    }
+
+    /// report() with no improvement should increment staleness.
+    #[test]
+    fn scheduler_report_increments_staleness_on_no_improvement() {
+        let sched = Scheduler::new(Instant::now() + Duration::from_secs(3600));
+        sched.add_sub_problem(make_state(0.7, 50, 20, 100, 5));
+
+        let same_sol = Solution {
+            antennas: vec![],
+            serviced_buildings: vec![],
+            service_score: 15, // worse than current 20
+        };
+
+        let was_improvement = sched.report(0, same_sol);
+        assert!(!was_improvement, "Score 15 < 20 should not be an improvement");
+
+        let states = sched.states.lock().unwrap();
+        assert_eq!(states[0].best_score, 20, "Best score should not change");
+        assert_eq!(states[0].restarts_since_improvement, 6, "Staleness should increment");
+    }
 }
