@@ -2078,50 +2078,87 @@ fn simulated_annealing_timed_inner(
             continue;
         }
 
-        // Evaluate: compute visibility of new position
-        let new_sees: Vec<Vec<bool>> = if let Some(vt) = vis_table {
-            vt.expand(new_cand_idx, n_buildings)
+        // Evaluate: compute visibility of new position and score delta.
+        // When vis_table is available, use SPARSE evaluation — only iterate
+        // buildings reachable from the old or new candidate position, not all
+        // n_buildings. This reduces per-iteration cost from O(n_buildings × S)
+        // to O(R × S) where R is typically 10-100 reachable buildings.
+        let new_sees: Vec<Vec<bool>>;
+        let mut delta: i64 = 0;
+        let mut frac_delta: f64 = 0.0;
+
+        // Collect affected building indices for sparse iteration
+        let affected_buildings: Vec<usize>;
+
+        if let Some(vt) = vis_table {
+            // SPARSE PATH: only evaluate buildings reachable from old or new position
+            let old_ci = antenna_cand_idx[ant_idx];
+            let old_entries = vt.entries_for(old_ci);
+            let new_entries = vt.entries_for(new_cand_idx);
+
+            // Collect union of affected building indices
+            let mut affected_set: Vec<usize> = Vec::with_capacity(old_entries.len() + new_entries.len());
+            for bv in old_entries.iter() { affected_set.push(bv.building_idx); }
+            for bv in new_entries.iter() { affected_set.push(bv.building_idx); }
+            affected_set.sort_unstable();
+            affected_set.dedup();
+
+            // Build new_sees only for affected buildings (rest stays as-is in antenna_sees)
+            new_sees = vt.expand(new_cand_idx, n_buildings);
+
+            // Delta evaluation: only scan affected buildings
+            let old_sees = &antenna_sees[ant_idx];
+            for &b in &affected_set {
+                if sampled[b].perimeter < EPS { continue; }
+                let was_serviced = serviced[b];
+                let mut new_vis_len = 0.0f64;
+                for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                    let count = vis_count[b][s];
+                    let loses = old_sees[b][s] as u8;
+                    let gains = new_sees[b][s] as u8;
+                    let new_count = count.saturating_sub(loses) + gains;
+                    if new_count > 0 { new_vis_len += w; }
+                }
+                let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                let now_serviced = new_cov >= tau;
+                if now_serviced && !was_serviced { delta += 1; }
+                if !now_serviced && was_serviced { delta -= 1; }
+                if !was_serviced {
+                    frac_delta += new_cov - coverage[b];
+                }
+            }
+            affected_buildings = affected_set;
         } else {
-            sampled.iter().zip(buildings.iter())
+            // DENSE PATH (no vis_table): evaluate all buildings
+            new_sees = sampled.iter().zip(buildings.iter())
                 .map(|(sb, bld)| {
                     sb.samples.iter()
                         .map(|&(pt, _)| is_visible(new_pos, pt, bld.id, buildings, rtree))
                         .collect()
                 })
-                .collect()
-        };
+                .collect();
 
-        // Compute score delta
-        let old_sees = &antenna_sees[ant_idx];
-        let mut delta: i64 = 0;
-        let mut frac_delta: f64 = 0.0;
-        for b in 0..n_buildings {
-            if sampled[b].perimeter < EPS {
-                continue;
-            }
-            let was_serviced = serviced[b];
-            let mut new_vis_len = 0.0f64;
-            for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
-                let count = vis_count[b][s];
-                let loses = old_sees[b][s] as u8;
-                let gains = new_sees[b][s] as u8;
-                let new_count = count.saturating_sub(loses) + gains;
-                if new_count > 0 {
-                    new_vis_len += w;
+            let old_sees = &antenna_sees[ant_idx];
+            for b in 0..n_buildings {
+                if sampled[b].perimeter < EPS { continue; }
+                let was_serviced = serviced[b];
+                let mut new_vis_len = 0.0f64;
+                for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
+                    let count = vis_count[b][s];
+                    let loses = old_sees[b][s] as u8;
+                    let gains = new_sees[b][s] as u8;
+                    let new_count = count.saturating_sub(loses) + gains;
+                    if new_count > 0 { new_vis_len += w; }
+                }
+                let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
+                let now_serviced = new_cov >= tau;
+                if now_serviced && !was_serviced { delta += 1; }
+                if !now_serviced && was_serviced { delta -= 1; }
+                if !was_serviced {
+                    frac_delta += new_cov - coverage[b];
                 }
             }
-            let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
-            let now_serviced = new_cov >= tau;
-            if now_serviced && !was_serviced {
-                delta += 1;
-            }
-            if !now_serviced && was_serviced {
-                delta -= 1;
-            }
-            if !was_serviced {
-                let cov_change = new_cov - coverage[b];
-                frac_delta += cov_change;
-            }
+            affected_buildings = (0..n_buildings).collect();
         }
 
         // Accept / reject
@@ -2130,11 +2167,9 @@ fn simulated_annealing_timed_inner(
         let new_effective_score = current_effective_score + effective_delta;
 
         let accept = if use_lahc {
-            // LAHC: accept if new score >= score from L steps ago
             let old_score = lahc_buffer[lahc_idx % lahc_length];
             new_effective_score >= old_score || effective_delta > 0.0
         } else {
-            // SA: Metropolis criterion
             if effective_delta > 0.0 {
                 true
             } else {
@@ -2147,26 +2182,20 @@ fn simulated_annealing_timed_inner(
             moves_accepted += 1;
             accepted_by_type[move_type_idx] += 1;
 
-            // Update LAHC buffer
             if use_lahc {
                 lahc_buffer[lahc_idx % lahc_length] = new_effective_score;
                 lahc_idx += 1;
             }
 
-            for b in 0..n_buildings {
-                if sampled[b].perimeter < EPS {
-                    continue;
-                }
+            // State update: only scan affected buildings (sparse)
+            for &b in &affected_buildings {
+                if sampled[b].perimeter < EPS { continue; }
                 let mut changed = false;
                 for s in 0..sampled[b].samples.len() {
                     let o = antenna_sees[ant_idx][b][s];
                     let n = new_sees[b][s];
                     if o != n {
-                        if o {
-                            vis_count[b][s] -= 1;
-                        } else {
-                            vis_count[b][s] += 1;
-                        }
+                        if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
                         changed = true;
                     }
                 }
@@ -2177,12 +2206,8 @@ fn simulated_annealing_timed_inner(
                     let now = new_cov >= tau;
                     coverage[b] = new_cov;
                     serviced[b] = now;
-                    if now && !was {
-                        score += 1;
-                    }
-                    if !now && was {
-                        score -= 1;
-                    }
+                    if now && !was { score += 1; }
+                    if !now && was { score -= 1; }
                 }
             }
             antenna_sees[ant_idx] = new_sees;

@@ -195,6 +195,12 @@ impl VisibilityTable {
         &self.entries[cand_idx]
     }
 
+    /// Access the raw entries for a candidate (for sparse SA delta evaluation).
+    #[inline]
+    pub fn entries_for(&self, cand_idx: usize) -> &Vec<BuildingVis> {
+        &self.entries[cand_idx]
+    }
+
     /// Expand visibility for a candidate into a full `Vec<Vec<bool>>` matching
     /// the layout expected by SA (`[building][sample]`).
     pub fn expand(&self, cand_idx: usize, n_buildings: usize) -> Vec<Vec<bool>> {
