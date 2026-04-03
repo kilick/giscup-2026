@@ -109,6 +109,15 @@ Large dataset scores are physically limited by k/n ratio (200 antennas for 100K 
 Verification: 8395/8396 verified (1 false positive on τ=0.3 k=100 borderline).
 Bugs found and fixed: antenna padding to exactly k, parallel SA worker contention.
 
+### SA iteration throughput (1500 buildings, τ=0.7 k=100, 120s)
+
+| Version | Iter/s | Iters/phase | Score |
+|---------|--------|-------------|-------|
+| Baseline (dense) | ~500 | ~27K | 611 |
+| Sparse delta eval | ~1100 | ~55K | **634** |
+
+Sparse evaluation iterates only affected buildings (union of old/new reachable, ~100 out of 1500) instead of all n_buildings.
+
 ### Solver architecture
 
 - **< 5K buildings**: Monolithic — full precompute, lazy greedy, GRASP+backtracking, SA (7 moves + LNS), corridor, parallel SA workers, verification rescue
