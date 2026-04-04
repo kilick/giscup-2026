@@ -4,19 +4,54 @@ Tracking solver performance over time. All benchmarks on `data/competition_sim2.
 
 ## SA Iteration Throughput
 
+```mermaid
+xychart-beta
+    title "SA Iterations per Second (k=100, τ=0.7)"
+    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%"]
+    y-axis "iter/s" 0 --> 2200
+    line [500, 500, 760, 1800]
+```
+
+```mermaid
+xychart-beta
+    title "SA Iterations per Second (k=50, τ=0.7)"
+    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%"]
+    y-axis "iter/s" 0 --> 3000
+    line [600, 600, 1600, 2600]
+```
+
+### Raw Data
+
 Dataset: competition_sim2.json, τ=0.7, 120s budget, seed 1.
 
 | Date | Commit | Change | k=50 iter/s | k=100 iter/s | k=50 iters | k=100 iters |
 |------|--------|--------|-------------|--------------|------------|-------------|
 | Apr 2 | b4a1cfe | Baseline (dense delta) | ~600 | ~500 | ~35K | ~27K |
 | Apr 2 | 26afc59 | Cap workers 8, staleness decay | ~600 | ~500 | ~35K | ~27K |
-| Apr 3 | 11ee2fa | **Sparse delta eval** | **~1600** | **~760** | **~60K** | **~55K** |
-| Apr 3 | — | Pre-alloc buffer (tested, reverted) | ~1700 | ~830 | ~42K | ~33K |
-| Apr 3 | next | **Reduce chain relocation 10%→3%** | **~2600** | **~1800** | **~75K** | **~90K** |
+| Apr 3 | 11ee2fa | Sparse delta eval | ~1600 | ~760 | ~60K | ~55K |
+| Apr 3 | c043819 | **+ chain relocation 10%→3%** | **~2600** | **~1800** | **~75K** | **~90K** |
 
-Note: pre-allocated buffer eliminated `vt.expand()` allocation but was slower due to cache-unfriendly clear loop. Modern allocators handle hot allocations efficiently. Reverted.
+Tried and reverted: pre-allocated buffer (~1700/~830 iter/s) — cache-unfriendly clear loop negated allocation savings.
 
 ## Score: τ=0.7 (hardest sub-problems)
+
+```mermaid
+xychart-beta
+    title "Score: τ=0.7 k=100 (3-run mean, 120s budget)"
+    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%"]
+    y-axis "Buildings serviced" 580 --> 660
+    line [611, 634, 642]
+```
+
+```mermaid
+xychart-beta
+    title "Score: τ=0.7 k=50 (3-run mean, 120s budget)"
+    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%"]
+    y-axis "Buildings serviced" 340 --> 410
+    line [366, 382, 394]
+```
+
+### Raw Data
 
 Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 
@@ -24,7 +59,16 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 |------|--------|--------|------|-------|
 | Apr 2 | b4a1cfe | Baseline | 366 | 611 |
 | Apr 3 | 11ee2fa | Sparse delta eval | 382 | 634 |
-| Apr 3 | next | **+ chain 10%→3%** | **394** | **642** |
+| Apr 3 | c043819 | **+ chain 10%→3%** | **394** | **642** |
+
+### Tried and Discarded
+
+| Experiment | k=50 | k=100 | Verdict |
+|-----------|------|-------|---------|
+| Smooth sigmoid SA objective | 368 | 609 | No improvement, within noise |
+| Scaled ruin-and-recreate (25% destroy) | 337 | 522 | Regression (-29/-89), too expensive |
+| Voronoi vertex candidates | 366 | 603 | Greedy +9, but SA erases advantage |
+| Voronoi cell SA guidance | 358 | 607 | Slight regression, too coarse |
 
 ## Score: Full 9-Sub-Problem Competition Simulation
 
