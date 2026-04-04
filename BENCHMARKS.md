@@ -7,17 +7,17 @@ Tracking solver performance over time. All benchmarks on `data/competition_sim2.
 ```mermaid
 xychart-beta
     title "SA Iterations per Second (k=100, τ=0.7)"
-    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask"]
+    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
     y-axis "iter/s" 0 --> 2500
-    line [500, 500, 760, 1800, 2100]
+    line [500, 500, 760, 1800, 2100, 1492]
 ```
 
 ```mermaid
 xychart-beta
     title "SA Iterations per Second (k=50, τ=0.7)"
-    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask"]
+    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
     y-axis "iter/s" 0 --> 3500
-    line [600, 600, 1600, 2600, 3100]
+    line [600, 600, 1600, 2600, 3100, 1492]
 ```
 
 ### Raw Data
@@ -30,7 +30,10 @@ Dataset: competition_sim2.json, τ=0.7, 120s budget, seed 1.
 | Apr 2 | 26afc59 | Cap workers 8, staleness decay | ~600 | ~500 | ~35K | ~27K |
 | Apr 3 | 11ee2fa | Sparse delta eval | ~1600 | ~760 | ~60K | ~55K |
 | Apr 3 | c043819 | + chain relocation 10%→3% | ~2600 | ~1800 | ~75K | ~90K |
-| Apr 4 | 04153f4 | **+ no-mask (coverage_from_counts)** | **~3100** | **~2100** | **~85K** | **~95K** |
+| Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | ~3100 | ~2100 | ~85K | ~95K |
+| Apr 4 | 9ccdea1 | **GPU batch SA (64 moves/iter, --gpu)** | **~1492** | **~1492** | **~45K** | **~45K** |
+
+Note: GPU batch iter/s is lower than CPU, but each GPU iteration evaluates 64 candidate moves and picks the best. Effective move evaluations: 1492 × 64 = **~95K moves/sec**. Score improves because "best of 64" finds better moves than random single-move SA.
 
 Tried and reverted: pre-allocated buffer (~1700/~830 iter/s) — cache-unfriendly clear loop negated allocation savings.
 
