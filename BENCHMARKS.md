@@ -33,7 +33,7 @@ Dataset: competition_sim2.json, τ=0.7, 120s budget, seed 1.
 | Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | ~3100 | ~2100 | ~85K | ~95K |
 | Apr 4 | 9ccdea1 | **GPU batch SA (64 moves/iter, --gpu)** | **~1492** | **~1492** | **~45K** | **~45K** |
 
-Note: GPU batch iter/s is lower than CPU, but each GPU iteration evaluates 64 candidate moves and picks the best. Effective move evaluations: 1492 × 64 = **~95K moves/sec**. Score improves because "best of 64" finds better moves than random single-move SA.
+Note: GPU batch iter/s is lower than CPU, but each GPU iteration evaluates 64 candidate moves and picks the best. Measured: CPU=2075 iter/s (1 move each = 2075 moves/sec), GPU=1485 iter/s (64 moves each = **95,040 moves/sec**). 46× more moves evaluated. Score wins because "best of 64" finds better moves than random single-move.
 
 Tried and reverted: pre-allocated buffer (~1700/~830 iter/s) — cache-unfriendly clear loop negated allocation savings.
 
