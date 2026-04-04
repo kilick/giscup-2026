@@ -1297,6 +1297,7 @@ fn solve_tiled(
                                     td.effective_spu,
                                     None,
                                     0.1,
+                                    0,
                                 );
 
                                 if sa_result.service_score > sa_input.service_score {
@@ -2599,7 +2600,7 @@ fn main() {
                         simulated_annealing_timed(
                             solution, tau, &buildings, &candidates, &rtree,
                             sub_deadline, eff_temp, vis_table.as_deref(), effective_spu,
-                            viz_sender.as_ref(), effective_levy,
+                            viz_sender.as_ref(), effective_levy, 0,
                         )
                     }
                 }

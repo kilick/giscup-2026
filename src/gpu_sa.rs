@@ -34,6 +34,7 @@ pub struct GpuSaState {
     fn_delta: CUfunction,
     fn_apply: CUfunction,
     fn_reduce: CUfunction,
+    fn_batch_delta: CUfunction,
 
     // Vis table on GPU (read-only after upload)
     d_vt_offsets: CudaSlice<i32>,
@@ -56,6 +57,12 @@ pub struct GpuSaState {
     d_reduce_frac: CudaSlice<f64>,
     // Scratch for apply kernel
     d_score_delta: CudaSlice<i32>,
+
+    // Scratch for batch delta evaluation (up to 256 moves)
+    d_batch_old_cands: CudaSlice<i32>,
+    d_batch_new_cands: CudaSlice<i32>,
+    d_batch_binary_deltas: CudaSlice<i32>,
+    d_batch_frac_deltas: CudaSlice<f64>,
 
     n_buildings: i32,
     #[allow(dead_code)]
@@ -116,6 +123,11 @@ impl GpuSaState {
         let fn_reduce = {
             use std::ffi::CString;
             let name = CString::new("sa_reduce_delta_kernel")?;
+            unsafe { cudarc::driver::result::module::get_function(cu_module, name) }?
+        };
+        let fn_batch_delta = {
+            use std::ffi::CString;
+            let name = CString::new("sa_batch_delta_kernel")?;
             unsafe { cudarc::driver::result::module::get_function(cu_module, name) }?
         };
 
@@ -204,6 +216,13 @@ impl GpuSaState {
         let d_reduce_frac: CudaSlice<f64> = stream.alloc_zeros(1)?;
         let d_score_delta: CudaSlice<i32> = stream.alloc_zeros(1)?;
 
+        // Batch delta evaluation buffers (up to 256 moves)
+        let max_batch = 256usize;
+        let d_batch_old_cands: CudaSlice<i32> = stream.alloc_zeros(max_batch)?;
+        let d_batch_new_cands: CudaSlice<i32> = stream.alloc_zeros(max_batch)?;
+        let d_batch_binary_deltas: CudaSlice<i32> = stream.alloc_zeros(max_batch)?;
+        let d_batch_frac_deltas: CudaSlice<f64> = stream.alloc_zeros(max_batch)?;
+
         let upload_secs = upload_start.elapsed().as_secs_f64();
         info!(
             "GPU SA state uploaded in {:.3}s ({} buildings, {} samples, {:.1} MB vis_table)",
@@ -218,6 +237,7 @@ impl GpuSaState {
             fn_delta,
             fn_apply,
             fn_reduce,
+            fn_batch_delta,
             d_vt_offsets,
             d_vt_building_ids,
             d_vt_bits,
@@ -233,6 +253,10 @@ impl GpuSaState {
             d_reduce_binary,
             d_reduce_frac,
             d_score_delta,
+            d_batch_old_cands,
+            d_batch_new_cands,
+            d_batch_binary_deltas,
+            d_batch_frac_deltas,
             n_buildings: n_buildings as i32,
             total_samples,
         })
@@ -349,6 +373,101 @@ impl GpuSaState {
             binary_delta: binary_sum[0],
             frac_delta: frac_sum[0],
         })
+    }
+
+    /// Evaluate a batch of candidate moves in parallel on GPU.
+    ///
+    /// Returns a vec of (binary_delta, frac_delta) for each move.
+    /// The caller picks the best move and calls apply_move() for it.
+    /// This effectively turns SA into "best of N" per step.
+    pub fn eval_delta_batch(
+        &mut self,
+        moves: &[(usize, usize)], // (old_cand_idx, new_cand_idx) pairs
+        tau: f64,
+    ) -> Result<Vec<SaDeltaResult>, Box<dyn std::error::Error>> {
+        let n_moves = moves.len().min(256);
+        if n_moves == 0 {
+            return Ok(Vec::new());
+        }
+
+        let stream = &self.stream;
+
+        fn dev_ptr<T>(slice: &CudaSlice<T>, stream: &Arc<CudaStream>) -> cudarc::driver::sys::CUdeviceptr {
+            let (ptr, _guard) = slice.device_ptr(stream);
+            ptr
+        }
+
+        // Upload move indices
+        let old_cands: Vec<i32> = moves[..n_moves].iter().map(|&(o, _)| o as i32).collect();
+        let new_cands: Vec<i32> = moves[..n_moves].iter().map(|&(_, n)| n as i32).collect();
+        stream.memcpy_htod(&old_cands, &mut self.d_batch_old_cands)?;
+        stream.memcpy_htod(&new_cands, &mut self.d_batch_new_cands)?;
+
+        // Launch batch delta kernel: one block per move, 256 threads per block
+        let block_size = 256u32;
+        let grid_size = n_moves as u32;
+        let smem_bytes = (block_size as usize) * (std::mem::size_of::<i32>() + std::mem::size_of::<f64>());
+
+        let ptr_vt_offsets = dev_ptr(&self.d_vt_offsets, stream);
+        let ptr_vt_bids = dev_ptr(&self.d_vt_building_ids, stream);
+        let ptr_vt_bits = dev_ptr(&self.d_vt_bits, stream);
+        let ptr_vis_count = dev_ptr(&self.d_vis_count, stream);
+        let ptr_sample_offsets = dev_ptr(&self.d_sample_offsets, stream);
+        let ptr_sample_weights = dev_ptr(&self.d_sample_weights, stream);
+        let ptr_perimeters = dev_ptr(&self.d_perimeters, stream);
+        let ptr_serviced = dev_ptr(&self.d_serviced, stream);
+        let ptr_coverage = dev_ptr(&self.d_coverage, stream);
+        let ptr_old_cands = dev_ptr(&self.d_batch_old_cands, stream);
+        let ptr_new_cands = dev_ptr(&self.d_batch_new_cands, stream);
+        let ptr_binary_out = dev_ptr(&self.d_batch_binary_deltas, stream);
+        let ptr_frac_out = dev_ptr(&self.d_batch_frac_deltas, stream);
+
+        let n_moves_i32 = n_moves as i32;
+        let max_words = self.max_words_per_building;
+        let n_bld = self.n_buildings;
+
+        unsafe {
+            let params: &mut [*mut std::ffi::c_void] = &mut [
+                &ptr_vt_offsets as *const _ as *mut _,
+                &ptr_vt_bids as *const _ as *mut _,
+                &ptr_vt_bits as *const _ as *mut _,
+                &max_words as *const _ as *mut _,
+                &ptr_vis_count as *const _ as *mut _,
+                &ptr_sample_offsets as *const _ as *mut _,
+                &ptr_sample_weights as *const _ as *mut _,
+                &ptr_perimeters as *const _ as *mut _,
+                &ptr_serviced as *const _ as *mut _,
+                &ptr_coverage as *const _ as *mut _,
+                &ptr_old_cands as *const _ as *mut _,
+                &ptr_new_cands as *const _ as *mut _,
+                &n_moves_i32 as *const _ as *mut _,
+                &n_bld as *const _ as *mut _,
+                &tau as *const _ as *mut _,
+                &ptr_binary_out as *const _ as *mut _,
+                &ptr_frac_out as *const _ as *mut _,
+            ];
+            cudarc::driver::result::launch_kernel(
+                self.fn_batch_delta,
+                (grid_size, 1, 1),
+                (block_size, 1, 1),
+                smem_bytes as u32,
+                stream.cu_stream(),
+                params,
+            )?;
+        }
+
+        stream.synchronize()?;
+
+        // Download results (full buffer, only first n_moves are valid)
+        let binary_results = stream.clone_dtoh(&self.d_batch_binary_deltas)?;
+        let frac_results = stream.clone_dtoh(&self.d_batch_frac_deltas)?;
+
+        Ok((0..n_moves)
+            .map(|i| SaDeltaResult {
+                binary_delta: binary_results[i],
+                frac_delta: frac_results[i],
+            })
+            .collect())
     }
 
     /// Apply an accepted move: update vis_count, coverage, serviced on GPU.

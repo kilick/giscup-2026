@@ -168,6 +168,168 @@ extern "C" __global__ void sa_delta_kernel(
 }
 
 
+// ─── sa_batch_delta_kernel ──────────────────────────────────────────────────
+//
+// Evaluate multiple candidate moves in parallel. One BLOCK per move, threads
+// within each block cooperate to evaluate all buildings for that move.
+// Uses shared memory for per-block reduction.
+//
+// Output: one (binary_delta, frac_delta) pair per move.
+//
+// This turns SA from "random single move" into "best of N moves per step",
+// dramatically improving search efficiency on GPU.
+
+extern "C" __global__ void sa_batch_delta_kernel(
+    // Vis table (read-only)
+    const int* __restrict__ vt_offsets,
+    const int* __restrict__ vt_building_ids,
+    const unsigned long long* __restrict__ vt_bits,
+    int max_words_per_building,
+
+    // SA state (read-only during batch eval)
+    const unsigned char* __restrict__ vis_count,
+    const int* __restrict__ sample_offsets,
+    const double* __restrict__ sample_weights,
+    const double* __restrict__ perimeters,
+    const int* __restrict__ serviced,
+    const double* __restrict__ coverage,
+
+    // Batch of moves
+    const int* __restrict__ old_cand_indices,   // [n_moves]
+    const int* __restrict__ new_cand_indices,   // [n_moves]
+    int n_moves,
+    int n_buildings,
+    double tau,
+
+    // Output: per-move deltas
+    int* __restrict__ out_binary_deltas,         // [n_moves]
+    double* __restrict__ out_frac_deltas         // [n_moves]
+)
+{
+    // Each block handles one move
+    int move_idx = blockIdx.x;
+    if (move_idx >= n_moves) return;
+
+    int old_ci = old_cand_indices[move_idx];
+    int new_ci = new_cand_indices[move_idx];
+
+    // Vis table ranges for old and new candidates
+    int old_vt_start = vt_offsets[old_ci];
+    int old_vt_end = vt_offsets[old_ci + 1];
+    int new_vt_start = vt_offsets[new_ci];
+    int new_vt_end = vt_offsets[new_ci + 1];
+
+    // Shared memory for per-block reduction
+    extern __shared__ char smem[];
+    int* s_binary = (int*)smem;
+    double* s_frac = (double*)(smem + blockDim.x * sizeof(int));
+
+    int tid = threadIdx.x;
+    int local_binary = 0;
+    double local_frac = 0.0;
+
+    // Each thread handles multiple buildings (strided)
+    for (int bid = tid; bid < n_buildings; bid += blockDim.x) {
+        double perim = perimeters[bid];
+        if (perim < 1e-9) continue;
+
+        int s_start = sample_offsets[bid];
+        int s_end = sample_offsets[bid + 1];
+        int n_samples = s_end - s_start;
+        if (n_samples == 0) continue;
+
+        // Binary search for this building in old candidate's entries
+        int old_entry = -1;
+        {
+            int lo = old_vt_start, hi = old_vt_end;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                int mid_bid = vt_building_ids[mid];
+                if (mid_bid < bid) lo = mid + 1;
+                else if (mid_bid > bid) hi = mid;
+                else { old_entry = mid; break; }
+            }
+        }
+
+        // Binary search for this building in new candidate's entries
+        int new_entry = -1;
+        {
+            int lo = new_vt_start, hi = new_vt_end;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                int mid_bid = vt_building_ids[mid];
+                if (mid_bid < bid) lo = mid + 1;
+                else if (mid_bid > bid) hi = mid;
+                else { new_entry = mid; break; }
+            }
+        }
+
+        // Skip buildings not affected by this move
+        if (old_entry == -1 && new_entry == -1) continue;
+
+        bool was_serviced = (serviced[bid] != 0);
+
+        double new_vis_len = 0.0;
+        for (int s = 0; s < n_samples; s++) {
+            int flat_s = s_start + s;
+            unsigned char count = vis_count[flat_s];
+
+            unsigned char loses = 0;
+            if (old_entry >= 0) {
+                int word = s / 64;
+                int bit = s % 64;
+                if (word < max_words_per_building) {
+                    unsigned long long w = vt_bits[old_entry * max_words_per_building + word];
+                    if ((w >> bit) & 1ULL) loses = 1;
+                }
+            }
+
+            unsigned char gains = 0;
+            if (new_entry >= 0) {
+                int word = s / 64;
+                int bit = s % 64;
+                if (word < max_words_per_building) {
+                    unsigned long long w = vt_bits[new_entry * max_words_per_building + word];
+                    if ((w >> bit) & 1ULL) gains = 1;
+                }
+            }
+
+            unsigned char new_count = (count >= loses) ? (count - loses + gains) : gains;
+            if (new_count > 0) {
+                new_vis_len += sample_weights[flat_s];
+            }
+        }
+
+        double new_cov = new_vis_len / perim;
+        if (new_cov > 1.0) new_cov = 1.0;
+        bool now_serviced = (new_cov >= tau);
+
+        if (now_serviced && !was_serviced) local_binary += 1;
+        if (!now_serviced && was_serviced) local_binary -= 1;
+        if (!was_serviced) local_frac += new_cov - coverage[bid];
+    }
+
+    // Block-level reduction
+    s_binary[tid] = local_binary;
+    s_frac[tid] = local_frac;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_binary[tid] += s_binary[tid + stride];
+            s_frac[tid] += s_frac[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    // Thread 0 writes the per-move result
+    if (tid == 0) {
+        out_binary_deltas[move_idx] = s_binary[0];
+        out_frac_deltas[move_idx] = s_frac[0];
+    }
+}
+
+
 // ─── sa_apply_kernel ────────────────────────────────────────────────────────
 //
 // After accepting a move: update vis_count, coverage, serviced on GPU.
