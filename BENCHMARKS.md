@@ -39,17 +39,17 @@ Tried and reverted: pre-allocated buffer (~1700/~830 iter/s) — cache-unfriendl
 ```mermaid
 xychart-beta
     title "Score: τ=0.7 k=100 (3-run mean, 120s budget)"
-    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask"]
-    y-axis "Buildings serviced" 580 --> 670
-    line [611, 634, 642, 649]
+    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
+    y-axis "Buildings serviced" 580 --> 680
+    line [611, 634, 642, 649, 661]
 ```
 
 ```mermaid
 xychart-beta
     title "Score: τ=0.7 k=50 (3-run mean, 120s budget)"
-    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask"]
-    y-axis "Buildings serviced" 340 --> 410
-    line [366, 382, 394, 379]
+    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
+    y-axis "Buildings serviced" 340 --> 420
+    line [366, 382, 394, 379, 399]
 ```
 
 ### Raw Data
@@ -61,7 +61,8 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Apr 2 | b4a1cfe | Baseline | 366 | 611 |
 | Apr 3 | 11ee2fa | Sparse delta eval | 382 | 634 |
 | Apr 3 | c043819 | + chain 10%→3% | 394 | 642 |
-| Apr 4 | 04153f4 | **+ no-mask (coverage_from_counts)** | **379** | **649** |
+| Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | 379 | 649 |
+| Apr 4 | 9ccdea1 | **+ GPU batch SA (best of 64, --gpu)** | **399** | **661** |
 
 ### Tried and Discarded
 
@@ -72,7 +73,7 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Voronoi vertex candidates | 366 | 603 | Greedy +9, but SA erases advantage |
 | Voronoi cell SA guidance | 358 | 607 | Slight regression, too coarse |
 | Eliminate vt.expand() (bitfield lookup) | 386 | 651 | Binary search lookup same speed as bool array |
-| GPU batch 256 moves (Task 4) | — | — | Kernel ready, needs GPU hardware to benchmark |
+| GPU batch 64 moves | **399** | **661** | **+12 on k=100** — best of 64 per GPU step works! |
 | Pre-allocated new_sees buffer | 374 | 630 | Cache-unfriendly clear loop, reverted |
 
 ## Score: Full 9-Sub-Problem Competition Simulation
