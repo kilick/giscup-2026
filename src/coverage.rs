@@ -70,6 +70,20 @@ impl SampledBuilding {
             .sum();
         (visible_len / self.perimeter).min(1.0)
     }
+
+    /// Coverage from vis_count directly — avoids allocating a bool mask.
+    /// A sample is visible if its count > 0.
+    #[inline]
+    pub fn coverage_from_counts(&self, vis_count: &[u8]) -> f64 {
+        if self.perimeter < EPS {
+            return 0.0;
+        }
+        let visible_len: f64 = self.samples.iter().enumerate()
+            .filter(|&(s, _)| s < vis_count.len() && vis_count[s] > 0)
+            .map(|(_, &(_, w))| w)
+            .sum();
+        (visible_len / self.perimeter).min(1.0)
+    }
 }
 
 // ---------------------------------------------------------------------------

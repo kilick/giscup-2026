@@ -1032,8 +1032,7 @@ pub fn simulated_annealing(
     // Derive coverage and serviced from vis_count.
     let mut coverage: Vec<f64> = (0..n_buildings)
         .map(|b| {
-            let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-            sampled[b].coverage(&mask)
+            sampled[b].coverage_from_counts(&vis_count[b])
         })
         .collect();
     let mut serviced: Vec<bool> = coverage.iter().map(|&c| c >= tau).collect();
@@ -1250,8 +1249,7 @@ pub fn simulated_annealing(
 
                     // Recompute coverage and score
                     for b in 0..n_buildings {
-                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                        coverage[b] = sampled[b].coverage(&mask);
+                        coverage[b] = sampled[b].coverage_from_counts(&vis_count[b]);
                         serviced[b] = coverage[b] >= tau;
                     }
                     score = serviced.iter().filter(|&&s| s).count();
@@ -1400,8 +1398,7 @@ pub fn simulated_annealing(
                     }
                 }
                 if changed {
-                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                    let new_cov = sampled[b].coverage(&mask);
+                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                     let was = serviced[b];
                     let now = new_cov >= tau;
                     coverage[b] = new_cov;
@@ -1447,8 +1444,7 @@ pub fn simulated_annealing(
                         }
                     }
                     if changed {
-                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                        let new_cov = sampled[b].coverage(&mask);
+                        let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                         let was = serviced[b];
                         let now = new_cov >= tau;
                         coverage[b] = new_cov;
@@ -1547,8 +1543,7 @@ pub fn simulated_annealing(
                                     }
                                 }
                                 if changed {
-                                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                                    let new_cov = sampled[b].coverage(&mask);
+                                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                                     let was = serviced[b];
                                     let now = new_cov >= tau;
                                     coverage[b] = new_cov;
@@ -1746,8 +1741,7 @@ fn simulated_annealing_timed_inner(
 
     let mut coverage: Vec<f64> = (0..n_buildings)
         .map(|b| {
-            let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-            sampled[b].coverage(&mask)
+            sampled[b].coverage_from_counts(&vis_count[b])
         })
         .collect();
     let mut serviced: Vec<bool> = coverage.iter().map(|&c| c >= tau).collect();
@@ -1990,8 +1984,7 @@ fn simulated_annealing_timed_inner(
                     }
 
                     for b in 0..n_buildings {
-                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                        coverage[b] = sampled[b].coverage(&mask);
+                        coverage[b] = sampled[b].coverage_from_counts(&vis_count[b]);
                         serviced[b] = coverage[b] >= tau;
                     }
                     score = serviced.iter().filter(|&&s| s).count();
@@ -2172,8 +2165,7 @@ fn simulated_annealing_timed_inner(
                     }
                 }
                 if changed {
-                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                    let new_cov = sampled[b].coverage(&mask);
+                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                     let was = serviced[b];
                     let now = new_cov >= tau;
                     coverage[b] = new_cov;
@@ -2214,8 +2206,7 @@ fn simulated_annealing_timed_inner(
                         }
                     }
                     if changed {
-                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                        let new_cov = sampled[b].coverage(&mask);
+                        let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                         let was = serviced[b];
                         let now = new_cov >= tau;
                         coverage[b] = new_cov;
@@ -2311,8 +2302,7 @@ fn simulated_annealing_timed_inner(
                                     }
                                 }
                                 if changed {
-                                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                                    let new_cov = sampled[b].coverage(&mask);
+                                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                                     let was = serviced[b];
                                     let now = new_cov >= tau;
                                     coverage[b] = new_cov;
