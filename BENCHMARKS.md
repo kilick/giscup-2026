@@ -6,18 +6,18 @@ Tracking solver performance over time. All benchmarks on `data/competition_sim2.
 
 ```mermaid
 xychart-beta
-    title "SA Iterations per Second (k=100, τ=0.7)"
-    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
-    y-axis "iter/s" 0 --> 2500
-    line [500, 500, 760, 1800, 2100, 1492]
+    title "SA Move Evaluations per Second (k=100, τ=0.7)"
+    x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
+    y-axis "moves/s" 0 --> 100000
+    line [500, 500, 760, 1800, 2100, 95040]
 ```
 
 ```mermaid
 xychart-beta
-    title "SA Iterations per Second (k=50, τ=0.7)"
-    x-axis ["Apr 2: Baseline", "Apr 2: Cap workers", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
-    y-axis "iter/s" 0 --> 3500
-    line [600, 600, 1600, 2600, 3100, 1492]
+    title "SA Move Evaluations per Second (k=50, τ=0.7)"
+    x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
+    y-axis "moves/s" 0 --> 100000
+    line [600, 600, 1600, 2600, 3100, 95040]
 ```
 
 ### Raw Data
@@ -31,7 +31,7 @@ Dataset: competition_sim2.json, τ=0.7, 120s budget, seed 1.
 | Apr 3 | 11ee2fa | Sparse delta eval | ~1600 | ~760 | ~60K | ~55K |
 | Apr 3 | c043819 | + chain relocation 10%→3% | ~2600 | ~1800 | ~75K | ~90K |
 | Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | ~3100 | ~2100 | ~85K | ~95K |
-| Apr 4 | 9ccdea1 | **GPU batch SA (64 moves/iter, --gpu)** | **~1492** | **~1492** | **~45K** | **~45K** |
+| Apr 4 | 9ccdea1 | **GPU batch SA (64 moves/iter, --gpu)** | **1485×64** | **1485×64** | **~30K batches** | **~30K batches** |
 
 Note: GPU batch iter/s is lower than CPU, but each GPU iteration evaluates 64 candidate moves and picks the best. Measured: CPU=2075 iter/s (1 move each = 2075 moves/sec), GPU=1485 iter/s (64 moves each = **95,040 moves/sec**). 46× more moves evaluated. Score wins because "best of 64" finds better moves than random single-move.
 
