@@ -1492,7 +1492,7 @@ pub fn simulated_annealing(
             // Chain relocation: ~10% of accepted moves trigger a secondary move
             // for the most-overlapping antenna
             if swap_partner.is_none() && k >= 2 && !near_threshold.is_empty()
-                && rng.gen::<f64>() < 0.10
+                && rng.gen::<f64>() < 0.03
             {
                 // Find the antenna with most sample overlap with ant_idx's new position
                 let a_sees = &antenna_sees[ant_idx];
@@ -2261,7 +2261,7 @@ fn simulated_annealing_timed_inner(
             // Chain relocation: ~10% of accepted moves trigger a secondary move
             // for the most-overlapping antenna
             if swap_partner.is_none() && k >= 2 && !near_threshold.is_empty()
-                && rng.gen::<f64>() < 0.10
+                && rng.gen::<f64>() < 0.03
             {
                 let a_sees = &antenna_sees[ant_idx];
                 let mut best_overlap = 0u32;
