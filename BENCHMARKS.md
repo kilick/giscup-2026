@@ -72,6 +72,7 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Voronoi vertex candidates | 366 | 603 | Greedy +9, but SA erases advantage |
 | Voronoi cell SA guidance | 358 | 607 | Slight regression, too coarse |
 | Eliminate vt.expand() (bitfield lookup) | 386 | 651 | Binary search lookup same speed as bool array |
+| GPU batch 256 moves (Task 4) | — | — | Kernel ready, needs GPU hardware to benchmark |
 | Pre-allocated new_sees buffer | 374 | 630 | Cache-unfriendly clear loop, reverted |
 
 ## Score: Full 9-Sub-Problem Competition Simulation
