@@ -754,6 +754,12 @@ pub fn simulated_annealing_timed_gpu(
     let mut iter: u64 = 0;
     let mut gpu_errors: u32 = 0;
 
+    // Tabu list: prevent cycling by excluding recently accepted (antenna, candidate) pairs.
+    // Ring buffer of last 200 accepted moves.
+    let tabu_size = 200usize;
+    let mut tabu_list: Vec<(usize, usize)> = Vec::with_capacity(tabu_size);
+    let mut tabu_idx = 0usize;
+
     loop {
         if iter % 100 == 0 && iter > 0 {
             if Instant::now() >= deadline { break; }
@@ -821,10 +827,24 @@ pub fn simulated_annealing_timed_gpu(
         // pick the best. This gives "best of N" quality per step.
         let batch_size = 64usize; // moves per GPU batch
 
-        // Generate batch_size candidate moves
-        let mut batch_moves: Vec<(usize, usize, usize)> = Vec::with_capacity(batch_size); // (ant_idx, old_ci, new_ci)
-        for _ in 0..batch_size {
-            let ant = {
+        // Generate batch_size candidate moves with DIVERSITY enforcement:
+        // cycle through different antennas to avoid evaluating the same
+        // (antenna, direction) repeatedly. First k moves use each antenna once,
+        // remaining moves use redundancy-weighted selection.
+        let mut batch_moves: Vec<(usize, usize, usize)> = Vec::with_capacity(batch_size);
+        let mut used_pairs: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        // Shuffle antenna order for the round-robin portion
+        let mut ant_order: Vec<usize> = (0..k).collect();
+        for i in (1..k).rev() {
+            let j = rng.gen_range(0..=i);
+            ant_order.swap(i, j);
+        }
+        for move_i in 0..batch_size {
+            let ant = if move_i < k {
+                // Round-robin: try each antenna once
+                ant_order[move_i]
+            } else {
+                // Redundancy-weighted for remaining
                 let total = *redundancy_cumsum.last().unwrap_or(&1.0);
                 let r = rng.gen::<f64>() * total;
                 redundancy_cumsum.partition_point(|&c| c < r).min(k - 1)
@@ -840,9 +860,12 @@ pub fn simulated_annealing_timed_gpu(
             let old_ci = antenna_cand_idx[ant];
             let new_pos = candidates[new_ci].position;
             let old_pos = current_antennas[ant];
-            // Skip no-op moves
+            // Skip no-op moves, duplicate pairs, and tabu moves
             if (new_pos.x - old_pos.x).abs() > EPS || (new_pos.y - old_pos.y).abs() > EPS {
-                batch_moves.push((ant, old_ci, new_ci));
+                let pair = (ant, new_ci);
+                if used_pairs.insert(pair) && !tabu_list.contains(&pair) {
+                    batch_moves.push((ant, old_ci, new_ci));
+                }
             }
         }
         moves_total += batch_size as u64;
@@ -933,6 +956,14 @@ pub fn simulated_annealing_timed_gpu(
             current_antennas[ant_idx] = new_pos;
             antenna_cand_idx[ant_idx] = new_cand_idx;
             antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
+
+            // Record accepted move in tabu list (prevent cycling)
+            if tabu_list.len() < tabu_size {
+                tabu_list.push((ant_idx, new_cand_idx));
+            } else {
+                tabu_list[tabu_idx % tabu_size] = (ant_idx, new_cand_idx);
+            }
+            tabu_idx += 1;
 
             // No swap in batch mode — the batch picks the single best move
 
