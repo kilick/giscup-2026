@@ -782,7 +782,7 @@ fn solve_tiled(
     // Pre-compute tile adjacency and per-tile neighbor building lists.
     // These are purely geometric and don't depend on tau or k, so we
     // compute them once and reuse across all sub-problems.
-    let (cached_adjacency, cached_neighbor_blds, cached_vis_range) = if n_tiles > 1 {
+    let (_cached_adjacency, cached_neighbor_blds, cached_vis_range) = if n_tiles > 1 {
         let tile_w = tiles[0].bounds.2 - tiles[0].bounds.0;
         let tile_h = tiles[0].bounds.3 - tiles[0].bounds.1;
         let edge_tol = tile_w.max(tile_h) * 0.01;

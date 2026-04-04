@@ -67,32 +67,6 @@ impl CandidateGrid {
         best_ci
     }
 
-    /// Find the K nearest candidates to `(tx, ty)`, searching up to a 5x5 neighborhood.
-    /// Returns up to `k` candidate indices sorted by distance (nearest first).
-    pub fn nearest_k(&self, tx: f64, ty: f64, candidates: &[Candidate], k: usize) -> Vec<usize> {
-        let gx = (tx / self.cell_size).floor() as i32;
-        let gy = (ty / self.cell_size).floor() as i32;
-        // Search 3x3 first, expand to 5x5 if we don't find enough
-        let mut hits: Vec<(usize, f64)> = Vec::with_capacity(k * 2);
-        for &radius in &[1i32, 2] {
-            hits.clear();
-            for dx in -radius..=radius {
-                for dy in -radius..=radius {
-                    if let Some(cell) = self.cells.get(&(gx + dx, gy + dy)) {
-                        for &ci in cell {
-                            let d2 = (candidates[ci].position.x - tx).powi(2)
-                                    + (candidates[ci].position.y - ty).powi(2);
-                            hits.push((ci, d2));
-                        }
-                    }
-                }
-            }
-            if hits.len() >= k { break; }
-        }
-        hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        hits.truncate(k);
-        hits.into_iter().map(|(ci, _)| ci).collect()
-    }
 }
 
 /// SA restart strategy for the restart loop.
@@ -1651,6 +1625,8 @@ pub fn simulated_annealing(
 /// The cooling rate is auto-calibrated: after the first 1000 iterations, the
 /// iteration rate is measured and a cooling rate is computed so that temperature
 /// reaches near-zero (`T_min = 0.001`) at the deadline.
+/// Time-limited simulated annealing. Pass `seed: None` for non-deterministic,
+/// or `Some(seed)` for reproducible runs. Pass `lahc_length: 0` for standard SA.
 pub fn simulated_annealing_timed(
     initial: Solution,
     tau: f64,
@@ -1672,11 +1648,7 @@ pub fn simulated_annealing_timed(
     )
 }
 
-/// Seeded variant of `simulated_annealing_timed` for deterministic behavior.
-///
-/// Uses a `ChaCha8Rng` seeded from the given seed value instead of `thread_rng()`.
-/// This enables reproducible SA runs, which is essential for adaptive parallel
-/// search where we want to test different parameters independently.
+/// Seeded variant for deterministic/parallel SA runs.
 pub fn simulated_annealing_timed_seeded(
     initial: Solution,
     tau: f64,
@@ -2093,8 +2065,8 @@ fn simulated_annealing_timed_inner(
         if let Some(vt) = vis_table {
             // SPARSE PATH: only evaluate buildings reachable from old or new position
             let old_ci = antenna_cand_idx[ant_idx];
-            let old_entries = vt.entries_for(old_ci);
-            let new_entries = vt.entries_for(new_cand_idx);
+            let old_entries = vt.reachable(old_ci);
+            let new_entries = vt.reachable(new_cand_idx);
 
             // Collect union of affected building indices
             let mut affected_set: Vec<usize> = Vec::with_capacity(old_entries.len() + new_entries.len());

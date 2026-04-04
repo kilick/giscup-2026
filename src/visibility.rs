@@ -663,30 +663,6 @@ fn union_intervals(intervals: &[(f64, f64)]) -> Vec<(f64, f64)> {
     merged
 }
 
-/// Subtract a set of blocked intervals from a set of visible intervals.
-fn subtract_intervals(visible: &[(f64, f64)], blocked: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    if blocked.is_empty() { return visible.to_vec(); }
-    let blocked = union_intervals(blocked);
-    let mut result = Vec::new();
-
-    for &(mut v_start, v_end) in visible {
-        for &(b_start, b_end) in &blocked {
-            if b_start > v_end { break; } // no more blockers in range
-            if b_end < v_start { continue; } // blocker before this interval
-
-            // Blocker overlaps: keep the part before the blocker
-            if b_start > v_start + EPS {
-                result.push((v_start, b_start));
-            }
-            v_start = b_end; // advance past the blocker
-        }
-        if v_start < v_end - EPS {
-            result.push((v_start, v_end));
-        }
-    }
-    result
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
