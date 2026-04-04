@@ -817,69 +817,79 @@ pub fn simulated_annealing_timed_gpu(
             }
         }
 
-        // Pick antenna to move (weighted by redundancy)
-        let ant_idx = {
-            let total = *redundancy_cumsum.last().unwrap_or(&1.0);
-            let r = rng.gen::<f64>() * total;
-            redundancy_cumsum.partition_point(|&c| c < r).min(k - 1)
-        };
-        let cur_pos = current_antennas[ant_idx];
+        // ── GPU batch move evaluation: generate N moves, evaluate all on GPU,
+        // pick the best. This gives "best of N" quality per step.
+        let batch_size = 64usize; // moves per GPU batch
 
-        let (new_cand_idx, move_type_idx, swap_partner) = sa_pick_move(
-            cur_pos, ant_idx, k, temp, initial_temp,
-            candidates, &cands_by_building, &antenna_building,
-            &antenna_cand_idx,
-            &near_threshold, gap_building, &coverage, &vis_count, &antenna_sees,
-            &sampled, tau, levy_scale, &cand_grid, &mut rng,
-        );
-        moves_total += 1;
-        moves_by_type[move_type_idx] += 1;
+        // Generate batch_size candidate moves
+        let mut batch_moves: Vec<(usize, usize, usize)> = Vec::with_capacity(batch_size); // (ant_idx, old_ci, new_ci)
+        for _ in 0..batch_size {
+            let ant = {
+                let total = *redundancy_cumsum.last().unwrap_or(&1.0);
+                let r = rng.gen::<f64>() * total;
+                redundancy_cumsum.partition_point(|&c| c < r).min(k - 1)
+            };
+            let cur = current_antennas[ant];
+            let (new_ci, _mt, _sp) = sa_pick_move(
+                cur, ant, k, temp, initial_temp,
+                candidates, &cands_by_building, &antenna_building,
+                &antenna_cand_idx,
+                &near_threshold, gap_building, &coverage, &vis_count, &antenna_sees,
+                &sampled, tau, levy_scale, &cand_grid, &mut rng,
+            );
+            let old_ci = antenna_cand_idx[ant];
+            let new_pos = candidates[new_ci].position;
+            let old_pos = current_antennas[ant];
+            // Skip no-op moves
+            if (new_pos.x - old_pos.x).abs() > EPS || (new_pos.y - old_pos.y).abs() > EPS {
+                batch_moves.push((ant, old_ci, new_ci));
+            }
+        }
+        moves_total += batch_size as u64;
 
-        let new_pos = candidates[new_cand_idx].position;
-        let old_pos = current_antennas[ant_idx];
-        if (new_pos.x - old_pos.x).abs() < EPS && (new_pos.y - old_pos.y).abs() < EPS {
+        if batch_moves.is_empty() {
             temp *= cooling_rate;
             iter += 1;
             continue;
         }
 
-        // ── GPU delta evaluation ──────────────────────────────────────────
-        let old_cand_idx = antenna_cand_idx[ant_idx];
+        // Evaluate all moves on GPU in parallel
+        let gpu_pairs: Vec<(usize, usize)> = batch_moves.iter()
+            .map(|&(_, old_ci, new_ci)| (old_ci, new_ci))
+            .collect();
 
-        let (delta, frac_delta) = match gpu_state.eval_delta(old_cand_idx, new_cand_idx, tau) {
-            Ok(result) => (result.binary_delta as i64, result.frac_delta),
+        let results = match gpu_state.eval_delta_batch(&gpu_pairs, tau) {
+            Ok(r) => r,
             Err(e) => {
                 gpu_errors += 1;
                 if gpu_errors <= 3 {
-                    info!("GPU SA delta error ({}), falling back to CPU for this iteration", e);
+                    info!("GPU batch delta error ({}), skipping this batch", e);
                 }
-                // CPU fallback for this iteration
-                let new_sees = vis_table.expand(new_cand_idx, n_buildings);
-                let old_sees = &antenna_sees[ant_idx];
-                let mut delta: i64 = 0;
-                let mut frac_delta: f64 = 0.0;
-                for b in 0..n_buildings {
-                    if sampled[b].perimeter < EPS { continue; }
-                    let was_serviced = serviced[b];
-                    let mut new_vis_len = 0.0f64;
-                    for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
-                        let count = vis_count[b][s];
-                        let loses = old_sees[b][s] as u8;
-                        let gains = new_sees[b][s] as u8;
-                        let new_count = count.saturating_sub(loses) + gains;
-                        if new_count > 0 { new_vis_len += w; }
-                    }
-                    let new_cov = (new_vis_len / sampled[b].perimeter).min(1.0);
-                    let now_serviced = new_cov >= tau;
-                    if now_serviced && !was_serviced { delta += 1; }
-                    if !now_serviced && was_serviced { delta -= 1; }
-                    if !was_serviced { frac_delta += new_cov - coverage[b]; }
-                }
-                (delta, frac_delta)
+                temp *= cooling_rate;
+                iter += 1;
+                continue;
             }
         };
 
-        // Accept / reject
+        // Find the best move (highest effective_delta)
+        let mut best_idx = 0usize;
+        let mut best_eff = f64::NEG_INFINITY;
+        for (i, result) in results.iter().enumerate() {
+            let eff = result.binary_delta as f64 + result.frac_delta * 0.5;
+            if eff > best_eff {
+                best_eff = eff;
+                best_idx = i;
+            }
+        }
+
+        let (ant_idx, _old_cand_idx_unused, new_cand_idx) = batch_moves[best_idx];
+        let old_cand_idx = antenna_cand_idx[ant_idx];
+        let delta = results[best_idx].binary_delta as i64;
+        let frac_delta = results[best_idx].frac_delta;
+        let new_pos = candidates[new_cand_idx].position;
+        let _old_pos = current_antennas[ant_idx];
+
+        // Accept / reject with standard SA criterion on the best move
         let effective_delta = delta as f64 + frac_delta * 0.5;
         let accept = if effective_delta > 0.0 {
             true
@@ -890,7 +900,6 @@ pub fn simulated_annealing_timed_gpu(
 
         if accept {
             moves_accepted += 1;
-            accepted_by_type[move_type_idx] += 1;
 
             // Apply on GPU
             if let Err(e) = gpu_state.apply_move(old_cand_idx, new_cand_idx, tau) {
@@ -911,8 +920,7 @@ pub fn simulated_annealing_timed_gpu(
                     }
                 }
                 if changed {
-                    let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                    let new_cov = sampled[b].coverage(&mask);
+                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
                     let was = serviced[b];
                     let now = new_cov >= tau;
                     coverage[b] = new_cov;
@@ -926,45 +934,7 @@ pub fn simulated_annealing_timed_gpu(
             antenna_cand_idx[ant_idx] = new_cand_idx;
             antenna_building[ant_idx] = candidates[new_cand_idx].building_id;
 
-            // Swap partner (CPU, sync to GPU after)
-            if let Some(partner) = swap_partner {
-                let partner_cand = cand_grid.nearest(old_pos.x, old_pos.y, candidates,
-                    rng.gen_range(0..candidates.len()));
-                let partner_old_cand = antenna_cand_idx[partner];
-
-                // GPU apply for swap partner
-                if let Err(e) = gpu_state.apply_move(partner_old_cand, partner_cand, tau) {
-                    info!("GPU SA swap apply error: {}", e);
-                }
-
-                let partner_new_sees = vis_table.expand(partner_cand, n_buildings);
-                for b in 0..n_buildings {
-                    if sampled[b].perimeter < EPS { continue; }
-                    let mut changed = false;
-                    for s in 0..sampled[b].samples.len() {
-                        let o = antenna_sees[partner][b][s];
-                        let n = partner_new_sees[b][s];
-                        if o != n {
-                            if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        let mask: Vec<bool> = vis_count[b].iter().map(|&c| c > 0).collect();
-                        let new_cov = sampled[b].coverage(&mask);
-                        let was = serviced[b];
-                        let now = new_cov >= tau;
-                        coverage[b] = new_cov;
-                        serviced[b] = now;
-                        if now && !was { score += 1; }
-                        if !now && was { score -= 1; }
-                    }
-                }
-                antenna_sees[partner] = partner_new_sees;
-                current_antennas[partner] = old_pos;
-                antenna_cand_idx[partner] = partner_cand;
-                antenna_building[partner] = candidates[partner_cand].building_id;
-            }
+            // No swap in batch mode — the batch picks the single best move
 
             if score > best_score {
                 best_score = score;
