@@ -6,19 +6,23 @@ Tracking solver performance over time. All benchmarks on `data/competition_sim2.
 
 ```mermaid
 xychart-beta
-    title "SA Move Evaluations per Second (k=100, τ=0.7)"
+    title "SA Move Evaluations/sec — log scale (k=100, τ=0.7)"
     x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
-    y-axis "moves/s" 0 --> 100000
-    line [500, 500, 760, 1800, 2100, 95040]
+    y-axis "log10(moves/s)" 2 --> 5
+    line [2.70, 2.70, 2.88, 3.26, 3.32, 4.98]
 ```
+
+> Y-axis: 2.7=500, 3.0=1K, 3.3=2K, 4.0=10K, 5.0=100K moves/sec
 
 ```mermaid
 xychart-beta
-    title "SA Move Evaluations per Second (k=50, τ=0.7)"
+    title "SA Move Evaluations/sec — log scale (k=50, τ=0.7)"
     x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
-    y-axis "moves/s" 0 --> 100000
-    line [600, 600, 1600, 2600, 3100, 95040]
+    y-axis "log10(moves/s)" 2 --> 5
+    line [2.78, 2.78, 3.20, 3.41, 3.49, 4.98]
 ```
+
+> Y-axis: 2.8=600, 3.2=1.6K, 3.5=3.1K, 5.0=95K moves/sec
 
 ### Raw Data
 
