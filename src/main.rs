@@ -2839,8 +2839,13 @@ fn main() {
                 timer.start(format!("Verify+rescue τ={tau} k={k}"));
                 // Run verification rescue: exact verify + targeted antenna
                 // adjustment for borderline buildings
-                let rescue_deadline = global_deadline.unwrap_or_else(||
-                    Instant::now() + std::time::Duration::from_secs(remaining_secs.min(30))
+                // Cap verification rescue at 60s per sub-problem. The rescue only
+                // saves ~1-3 buildings but previously consumed 40+ minutes total.
+                // Time is better spent on parallel SA improvement.
+                let rescue_cap = std::time::Duration::from_secs(60);
+                let rescue_deadline = std::cmp::min(
+                    global_deadline.unwrap_or_else(|| Instant::now() + rescue_cap),
+                    Instant::now() + rescue_cap,
                 );
                 let rescued = verification_rescue(
                     solution.clone(), tau, &buildings, &candidates, &rtree,
