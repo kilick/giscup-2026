@@ -104,6 +104,16 @@ Dataset: competition_sim2.json, 30 min/sub (16200s total).
 | Apr 4 | 412a12d | Yes | 919 | 1323 | 1500 | 655 | 1085 | 1478 | 405 | 683 | 1176 | 9224 | 9221/9224 |
 | **Apr 5** | **9f65d72** | **Yes** | **919** | **1341** | **1500** | **668** | **1074** | **1472** | **405** | **691** | **1185** | **9255** | **9250/9248** |
 
+## Score: Concave Buildings (realistic shapes, τ=0.7)
+
+Dataset: competition_concave.json (1500 buildings, 40% L/T/U shapes, seed 5555), GPU, 120s, 3-run mean.
+
+| Dataset | k=50 | k=100 | Notes |
+|---------|------|-------|-------|
+| Convex only (sim2) | 392 | 664 | All 4-vertex rectangles |
+| **40% concave** | **231** | **443** | L/T/U shapes, realistic distribution |
+| **Drop** | **-41%** | **-33%** | Concave self-occlusion makes coverage harder |
+
 ## Score: Large Dataset (10K buildings, τ=0.7)
 
 Dataset: large_10k.json (10000 buildings, 15 clusters, rotated, seed 10000), 300s budget.
