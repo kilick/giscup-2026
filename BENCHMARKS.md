@@ -88,6 +88,7 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Cooling schedule t_min=0.01 | — | 674 | No improvement, auto-calibration already optimal |
 | SPU 4.0 (vs 3.0 default) | — | 670 | Slower precompute outweighs accuracy gain |
 | --auto vs --spacing 5.0 | — | 676 vs 680 | Within noise, auto config is sound |
+| **GPU tiled SA (10K buildings)** | — | **1354 vs 1052** | **+302 (+29%) on large dataset** |
 | Pre-allocated new_sees buffer | 374 | 630 | Cache-unfriendly clear loop, reverted |
 
 ## Score: Full 9-Sub-Problem Competition Simulation
