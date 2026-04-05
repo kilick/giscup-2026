@@ -81,6 +81,11 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Voronoi cell SA guidance | 358 | 607 | Slight regression, too coarse |
 | Eliminate vt.expand() (bitfield lookup) | 386 | 651 | Binary search lookup same speed as bool array |
 | GPU batch 64 moves | **399** | **661** | **+12 on k=100** — best of 64 per GPU step works! |
+| GPU batch 128 moves | 396 | 670 | Slightly worse than 64 — fewer total batches |
+| GPU batch 256 moves | 399 | 678 | Marginal vs 64, within noise |
+| GPU batch 32 moves | 396 | 663 | Worse — too few moves per batch |
+| Exact verify claims | — | — | Too aggressive: drops 100+ buildings, worse than 3 FPs |
+| Cooling schedule t_min=0.01 | — | 674 | No improvement, auto-calibration already optimal |
 | Pre-allocated new_sees buffer | 374 | 630 | Cache-unfriendly clear loop, reverted |
 
 ## Score: Full 9-Sub-Problem Competition Simulation
