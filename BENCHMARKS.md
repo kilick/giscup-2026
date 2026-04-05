@@ -7,9 +7,9 @@ Tracking solver performance over time. All benchmarks on `data/competition_sim2.
 ```mermaid
 xychart-beta
     title "SA Move Evaluations/sec — log scale (k=100, τ=0.7)"
-    x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
+    x-axis ["Baseline", "Cap wkrs", "Sparse", "Chain3%", "No-mask", "GPU×64", "Latest"]
     y-axis "log10(moves/s)" 2 --> 5
-    line [2.70, 2.70, 2.88, 3.26, 3.32, 4.98]
+    line [2.70, 2.70, 2.88, 3.26, 3.32, 4.98, 4.87]
 ```
 
 > Y-axis: 2.7=500, 3.0=1K, 3.3=2K, 4.0=10K, 5.0=100K moves/sec
@@ -17,9 +17,9 @@ xychart-beta
 ```mermaid
 xychart-beta
     title "SA Move Evaluations/sec — log scale (k=50, τ=0.7)"
-    x-axis ["Baseline", "Cap workers", "Sparse delta", "Chain 3%", "No-mask", "GPU×64"]
+    x-axis ["Baseline", "Cap wkrs", "Sparse", "Chain3%", "No-mask", "GPU×64", "Latest"]
     y-axis "log10(moves/s)" 2 --> 5
-    line [2.78, 2.78, 3.20, 3.41, 3.49, 4.98]
+    line [2.78, 2.78, 3.20, 3.41, 3.49, 4.98, 4.86]
 ```
 
 > Y-axis: 2.8=600, 3.2=1.6K, 3.5=3.1K, 5.0=95K moves/sec
@@ -35,7 +35,8 @@ Dataset: competition_sim2.json, τ=0.7, 120s budget, seed 1.
 | Apr 3 | 11ee2fa | Sparse delta eval | ~1600 | ~760 | ~60K | ~55K |
 | Apr 3 | c043819 | + chain relocation 10%→3% | ~2600 | ~1800 | ~75K | ~90K |
 | Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | ~3100 | ~2100 | ~85K | ~95K |
-| Apr 4 | 9ccdea1 | **GPU batch SA (64 moves/iter, --gpu)** | **1485×64** | **1485×64** | **~30K batches** | **~30K batches** |
+| Apr 4 | 9ccdea1 | GPU batch SA (64 moves/iter, --gpu) | 1136×64 | 1154×64 | ~17K batches | ~25K batches |
+| **Apr 5** | **732841e** | **+ tiled GPU + rescue cap + GRASP** | **1128×64** | **1154×64** | **~17K batches** | **~25K batches** |
 
 Note: GPU batch iter/s is lower than CPU, but each GPU iteration evaluates 64 candidate moves and picks the best. Measured: CPU=2075 iter/s (1 move each = 2075 moves/sec), GPU=1485 iter/s (64 moves each = **95,040 moves/sec**). 46× more moves evaluated. Score wins because "best of 64" finds better moves than random single-move.
 
@@ -46,17 +47,17 @@ Tried and reverted: pre-allocated buffer (~1700/~830 iter/s) — cache-unfriendl
 ```mermaid
 xychart-beta
     title "Score: τ=0.7 k=100 (3-run mean, 120s budget)"
-    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
+    x-axis ["Baseline", "Sparse", "Chain3%", "No-mask", "GPU batch", "Diverse+Tabu", "Latest"]
     y-axis "Buildings serviced" 580 --> 680
-    line [611, 634, 642, 649, 661]
+    line [611, 634, 642, 649, 661, 669, 664]
 ```
 
 ```mermaid
 xychart-beta
     title "Score: τ=0.7 k=50 (3-run mean, 120s budget)"
-    x-axis ["Apr 2: Baseline", "Apr 3: Sparse delta", "Apr 3: + Chain 3%", "Apr 4: No-mask", "Apr 4: GPU batch"]
+    x-axis ["Baseline", "Sparse", "Chain3%", "No-mask", "GPU batch", "Diverse+Tabu", "Latest"]
     y-axis "Buildings serviced" 340 --> 420
-    line [366, 382, 394, 379, 399]
+    line [366, 382, 394, 379, 399, 396, 392]
 ```
 
 ### Raw Data
@@ -69,7 +70,9 @@ Dataset: competition_sim2.json, 120s budget, 3-run mean (seeds 1,2,3).
 | Apr 3 | 11ee2fa | Sparse delta eval | 382 | 634 |
 | Apr 3 | c043819 | + chain 10%→3% | 394 | 642 |
 | Apr 4 | 04153f4 | + no-mask (coverage_from_counts) | 379 | 649 |
-| Apr 4 | 9ccdea1 | **+ GPU batch SA (best of 64, --gpu)** | **399** | **661** |
+| Apr 4 | 9ccdea1 | + GPU batch SA (best of 64, --gpu) | 399 | 661 |
+| Apr 4 | 50d1636 | + diversity + tabu | 396 | 669 |
+| **Apr 5** | **732841e** | **+ tiled GPU + rescue cap + GRASP** | **392** | **664** |
 
 ### Tried and Discarded
 
@@ -99,6 +102,17 @@ Dataset: competition_sim2.json, 30 min/sub (16200s total).
 |------|--------|-----|-----------|------------|------------|-----------|------------|------------|-----------|------------|------------|-------|----------|
 | Apr 2 | 26afc59 | No | 917 | 1331 | 1500 | 648 | 1041 | 1457 | 399 | 666 | 1118 | 9077 | 9073/9077 |
 | **Apr 4** | **412a12d** | **Yes** | **919** | **1323** | **1500** | **655** | **1085** | **1478** | **405** | **683** | **1176** | **9224** | **9221/9224** |
+
+## Score: Large Dataset (10K buildings, τ=0.7)
+
+Dataset: large_10k.json (10000 buildings, 15 clusters, rotated, seed 10000), 300s budget.
+
+| Date | Commit | GPU | k=50 | k=100 | k=200 |
+|------|--------|-----|------|-------|-------|
+| Apr 5 | 452c18f | No | — | — | 1052 |
+| **Apr 5** | **732841e** | **Yes** | **249** | **530** | **1354** |
+
+GPU tiled SA: 5000-7600 iter/s per tile (batch=64), 29% improvement on k=200 vs CPU.
 
 ## Verification Accuracy
 
