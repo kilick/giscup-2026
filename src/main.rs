@@ -1195,11 +1195,12 @@ fn solve_tiled(
                     // number of imperfect tiles is small enough that sequential
                     // GPU processing beats parallel CPU.
                     //
-                    // Heuristic: use GPU when n_imperfect <= num_cpus (the GPU's
-                    // per-tile speedup compensates for lack of parallelism).
-                    // Otherwise use CPU parallel — more rounds > faster iterations.
+                    // GPU batch SA evaluates 64 moves/step (46x throughput) but
+                    // processes tiles sequentially. Use GPU when tiles are few enough
+                    // that sequential GPU beats parallel CPU. With batch mode, GPU
+                    // wins even with more tiles than before.
                     let num_cpus = rayon::current_num_threads();
-                    let _use_gpu_sa = gpu && imperfect_tiles.len() <= num_cpus;
+                    let _use_gpu_sa = gpu && imperfect_tiles.len() <= num_cpus * 3;
 
                     // Helper closure to build SA input for a tile
                     let build_sa_input = |ti: usize| -> Option<(usize, optimizer::Solution, Instant)> {
@@ -1247,7 +1248,7 @@ fn solve_tiled(
                         // Each tile initializes GpuSaState, runs SA, then drops it.
                         // Used when few tiles remain — GPU's ~2.5x per-tile speedup
                         // beats CPU parallelism when tiles <= num_cpus.
-                        info!("  Using GPU SA for {} tiles (sequential, ~2.5x per-tile speedup)",
+                        info!("  Using GPU batch SA for {} tiles (sequential, batch=64 moves/step)",
                             imperfect_tiles.len());
                         imperfect_tiles.iter()
                             .filter_map(|&ti| {
@@ -2372,10 +2373,12 @@ fn main() {
     // Skip for large datasets where GRASP is too slow to be useful.
     // ========================================================================
 
-    let skip_grasp = n >= 5000;
+    // GRASP skip threshold: the tiled solver handles datasets >= tile_threshold
+    // with its own greedy, so GRASP only applies to the monolithic path.
+    let skip_grasp = n >= effective_tile_threshold;
     let use_grasp_budget = effective_grasp_budget > 0.0;
     if skip_grasp {
-        info!("=== Phase 2: Skipping GRASP (n={} >= 5000, too slow for large datasets) ===", n);
+        info!("=== Phase 2: Skipping GRASP (tiled solver, n={}) ===", n);
     }
 
     if !skip_grasp && (!use_time_budget || global_deadline.map(|dl| Instant::now() < dl).unwrap_or(true)) {
@@ -3144,6 +3147,7 @@ fn main() {
             let mut handles = Vec::new();
             let cli_seed = args.seed;
             let use_gpu = args.gpu;
+            let is_tiled = n >= effective_tile_threshold;
             for worker_id in 0..n_workers {
                 let sched = Arc::clone(&sched);
                 let bldgs = Arc::clone(&buildings_arc);
@@ -3180,10 +3184,10 @@ fn main() {
                         let phase_deadline = sched.phase_deadline();
 
                         // Choose restart strategy:
-                        // For large datasets (n >= 5000), skip GRASP/perturb
-                        // (they use CoverageState which is O(n*k) and too slow).
-                        // Just run SA from the existing best each time.
-                        let start_solution = if bldgs.len() >= 5000 || phases_run == 0 {
+                        // For tiled datasets, skip GRASP/perturb (they need the full
+                        // global vis_table, not available in the parallel phase).
+                        // For monolithic (<= tile_threshold), use GRASP/perturb restarts.
+                        let start_solution = if is_tiled || phases_run == 0 {
                             solution
                         } else {
                             use rand::Rng;
