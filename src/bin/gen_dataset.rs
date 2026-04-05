@@ -141,6 +141,71 @@ fn project(verts: &[[f64; 2]], ax: f64, ay: f64) -> (f64, f64) {
     (mn, mx)
 }
 
+/// Generate a concave building footprint (L-shape, T-shape, or U-shape).
+/// Returns vertices in CCW order, centered at (cx, cy) and rotated by angle.
+fn gen_concave_building(
+    cx: f64, cy: f64, w: f64, h: f64, angle: f64,
+    shape_type: u8, // 0=L, 1=T, 2=U
+) -> Vec<[f64; 2]> {
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    // notch_frac controls how much of the building is "cut out" (0.3-0.5)
+    let nf = 0.4;
+
+    // Generate local-space vertices (CCW) for each shape type
+    let local_verts: Vec<[f64; 2]> = match shape_type {
+        0 => {
+            // L-shape: rectangle with upper-right corner cut out
+            // 6 vertices
+            vec![
+                [-hw, -hh],
+                [hw, -hh],
+                [hw, -hh + hh * (1.0 - nf)],
+                [-hw + hw * (1.0 - nf), -hh + hh * (1.0 - nf)],
+                [-hw + hw * (1.0 - nf), hh],
+                [-hw, hh],
+            ]
+        }
+        1 => {
+            // T-shape: rectangle with both bottom corners cut out
+            // 8 vertices
+            let arm_w = hw * nf;
+            vec![
+                [-arm_w, -hh],
+                [arm_w, -hh],
+                [arm_w, -hh + hh],
+                [hw, -hh + hh],
+                [hw, hh],
+                [-hw, hh],
+                [-hw, -hh + hh],
+                [-arm_w, -hh + hh],
+            ]
+        }
+        _ => {
+            // U-shape: rectangle with center-top cut out
+            // 8 vertices
+            let gap_w = hw * nf;
+            let gap_h = hh * nf;
+            vec![
+                [-hw, -hh],
+                [hw, -hh],
+                [hw, hh],
+                [gap_w, hh],
+                [gap_w, hh - gap_h],
+                [-gap_w, hh - gap_h],
+                [-gap_w, hh],
+                [-hw, hh],
+            ]
+        }
+    };
+
+    // Rotate and translate
+    let (sa, ca) = angle.sin_cos();
+    local_verts.iter().map(|&[lx, ly]| {
+        [cx + lx * ca - ly * sa, cy + lx * sa + ly * ca]
+    }).collect()
+}
+
 fn sat_overlap(a: &Rect, b: &Rect) -> bool {
     // Test 4 axes: normals of each edge of both rectangles
     let axes: [[f64; 2]; 4] = {
@@ -264,11 +329,18 @@ fn main() {
                 continue;
             }
 
-            // Accept
+            // Accept — 40% of buildings are concave (L/T/U shapes)
             let id = buildings.len();
-            let coords: Vec<[f64; 2]> = rect.vertices.iter().map(|&v| v).collect();
+            let concave_roll: f64 = rng.gen();
+            let coords: Vec<[f64; 2]> = if concave_roll < 0.40 {
+                // Generate a concave shape using the same bounding rect for overlap testing
+                let shape_type = (rng.gen_range(0u8..3)) as u8;
+                gen_concave_building(cx, cy, w, h, angle, shape_type)
+            } else {
+                rect.vertices.iter().map(|&v| v).collect()
+            };
             buildings.push(BuildingRecord { id, coordinates: coords });
-            placed.push(rect);
+            placed.push(rect); // Use the bounding rect for overlap checking
             placed_this = true;
             break;
         }
