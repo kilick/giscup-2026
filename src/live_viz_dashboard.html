@@ -171,6 +171,7 @@ let prevTauK = "";
 let prevPhase = "";
 let prevRestartNum = -1;
 let prevBest = 0;
+let phaseStartScore = 0;
 let prevCoverage = null;
 let frameCount = 0;
 
@@ -242,11 +243,19 @@ function connect() {
     const idx = history.length;
     history.push({ iter: d.iter, score: d.score, best: d.best, temp: d.temp, elapsed: d.elapsed });
 
-    // Event markers
+    // Event markers — phase transitions with score delta
     if (d.phase !== prevPhase) {
-      const label = d.phase === "sa_restart" ? `restart #${d.restart_num||0}` : d.phase === "sa_timed" ? "SA timed" : d.phase.toUpperCase();
-      events.push({ idx, label, color: "#f8a" });
+      const gain = phaseStartScore > 0 ? d.best - phaseStartScore : 0;
+      const gainStr = gain > 0 ? ` +${gain}` : "";
+      // Short phase label for the chart marker
+      const shortLabel = {
+        "greedy":"Greedy", "grasp":"GRASP", "sa":"SA", "sa_timed":"SA",
+        "cross_pollinate":"X-poll", "corridor":"Corridor",
+        "verify_rescue":"Verify", "parallel_sa":"Par.SA", "sa_restart":"Restart"
+      }[d.phase] || d.phase;
+      events.push({ idx, label: shortLabel + gainStr, color: "#f8a" });
       prevPhase = d.phase;
+      phaseStartScore = d.best;
     }
     if (d.restart_num !== undefined && d.restart_num !== prevRestartNum && prevRestartNum >= 0) {
       events.push({ idx, label: `restart #${d.restart_num}`, color: "#f8a" });
@@ -754,10 +763,10 @@ function updateHeader(d) {
 }
 
 function updateStatus(d) {
-  const phase = d.phase === "sa_restart" ? `SA restart #${d.restart_num||0}` : d.phase.replace("_"," ").toUpperCase();
+  const phaseDesc = d.phase_desc || d.phase.replace("_"," ").toUpperCase();
   const el = document.getElementById("status");
   el.innerHTML =
-    `<span class="label">Phase</span> <span class="val">${phase}</span><span class="sep">│</span>` +
+    `<span class="label">Phase</span> <span class="val" style="color:#8df">${phaseDesc}</span><span class="sep">│</span>` +
     `<span class="label">τ=</span><span class="val">${d.tau}</span> <span class="label">k=</span><span class="val">${d.k}</span><span class="sep">│</span>` +
     `<span class="label">Iter</span> <span class="val">${fmtK(d.iter)}</span><span class="sep">│</span>` +
     `<span class="label">Score</span> <span class="val">${d.score}/${d.n}</span><span class="sep">│</span>` +

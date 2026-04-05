@@ -83,17 +83,44 @@ pub struct VizSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum VizPhase {
+    Greedy,
+    GRASP,
     SA,
     SATimed,
     SARestart { restart_num: u32 },
+    CrossPollination,
+    Corridor,
+    VerificationRescue,
+    ParallelSA,
 }
 
 impl VizPhase {
     fn as_str(&self) -> &'static str {
         match self {
+            VizPhase::Greedy => "greedy",
+            VizPhase::GRASP => "grasp",
             VizPhase::SA => "sa",
             VizPhase::SATimed => "sa_timed",
             VizPhase::SARestart { .. } => "sa_restart",
+            VizPhase::CrossPollination => "cross_pollinate",
+            VizPhase::Corridor => "corridor",
+            VizPhase::VerificationRescue => "verify_rescue",
+            VizPhase::ParallelSA => "parallel_sa",
+        }
+    }
+
+    /// Human-readable description for the dashboard
+    pub fn description(&self) -> &'static str {
+        match self {
+            VizPhase::Greedy => "1. Greedy — placing antennas by marginal gain",
+            VizPhase::GRASP => "2. GRASP — randomized multi-start construction",
+            VizPhase::SA => "3. SA — simulated annealing refinement",
+            VizPhase::SATimed => "3. SA — simulated annealing (timed)",
+            VizPhase::SARestart { .. } => "3. SA — restart with perturbation",
+            VizPhase::CrossPollination => "3a. Cross-pollination — seed from larger-k",
+            VizPhase::Corridor => "3b. Corridor — re-optimize 3 antennas at a time",
+            VizPhase::VerificationRescue => "4. Verify — exact check + rescue borderline",
+            VizPhase::ParallelSA => "5. Parallel SA — multi-worker improvement",
         }
     }
 }
@@ -104,7 +131,7 @@ impl VizSnapshot {
     pub fn to_json(&self) -> String {
         let mut s = String::with_capacity(4096);
         s.push('{');
-        write!(s, "\"phase\":\"{}\",", self.phase.as_str()).unwrap();
+        write!(s, "\"phase\":\"{}\",\"phase_desc\":\"{}\",", self.phase.as_str(), self.phase.description()).unwrap();
         match &self.phase {
             VizPhase::SARestart { restart_num } => {
                 write!(s, "\"restart_num\":{},", restart_num).unwrap();
