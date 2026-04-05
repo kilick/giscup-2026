@@ -69,6 +69,16 @@ pub struct VizSnapshot {
     pub newly_serviced: u32,
     /// Time budget in seconds (0 = not set)
     pub time_budget: f64,
+    /// Recent accepted move deltas (for understanding acceptance patterns).
+    /// Each entry: (binary_delta, frac_delta, temperature, accepted)
+    pub recent_deltas: Vec<(i64, f64, f64, bool)>,
+    /// Per-antenna "uniqueness" — fraction of samples only this antenna covers.
+    /// High = critical antenna, low = redundant.
+    pub antenna_uniqueness: Vec<f64>,
+    /// Count of near-threshold buildings (coverage in [τ-0.2, τ))
+    pub near_threshold_count: usize,
+    /// Count of stagnant iterations (no improvement)
+    pub stagnant_iters: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +157,30 @@ impl VizSnapshot {
         }
         if self.time_budget > 0.0 {
             write!(s, ",\"time_budget\":{:.1}", self.time_budget).unwrap();
+        }
+
+        // Search state for understanding exploration behavior
+        write!(s, ",\"near_threshold\":{},\"stagnant\":{}",
+            self.near_threshold_count, self.stagnant_iters).unwrap();
+
+        // Antenna uniqueness (how critical each antenna is)
+        if !self.antenna_uniqueness.is_empty() {
+            s.push_str(",\"uniqueness\":[");
+            for (i, &u) in self.antenna_uniqueness.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                write!(s, "{:.3}", u).unwrap();
+            }
+            s.push(']');
+        }
+
+        // Recent deltas (last N accepted/rejected moves for pattern analysis)
+        if !self.recent_deltas.is_empty() {
+            s.push_str(",\"deltas\":[");
+            for (i, &(bd, fd, temp, acc)) in self.recent_deltas.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                write!(s, "[{},{:.4},{:.4},{}]", bd, fd, temp, if acc { 1 } else { 0 }).unwrap();
+            }
+            s.push(']');
         }
 
         // Tiles (optional, sent when tiling is active)

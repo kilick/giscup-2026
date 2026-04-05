@@ -1593,6 +1593,8 @@ pub fn simulated_annealing(
                 levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
                 tiles: None,
                 last_move: None, newly_serviced: 0, time_budget: 0.0,
+                recent_deltas: Vec::new(), antenna_uniqueness: Vec::new(),
+                near_threshold_count: 0, stagnant_iters: 0,
             });
         }}
     }
@@ -1812,6 +1814,13 @@ fn simulated_annealing_timed_inner(
     let mut calibrated = false;
     let calibration_start = Instant::now();
     let mut iter: u64 = 0;
+
+    // Tracking for live viz
+    let mut last_accepted_move: Option<([f64; 2], [f64; 2], u8)> = None;
+    let mut viz_newly_serviced: u32 = 0;
+    let mut recent_deltas: Vec<(i64, f64, f64, bool)> = Vec::new();
+    let recent_deltas_cap = 50usize;
+    let mut stagnant_iters: u64 = 0;
 
     loop {
         // Check deadline every 100 iterations to avoid syscall overhead
@@ -2143,9 +2152,18 @@ fn simulated_annealing_timed_inner(
             }
         };
 
+        // Track delta for live viz
+        if recent_deltas.len() >= recent_deltas_cap { recent_deltas.remove(0); }
+        recent_deltas.push((delta, frac_delta, temp, accept));
+
         if accept {
             moves_accepted += 1;
             accepted_by_type[move_type_idx] += 1;
+
+            // Track for viz
+            let old_pos = current_antennas[ant_idx];
+            last_accepted_move = Some(([old_pos.x, old_pos.y], [new_pos.x, new_pos.y], move_type_idx as u8));
+            stagnant_iters = 0;
 
             if use_lahc {
                 lahc_buffer[lahc_idx % lahc_length] = new_effective_score;
@@ -2328,6 +2346,10 @@ fn simulated_annealing_timed_inner(
             }
         }
 
+        if !accept {
+            stagnant_iters += 1;
+        }
+
         temp *= cooling_rate;
         iter += 1;
 
@@ -2341,6 +2363,21 @@ fn simulated_annealing_timed_inner(
 
         // Live visualization snapshot (check throttle before allocating)
         if let Some(viz) = viz { if viz.should_send() {
+            // Compute per-antenna uniqueness for viz
+            let viz_uniqueness: Vec<f64> = (0..k).map(|a| {
+                let mut unique = 0u32;
+                let mut total = 0u32;
+                for b in 0..n_buildings {
+                    for (s, &sees) in antenna_sees[a][b].iter().enumerate() {
+                        if sees {
+                            total += 1;
+                            if vis_count[b][s] == 1 { unique += 1; }
+                        }
+                    }
+                }
+                if total > 0 { unique as f64 / total as f64 } else { 0.0 }
+            }).collect();
+
             viz.try_send(VizSnapshot {
                 tau, k,
                 phase: VizPhase::SATimed,
@@ -2353,8 +2390,15 @@ fn simulated_annealing_timed_inner(
                 elapsed_secs: sa_start.elapsed().as_secs_f64(),
                 levy_scale: if levy_scale > 0.0 { levy_scale * (temp / initial_temp).max(0.01) } else { 0.0 },
                 tiles: None,
-                last_move: None, newly_serviced: 0, time_budget: 0.0,
+                last_move: last_accepted_move.take(),
+                newly_serviced: viz_newly_serviced,
+                time_budget: 0.0,
+                recent_deltas: recent_deltas.clone(),
+                antenna_uniqueness: viz_uniqueness,
+                near_threshold_count: near_threshold.len(),
+                stagnant_iters,
             });
+            viz_newly_serviced = 0;
         }}
     }
 
@@ -2600,6 +2644,8 @@ pub fn sa_restart_loop(
                 levy_scale: 0.0,
                 tiles: None,
                 last_move: None, newly_serviced: 0, time_budget: 0.0,
+                recent_deltas: Vec::new(), antenna_uniqueness: Vec::new(),
+                near_threshold_count: 0, stagnant_iters: 0,
             });
         }
 
@@ -3373,6 +3419,8 @@ pub fn corridor_refinement(
                     levy_scale: 0.0,
                     tiles: None,
                     last_move: None, newly_serviced: 0, time_budget: 0.0,
+                recent_deltas: Vec::new(), antenna_uniqueness: Vec::new(),
+                near_threshold_count: 0, stagnant_iters: 0,
                 });
             }
         } else {

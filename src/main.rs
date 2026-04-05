@@ -485,6 +485,8 @@ fn solve_tiled(
             elapsed_secs: 0.0, levy_scale: 0.0,
             tiles: Some(viz_tiles),
             last_move: None, newly_serviced: 0, time_budget: 0.0,
+            recent_deltas: Vec::new(), antenna_uniqueness: Vec::new(),
+            near_threshold_count: 0, stagnant_iters: 0,
         });
     }
 

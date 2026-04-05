@@ -122,6 +122,20 @@
       </div>
       <canvas id="heatmap"></canvas>
     </div>
+    <div class="panel" id="delta-panel">
+      <div class="panel-head">
+        <span class="panel-title">Move Deltas (recent 50)</span>
+        <span class="panel-badge" id="delta-badge"></span>
+      </div>
+      <canvas id="deltas"></canvas>
+    </div>
+    <div class="panel" id="unique-panel">
+      <div class="panel-head">
+        <span class="panel-title">Antenna Uniqueness</span>
+        <span class="panel-badge" id="unique-badge"></span>
+      </div>
+      <canvas id="uniqueness"></canvas>
+    </div>
   </div>
 </div>
 
@@ -301,10 +315,12 @@ const mapCv = document.getElementById("map"), mapCtx = mapCv.getContext("2d");
 const chartCv = document.getElementById("chart"), chartCtx = chartCv.getContext("2d");
 const covCv = document.getElementById("covdist"), covCtx = covCv.getContext("2d");
 const hmCv = document.getElementById("heatmap"), hmCtx = hmCv.getContext("2d");
+const deltaCv = document.getElementById("deltas"), deltaCtx = deltaCv.getContext("2d");
+const uniqCv = document.getElementById("uniqueness"), uniqCtx = uniqCv.getContext("2d");
 
 const REF_SIZE = TX_BASE.pad * 2 + TX_BASE.draw_h;
 function resizeCanvases() {
-  [mapCv, chartCv, covCv, hmCv].forEach(cv => {
+  [mapCv, chartCv, covCv, hmCv, deltaCv, uniqCv].forEach(cv => {
     const r = cv.getBoundingClientRect();
     cv.width = Math.round(r.width * devicePixelRatio);
     cv.height = Math.round(r.height * devicePixelRatio);
@@ -649,6 +665,80 @@ function drawHeatmap(d) {
   document.getElementById("hm-badge").textContent = `${serviced}/${n} serviced`;
 }
 
+// ─── Delta scatter: shows recent move deltas ───────────────────────────
+function drawDeltas(d) {
+  const W = deltaCv.width/devicePixelRatio, H = deltaCv.height/devicePixelRatio;
+  const pad={l:30,r:8,t:8,b:18}; const pw=W-pad.l-pad.r, ph=H-pad.t-pad.b;
+  deltaCtx.fillStyle="#0e0e1e"; deltaCtx.fillRect(0,0,W,H);
+  const deltas = d.deltas||[]; if (!deltas.length) return;
+
+  // Each delta: [binary_delta, frac_delta, temperature, accepted]
+  // X axis: index (time), Y axis: effective delta (binary + frac*0.5)
+  const effDeltas = deltas.map(([bd,fd,t,a]) => ({eff: bd + fd*0.5, acc: a, temp: t}));
+  const maxAbs = Math.max(0.1, ...effDeltas.map(e => Math.abs(e.eff)));
+
+  // Grid
+  deltaCtx.strokeStyle="rgba(255,255,255,0.08)"; deltaCtx.lineWidth=0.5;
+  const zeroY = pad.t + ph/2;
+  deltaCtx.beginPath(); deltaCtx.moveTo(pad.l,zeroY); deltaCtx.lineTo(pad.l+pw,zeroY); deltaCtx.stroke();
+
+  // Plot points
+  for (let i = 0; i < effDeltas.length; i++) {
+    const e = effDeltas[i];
+    const x = pad.l + (i/(effDeltas.length-1||1))*pw;
+    const y = pad.t + ph/2 - (e.eff/maxAbs)*ph/2;
+    deltaCtx.beginPath();
+    deltaCtx.arc(x, Math.max(pad.t+2, Math.min(pad.t+ph-2, y)), 2.5, 0, Math.PI*2);
+    deltaCtx.fillStyle = e.acc ? "rgba(80,255,120,0.8)" : "rgba(255,80,80,0.4)";
+    deltaCtx.fill();
+  }
+
+  // Labels
+  deltaCtx.fillStyle="#888"; deltaCtx.font="8px monospace"; deltaCtx.textAlign="right";
+  deltaCtx.fillText(`+${maxAbs.toFixed(1)}`, pad.l-3, pad.t+8);
+  deltaCtx.fillText(`-${maxAbs.toFixed(1)}`, pad.l-3, pad.t+ph);
+  deltaCtx.fillText("0", pad.l-3, zeroY+3);
+
+  // Badge: stagnant iterations + near threshold count
+  const stag = d.stagnant||0;
+  const near = d.near_threshold||0;
+  document.getElementById("delta-badge").textContent =
+    `stag:${stag>1000?(stag/1000).toFixed(1)+'K':stag} near:${near}`;
+}
+
+// ─── Antenna uniqueness: critical vs redundant ─────────────────────────
+function drawUniqueness(d) {
+  const W = uniqCv.width/devicePixelRatio, H = uniqCv.height/devicePixelRatio;
+  const pad={l:8,r:8,t:4,b:14}; const pw=W-pad.l-pad.r, ph=H-pad.t-pad.b;
+  uniqCtx.fillStyle="#0e0e1e"; uniqCtx.fillRect(0,0,W,H);
+  const uniq = d.uniqueness||[]; if (!uniq.length) return;
+
+  const k = uniq.length;
+  const barW = Math.max(1.5, (pw - k)/k);
+
+  // Sort by uniqueness descending for better visualization
+  const sorted = uniq.map((u,i)=>[u,i]).sort((a,b)=>b[0]-a[0]);
+
+  for (let i = 0; i < k; i++) {
+    const [u, antIdx] = sorted[i];
+    const x = pad.l + i*(barW+1);
+    const barH = u * ph;
+    // Color: green = unique (critical), red = redundant
+    const r = Math.round(200 - u*150);
+    const g = Math.round(80 + u*140);
+    const b = Math.round(50 + u*30);
+    uniqCtx.fillStyle = `rgb(${r},${g},${b})`;
+    uniqCtx.fillRect(x, pad.t + ph - barH, barW, barH);
+  }
+
+  // Stats
+  const avgU = uniq.reduce((a,b)=>a+b,0)/k;
+  const critical = uniq.filter(u => u > 0.5).length;
+  const redundant = uniq.filter(u => u < 0.1).length;
+  document.getElementById("unique-badge").textContent =
+    `avg:${(avgU*100).toFixed(0)}% crit:${critical} redund:${redundant}`;
+}
+
 // ─── Header + Status ─────────────────────────────────────────────────────────
 function updateHeader(d) {
   const pct = d.n > 0 ? (d.best/d.n*100).toFixed(1) : "0";
@@ -673,7 +763,9 @@ function updateStatus(d) {
     `<span class="label">Score</span> <span class="val">${d.score}/${d.n}</span><span class="sep">│</span>` +
     `<span class="label">Best</span> <span class="val">${d.best}</span><span class="sep">│</span>` +
     `<span class="label">T=</span><span class="val">${d.temp.toFixed(4)}</span><span class="sep">│</span>` +
-    `<span class="label">Time</span> <span class="val">${d.elapsed.toFixed(1)}s</span>`;
+    `<span class="label">Time</span> <span class="val">${d.elapsed.toFixed(1)}s</span><span class="sep">│</span>` +
+    `<span class="label">Near-τ</span> <span class="val">${d.near_threshold||0}</span><span class="sep">│</span>` +
+    `<span class="label">Stag</span> <span class="val">${fmtK(d.stagnant||0)}</span>`;
 }
 
 function fmtK(n) {
@@ -692,6 +784,8 @@ function renderLoop() {
     drawMoveStats(latest);
     drawCovDist(latest);
     drawHeatmap(latest);
+    drawDeltas(latest);
+    drawUniqueness(latest);
     updateHeader(latest);
     updateStatus(latest);
   }
