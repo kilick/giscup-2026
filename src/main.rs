@@ -3138,6 +3138,7 @@ fn main() {
 
             let mut handles = Vec::new();
             let cli_seed = args.seed;
+            let use_gpu = args.gpu;
             for worker_id in 0..n_workers {
                 let sched = Arc::clone(&sched);
                 let bldgs = Arc::clone(&buildings_arc);
@@ -3204,8 +3205,32 @@ fn main() {
                         }
 
                         let eff_temp = if tau >= 0.6 { sa_temp * 2.0 } else { sa_temp };
+
+                        // Worker 0 uses GPU SA when available; other workers use CPU SA
+                        #[cfg(feature = "cuda")]
+                        let result = if worker_id == 0 && use_gpu && vt.is_some() {
+                            crate::gpu_sa::simulated_annealing_timed_gpu(
+                                start_solution, tau, &bldgs, &cands, &rt,
+                                phase_deadline, eff_temp, vt.as_ref().unwrap(), greedy_spu,
+                            )
+                        } else if let Some(seed) = cli_seed {
+                            let phase_seed = seed
+                                .wrapping_add(worker_id as u64 * 100_003)
+                                .wrapping_add(phases_run as u64 * 31);
+                            simulated_annealing_timed_seeded(
+                                start_solution, tau, &bldgs, &cands, &rt,
+                                phase_deadline, eff_temp, vt.as_deref(), greedy_spu,
+                                levy_scale, phase_seed,
+                            )
+                        } else {
+                            simulated_annealing_timed(
+                                start_solution, tau, &bldgs, &cands, &rt,
+                                phase_deadline, eff_temp, vt.as_deref(), greedy_spu,
+                                None, levy_scale, lahc,
+                            )
+                        };
+                        #[cfg(not(feature = "cuda"))]
                         let result = if let Some(seed) = cli_seed {
-                            // Deterministic: derive unique seed from worker+phase
                             let phase_seed = seed
                                 .wrapping_add(worker_id as u64 * 100_003)
                                 .wrapping_add(phases_run as u64 * 31);

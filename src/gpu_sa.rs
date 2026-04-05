@@ -825,7 +825,7 @@ pub fn simulated_annealing_timed_gpu(
 
         // ── GPU batch move evaluation: generate N moves, evaluate all on GPU,
         // pick the best. This gives "best of N" quality per step.
-        let batch_size = 64usize; // moves per GPU batch
+        let batch_size = 64usize; // moves per GPU batch (tested 32/64/128/256, 64 optimal)
 
         // Generate batch_size candidate moves with DIVERSITY enforcement:
         // cycle through different antennas to avoid evaluating the same
