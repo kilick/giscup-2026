@@ -2906,9 +2906,13 @@ fn main() {
             timer.start("Adaptive parallel search");
             info!("=== Adaptive parallel search: {:.0}s remaining ===", remaining);
 
-            let n_workers = std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(4);
+            let n_workers = {
+                let cpus = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4);
+                let reserved = if viz_sender.is_some() { 1 } else { 0 };
+                (cpus - reserved).max(1)
+            };
 
             // Identify imperfect sub-problems and distribute time
             let imperfect: Vec<usize> = phase_scores.iter().enumerate()
@@ -3140,9 +3144,12 @@ fn main() {
                 let states = sched.states.lock().unwrap();
                 states.iter().filter(|s| s.best_score < s.n_buildings).count()
             };
-            let n_workers = n_cpus.min(8).min(active_subs.max(1));
-            info!("  Spawning {} worker threads ({} CPUs, {} active sub-problems)",
-                n_workers, n_cpus, active_subs);
+            // Reserve 1 core for live-viz SSE + rendering when --live-viz is active
+            let reserved = if viz_sender.is_some() { 1 } else { 0 };
+            let n_workers = (n_cpus - reserved).max(1).min(8).min(active_subs.max(1));
+            info!("  Spawning {} worker threads ({} CPUs, {} active sub-problems{})",
+                n_workers, n_cpus, active_subs,
+                if reserved > 0 { ", 1 reserved for live-viz" } else { "" });
 
             let output_path = Arc::new(args.output.clone());
 
