@@ -3943,6 +3943,12 @@ pub fn verification_rescue(
                 let tmp_antennas: Vec<Point> = antennas_ref.iter().enumerate()
                     .map(|(idx, &a)| if idx == ai { cand_pos } else { a })
                     .collect();
+                // Uses the cheaper _adaptive variant intentionally. Empirically,
+                // tightening this to _exact rejected some swaps that, while not
+                // strictly verifying the borderline building, moved the antenna
+                // into a position that helped other buildings via secondary
+                // gains. The submission is exact-verified later before write,
+                // so any "false positive" rescues here get cleaned up there.
                 let new_cov = compute_coverage_from_set(
                     &tmp_antennas, &buildings[bid], buildings, rtree,
                 );
@@ -3958,6 +3964,12 @@ pub fn verification_rescue(
             let old_pos = antennas[ant_idx];
             antennas[ant_idx] = new_pos;
 
+            // Use _exact for the regression check. _adaptive (~0.1m) is too
+            // permissive and was letting through swaps that caused other
+            // buildings to drop below tau under _exact (~0.01m), producing
+            // a net score loss when the judge re-verified. Note: candidate
+            // filter above still uses _adaptive (cheap exploration), only
+            // the safety check is strict.
             let check_r2 = r2;
             let lost: usize = buildings.par_iter().enumerate()
                 .filter(|&(i, _)| current_cov[i] >= tau)
@@ -3966,7 +3978,7 @@ pub fn verification_rescue(
                     let dy = v.y - old_pos.y;
                     dx * dx + dy * dy < check_r2
                 }))
-                .filter(|&(_, b)| compute_coverage_from_set(&antennas, b, buildings, rtree) < tau)
+                .filter(|&(_, b)| compute_coverage_from_set_exact(&antennas, b, buildings, rtree) < tau)
                 .count();
 
             if lost == 0 {
