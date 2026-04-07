@@ -2844,10 +2844,13 @@ fn main() {
             let skip_verification = remaining_secs < 15
                 || (use_time_budget && n >= 5000);
 
-            let (verified_score, verified_ids);
+            let final_antennas;
+            let verified_score;
+            let verified_ids;
             if skip_verification {
                 verified_ids = solution.serviced_buildings.clone();
                 verified_score = solution.service_score;
+                final_antennas = solution.antennas.clone();
             } else {
                 timer.start(format!("Verify+rescue τ={tau} k={k}"));
                 // Run verification rescue: exact verify + targeted antenna
@@ -2866,6 +2869,11 @@ fn main() {
                 );
                 verified_ids = rescued.serviced_buildings.clone();
                 verified_score = rescued.service_score;
+                // Critical: serviced_buildings was verified against rescued.antennas
+                // (which may include rescue swaps), so the submission must use those
+                // antennas — not the pre-rescue ones — or the judge will compute a
+                // different set and the SETS will mismatch.
+                final_antennas = rescued.antennas.clone();
                 // Update solution if rescue improved it
                 if rescued.service_score >= solution.service_score {
                     sub_solutions[flat_idx] = Some(rescued);
@@ -2886,7 +2894,7 @@ fn main() {
 
             results.push(SubProblemResult {
                 tau, k,
-                antennas: solution.antennas.clone(),
+                antennas: final_antennas,
                 serviced_building_ids: serviced_orig_ids,
             });
         }
@@ -3500,6 +3508,48 @@ fn main() {
                 }
             }
         }
+    }
+
+    // ── Final pass: exact-verify each sub-problem's serviced set ──────────
+    // The submission's serviced_building_ids must match exactly what the
+    // judge will compute via compute_coverage_from_set_exact. Various code
+    // paths (verification rescue, parallel SA workers, scheduler) populate
+    // this list using either sampled coverage (~0.1m resolution) or partial
+    // exact verification — and the resulting set can disagree with the
+    // judge's exact verification on borderline buildings (claimed but not
+    // verified, or vice versa, by 1–2 buildings on dense datasets).
+    //
+    // Re-verify here, just before writing, so the submission file is always
+    // self-consistent with the judge's view. Skip on large datasets where
+    // the per-building exact verification cost (~5–10 ms) becomes expensive.
+    if n < 5000 {
+        timer.start("Final exact verification");
+        info!("Final exact verification of all {} sub-problem submissions", results.len());
+        use crate::visibility::compute_coverage_from_set_exact;
+        for result in results.iter_mut() {
+            let serviced: Vec<usize> = (0..n)
+                .into_par_iter()
+                .filter(|&bid| {
+                    compute_coverage_from_set_exact(
+                        &result.antennas, &buildings[bid], &buildings, &rtree,
+                    ) >= result.tau
+                })
+                .collect();
+            let serviced_orig: Vec<String> = serviced.iter()
+                .map(|&idx| original_ids[idx].clone())
+                .collect();
+            let old_count = result.serviced_building_ids.len();
+            let new_count = serviced_orig.len();
+            if new_count != old_count {
+                info!(
+                    "  τ={} k={}: serviced {} → {} (Δ {})",
+                    result.tau, result.k, old_count, new_count,
+                    new_count as i64 - old_count as i64,
+                );
+            }
+            result.serviced_building_ids = serviced_orig;
+        }
+        timer.finish();
     }
 
     // ── Write final submission ────────────────────────────────────────────────
