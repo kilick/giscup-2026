@@ -131,6 +131,12 @@ Sparse evaluation iterates only affected buildings (union of old/new reachable, 
 
 3. ~~**Parallelize verification rescue**~~ — DONE: Rayon parallelism on swap evaluation + regression checks. 21x speedup (8.4s → 0.4s on 750 buildings).
 
+4. ~~**Investigate spacing quantization cost**~~ — INVESTIGATED (April 2026, see `data/experiments/spacing/findings.md`). Tested 5m → 0.25m at fixed time budget. Best gain: +1.4% on a single (dataset, τ) pair; tied or hurt on all others. Current default 5m spacing is essentially saturating what greedy + SA can extract from the discrete search space.
+
+5. ~~**Stress test scaling cliff**~~ — TESTED (April 2026, see `data/experiments/stress/findings.md`). Solver handles 100K, 200K, 500K, and 1M synthetic datasets cleanly. 1M completes in ~700s with 274s precompute. Scaling is sublinear thanks to per-tile Rayon parallelism. Cliff is somewhere between 5M and 10M buildings — well beyond realistic competition sizes.
+
+6. ~~**OptiX viability investigation**~~ — DONE (April 2026, see `optix_bench/findings.md`). Built a standalone OptiX benchmark; RTX 4090 hits 8.5 GRays/sec on simple scenes. But: (a) SA already plateaus (point 4), (b) current solver scales fine (point 5), so OptiX is not justified for this competition. Bench harness is kept in repo.
+
 ## Future Ideas (research-informed, ranked by expected value)
 
 ### ~~1. LP upper bound~~ — DONE (`--features lp`, merged)
@@ -159,7 +165,7 @@ more antennas to tiles with boundary-straddling coverage potential.
 ### Lower value / research
 - **Stochastic greedy** ("Lazier Than Lazy Greedy") — sample (n/k)·log(1/ε) candidates per round for linear-time greedy. Our greedy is already <1s so minimal win. *Ref: Mirzasoleiman et al. (2015).*
 - **Submodularity exploitation** — continuous greedy, multilinear extension for tighter guarantees beyond (1-1/e).
-- **RTX ray-tracing for visibility** — hardware-accelerated via OptiX. 2D problem doesn't map naturally to RT cores.
+- ~~**RTX ray-tracing for visibility**~~ — INVESTIGATED (April 2026), see `optix_bench/findings.md`. Standalone OptiX benchmark on RTX 4090 hits **8.5 GRays/sec** on simple scenes and **2.5 GRays/sec on a 1M-edge BVH**. Theoretical OptiX-based SA could reach ~1M moves/sec batched (10× current vis_table SA at 95K). **But not justified for current competition scope:** the spacing experiment showed SA already plateaus on competition-scale datasets (continuous positions buy at most +1.4%), and the stress test showed the current tiled solver handles up to 1M buildings cleanly in ~700s. OptiX would only meaningfully help on >5M-building datasets, which is well beyond historical GIS Cup sizes. Empirical bench harness preserved in `optix_bench/` for future revisits.
 - **Parallel GPU tile streaming** — overlap GPU transfers with kernel execution.
 
 ## Tried & Discarded
@@ -168,6 +174,8 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 
 | Approach | Result | Why it failed |
 |----------|--------|---------------|
+| Continuous-position SA (finer/sub-meter spacing) | 0% (validated) | Tested April 2026: 5m → 0.25m on dense datasets, then re-validated with 3 seeds × 3 spacings on extreme_density and corridor_bench_1k. Means at 5m, 2m, 1m on extreme_density all 95.9–96.1% — within seed noise. On corridor_bench_1k, 5m beats 2m by 0.6% consistently and 1m collapses (precompute eats budget). The original "+1.4%" was seed noise. SA saturates the discrete search space at default 5m. Kills the "OptiX continuous positions" angle. See `data/experiments/spacing_validation/findings.md` |
+| OptiX-accelerated visibility (raw throughput) | inconclusive | RTX 4090 hits 8.5 GRays/sec, theoretically 5–10× current GPU SA throughput. But SA is not the bottleneck — solution quality is search-space-bounded, not iteration-bounded. Score-neutral on competition-scale datasets. See `optix_bench/findings.md` |
 | Multi-start SA (diverse GRASP → parallel SA) | -1.1% | Parallel SA workers with 16 threads beat 5 diverse starts with shorter SA |
 | Adaptive Perturbation ILS | ~0% | Comparable to SA, didn't beat it — SA's gradient moves more effective than random perturbations |
 | Verification-aware greedy (τ margin) | Negative | Margin makes greedy too conservative, under-places antennas near threshold buildings |

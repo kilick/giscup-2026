@@ -210,6 +210,12 @@ struct Args {
     /// LAHC/SA mode, and other parameters. CLI flags override auto-tuned values.
     #[arg(long, default_value = "false")]
     auto: bool,
+
+    /// Cap on global candidate count (subsampled if exceeded). Default 10000
+    /// keeps vis_table memory and on-the-fly greedy tractable. Raise for
+    /// experiments with very fine spacing on small datasets.
+    #[arg(long, default_value = "10000")]
+    max_candidates: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1936,7 +1942,7 @@ fn main() {
     // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
     // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
     // Subsampling keeps every N-th candidate for a uniform spatial distribution.
-    let max_candidates = 10_000;
+    let max_candidates = args.max_candidates;
     if candidates.len() > max_candidates {
         let step = (candidates.len() as f64 / max_candidates as f64).ceil() as usize;
         let before = candidates.len();

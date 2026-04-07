@@ -7,3 +7,19 @@ data/benchmarks/results/current.tsv
 # Autoresearch experiment log — must survive git reset --hard
 autoresearch/results.tsv
 autoresearch/run.log
+
+# Experiment logs (large, regenerable) — keep findings.md, drop everything else
+data/experiments/**/*.log
+data/experiments/**/*.txt
+
+# Stress test datasets (large, regenerable via gen_dataset_fast)
+data/stress_tests/stress_*.json
+
+# OptiX build artifacts
+optix_bench/*.exe
+optix_bench/*.obj
+optix_bench/*.optixir
+optix_bench/*.exp
+optix_bench/*.lib
+optix_bench/*.pdb
+optix_bench.obj
