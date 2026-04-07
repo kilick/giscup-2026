@@ -137,6 +137,8 @@ Sparse evaluation iterates only affected buildings (union of old/new reachable, 
 
 6. ~~**OptiX viability investigation**~~ — DONE (April 2026, see `optix_bench/findings.md`). Built a standalone OptiX benchmark; RTX 4090 hits 8.5 GRays/sec on simple scenes. But: (a) SA already plateaus (point 4), (b) current solver scales fine (point 5), so OptiX is not justified for this competition. Bench harness is kept in repo.
 
+7. ~~**Plateau confirmation**~~ — DONE (April 2026, see `data/experiments/plateau/findings.md`). Ran corridor_bench_1k τ=0.7 k=50 at 60s, 300s, 900s, 1800s budgets (same seed). **The 60s run beat all longer runs** (640 vs 627/635/636). All within 1.3% noise band. Definitive proof that SA is plateaued at competition-scale. Side finding: sample-eval-vs-exact-verification gap is 10–20+ buildings consistently — a real ~1–2% improvement opportunity if exact verification is used as the SA inter-restart tiebreaker. Tracked as a future cleanup item.
+
 ## Future Ideas (research-informed, ranked by expected value)
 
 ### ~~1. LP upper bound~~ — DONE (`--features lp`, merged)

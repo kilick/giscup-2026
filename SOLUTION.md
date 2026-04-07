@@ -294,6 +294,27 @@ Translated to SA throughput: theoretical ~1.0M moves/sec with batched 64-move la
 
 The bench harness in `optix_bench/` is preserved as a calibrated reference for any future revisit.
 
+### Plateau confirmation
+
+**Question:** The spacing experiment showed continuous positions don't help because SA already plateaus. But does SA really plateau, or would more time eventually find improvements?
+
+**Method:** Single dataset (corridor_bench_1k τ=0.7 k=50, seed=42), four time budgets.
+
+| Budget | Verified score |
+|---|---|
+| **60s** | **640/1000 (64.0%)** |
+| 300s | 627/1000 (62.7%) |
+| 900s | 635/1000 (63.5%) |
+| 1800s | 636/1000 (63.6%) |
+
+**The 60-second run beat the 30-minute run.** All four are within a 13-building (1.3%) noise band. Confirmed: the SA loop is plateaued at competition-scale.
+
+### Side finding: sample-eval vs verification gap (~1–2%)
+
+The plateau test surfaced a separate, real, addressable issue. The SA optimizes against sampled coverage; the final score is exact verification. These two metrics are not perfectly aligned — solutions that sample-eval-best may verify lower than alternatives. The 60s run got "lucky" landing in a basin where sample-eval said 623 but verification said 640 (a 17-building gap). The 300s run wandered away from that basin into one where verification said 624.
+
+**Possible fix (not implemented):** track exact-verification scores across SA restarts and pick the verification-best across all of them, not the sampled-best. Estimated 50 lines of code + careful regression testing. Worth ~1–2% on competition-scale datasets. Future cleanup item — see `data/experiments/plateau/findings.md` "option 4".
+
 ## Correctness
 
 ### Spec compliance
