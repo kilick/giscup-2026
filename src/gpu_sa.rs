@@ -597,6 +597,11 @@ impl GpuSaState {
         Ok(())
     }
 
+    /// Get a reference to the CUDA stream.
+    pub fn stream_ref(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
     /// Get GPU device pointers for cross-engine access (e.g., RT fused kernel).
     pub fn get_device_ptrs(&self, stream: &Arc<CudaStream>) -> crate::rt_visibility::SaDevicePtrs {
         fn dev_ptr<T>(slice: &CudaSlice<T>, stream: &Arc<CudaStream>) -> cudarc::driver::sys::CUdeviceptr {

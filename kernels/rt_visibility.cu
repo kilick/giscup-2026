@@ -243,10 +243,12 @@ __device__ bool is_visible_device(
     }
 
     // Phase 2: midpoint interior check
+    // Use AABB of the midpoint (not full sight line) to limit building scan.
+    // Only buildings whose AABB contains the midpoint need checking.
     double mx = (ant_x + sx) * 0.5, my = (ant_y + sy) * 0.5;
     for (int bid = 0; bid < n_buildings; bid++) {
-        if (sl_max_x < bld_aabbs[4*bid] || sl_min_x > bld_aabbs[4*bid+2] ||
-            sl_max_y < bld_aabbs[4*bid+1] || sl_min_y > bld_aabbs[4*bid+3]) continue;
+        if (mx < bld_aabbs[4*bid] || mx > bld_aabbs[4*bid+2] ||
+            my < bld_aabbs[4*bid+1] || my > bld_aabbs[4*bid+3]) continue;
 
         int be_start = bld_edge_offsets[bid], be_end = bld_edge_offsets[bid + 1];
         bool on_same_edge = false;
@@ -348,10 +350,31 @@ extern "C" __global__ void rt_batch_fused_kernel(
     int local_binary = 0;
     double local_frac = 0.0;
 
-    // Each thread processes multiple buildings (strided)
+    // Each thread processes multiple buildings (strided).
+    // Skip buildings far from both old and new antenna (range filter).
     for (int bid = tid; bid < n_buildings; bid += blockDim.x) {
         double perim = perimeters[bid];
         if (perim < 1e-9) continue;
+
+        // Quick range check: skip if building AABB is far from new antenna
+        if (max_range_sq > 0.0) {
+            double bmin_x = bld_aabbs[4*bid], bmin_y = bld_aabbs[4*bid+1];
+            double bmax_x = bld_aabbs[4*bid+2], bmax_y = bld_aabbs[4*bid+3];
+            double dx = (ax < bmin_x) ? (bmin_x - ax) : ((ax > bmax_x) ? (ax - bmax_x) : 0.0);
+            double dy = (ay < bmin_y) ? (bmin_y - ay) : ((ay > bmax_y) ? (ay - bmax_y) : 0.0);
+            if (dx*dx + dy*dy > max_range_sq) {
+                // New antenna is far. Check if old antenna sees this building.
+                int found = -1;
+                int lo = old_vt_start, hi = old_vt_end;
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    if (vt_building_ids[mid] < bid) lo = mid + 1;
+                    else if (vt_building_ids[mid] > bid) hi = mid;
+                    else { found = mid; break; }
+                }
+                if (found == -1) continue; // Neither old nor new can see this building
+            }
+        }
 
         int s_start = sample_offsets[bid];
         int s_end = sample_offsets[bid + 1];

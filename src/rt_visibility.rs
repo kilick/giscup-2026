@@ -413,4 +413,50 @@ impl RtVisibilityEngine {
             .map(|i| (binary_results[i], frac_results[i]))
             .collect())
     }
+
+    /// Benchmark the fused batch kernel throughput.
+    /// Runs N batches of 64 moves each and reports timing.
+    pub fn benchmark_fused(
+        &mut self,
+        sa_ptrs: &SaDevicePtrs,
+        candidates: &[crate::optimizer::Candidate],
+        tau: f64,
+        max_range: Option<f64>,
+        n_batches: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let n_cands = candidates.len();
+
+        // Warm up
+        let moves: Vec<(i32, f64, f64)> = (0..64).map(|_| {
+            let ci = rng.gen_range(0..n_cands);
+            let c = &candidates[ci];
+            (ci as i32, c.position.x + rng.gen::<f64>() * 2.0 - 1.0, c.position.y + rng.gen::<f64>() * 2.0 - 1.0)
+        }).collect();
+        let _ = self.eval_batch_fused(&moves, tau, max_range, sa_ptrs)?;
+
+        // Benchmark
+        let start = Instant::now();
+        for _ in 0..n_batches {
+            let moves: Vec<(i32, f64, f64)> = (0..64).map(|_| {
+                let ci = rng.gen_range(0..n_cands);
+                let c = &candidates[ci];
+                (ci as i32, c.position.x + rng.gen::<f64>() * 2.0 - 1.0, c.position.y + rng.gen::<f64>() * 2.0 - 1.0)
+            }).collect();
+            let _ = self.eval_batch_fused(&moves, tau, max_range, sa_ptrs)?;
+        }
+        let elapsed = start.elapsed();
+        let total_moves = n_batches * 64;
+        let per_batch_us = elapsed.as_micros() as f64 / n_batches as f64;
+        let per_move_us = elapsed.as_micros() as f64 / total_moves as f64;
+        let moves_per_sec = total_moves as f64 / elapsed.as_secs_f64();
+
+        info!("RT fused benchmark: {} batches × 64 moves in {:.1}ms", n_batches, elapsed.as_millis());
+        info!("  Per batch: {:.0}µs, per move: {:.0}µs", per_batch_us, per_move_us);
+        info!("  Effective throughput: {:.0} moves/sec ({:.0} batches/sec)",
+            moves_per_sec, n_batches as f64 / elapsed.as_secs_f64());
+
+        Ok(())
+    }
 }
