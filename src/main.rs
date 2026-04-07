@@ -15,6 +15,8 @@ mod gpu_greedy;
 mod gpu_precompute;
 #[cfg(feature = "cuda")]
 mod gpu_sa;
+#[cfg(feature = "cuda")]
+mod rt_visibility;
 mod io;
 mod live_viz;
 mod optimizer;

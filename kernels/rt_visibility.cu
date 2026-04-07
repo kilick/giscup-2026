@@ -199,3 +199,261 @@ extern "C" __global__ void rt_visibility_kernel(
         atomicOr(&output[word], 1u << bit);
     }
 }
+
+
+// ─── Device helper: test visibility for one (antenna, sample) pair ──────────
+
+__device__ bool is_visible_device(
+    double ant_x, double ant_y,
+    double sx, double sy,
+    const double* __restrict__ edge_coords,
+    const int* __restrict__ grid_offsets,
+    const int* __restrict__ grid_edge_indices,
+    int grid_nx, int grid_ny,
+    double grid_origin_x, double grid_origin_y,
+    double grid_cell_size,
+    const double* __restrict__ bld_vertices,
+    const int* __restrict__ bld_vertex_offsets,
+    const double* __restrict__ bld_aabbs,
+    const int* __restrict__ bld_edge_offsets,
+    int n_buildings)
+{
+    double sl_min_x = fmin(ant_x, sx), sl_min_y = fmin(ant_y, sy);
+    double sl_max_x = fmax(ant_x, sx), sl_max_y = fmax(ant_y, sy);
+
+    int cx0 = max(0, (int)((sl_min_x - grid_origin_x) / grid_cell_size));
+    int cy0 = max(0, (int)((sl_min_y - grid_origin_y) / grid_cell_size));
+    int cx1 = min(grid_nx - 1, (int)((sl_max_x - grid_origin_x) / grid_cell_size));
+    int cy1 = min(grid_ny - 1, (int)((sl_max_y - grid_origin_y) / grid_cell_size));
+
+    // Phase 1: edge crossing
+    for (int cy = cy0; cy <= cy1; cy++) {
+        for (int cx = cx0; cx <= cx1; cx++) {
+            int cell = cy * grid_nx + cx;
+            int e_start = grid_offsets[cell];
+            int e_end = grid_offsets[cell + 1];
+            for (int ei = e_start; ei < e_end; ei++) {
+                int edge_idx = grid_edge_indices[ei];
+                if (segment_crosses_interior(ant_x, ant_y, sx, sy,
+                    edge_coords[4*edge_idx], edge_coords[4*edge_idx+1],
+                    edge_coords[4*edge_idx+2], edge_coords[4*edge_idx+3]))
+                    return false;
+            }
+        }
+    }
+
+    // Phase 2: midpoint interior check
+    double mx = (ant_x + sx) * 0.5, my = (ant_y + sy) * 0.5;
+    for (int bid = 0; bid < n_buildings; bid++) {
+        if (sl_max_x < bld_aabbs[4*bid] || sl_min_x > bld_aabbs[4*bid+2] ||
+            sl_max_y < bld_aabbs[4*bid+1] || sl_min_y > bld_aabbs[4*bid+3]) continue;
+
+        int be_start = bld_edge_offsets[bid], be_end = bld_edge_offsets[bid + 1];
+        bool on_same_edge = false;
+        for (int ei = be_start; ei < be_end; ei++) {
+            double edx = edge_coords[4*ei+2] - edge_coords[4*ei];
+            double edy = edge_coords[4*ei+3] - edge_coords[4*ei+1];
+            double elen = sqrt(edx*edx + edy*edy);
+            if (elen < EPS) continue;
+            double d1 = fabs((ant_x-edge_coords[4*ei])*edy - (ant_y-edge_coords[4*ei+1])*edx) / elen;
+            double d2 = fabs((sx-edge_coords[4*ei])*edy - (sy-edge_coords[4*ei+1])*edx) / elen;
+            if (d1 < COLLINEAR_EPS && d2 < COLLINEAR_EPS) { on_same_edge = true; break; }
+        }
+        if (on_same_edge) continue;
+
+        int v_start = bld_vertex_offsets[bid], v_end = bld_vertex_offsets[bid + 1];
+        if (v_end - v_start >= 3 && point_in_polygon(mx, my, &bld_vertices[2*v_start], v_end - v_start))
+            return false;
+    }
+    return true;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// FUSED BATCH KERNEL: visibility + delta evaluation for N moves at once
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// For each of N candidate antenna moves:
+//   1. Compute visibility from new position to all building samples
+//   2. Compare with old antenna's visibility (from vis_table bitsets)
+//   3. Compute coverage delta (binary + fractional)
+//
+// Grid:  N blocks (one per move)
+// Block: 256 threads (each handles multiple buildings, strided)
+// Shared memory: per-block reduction for (binary_delta, frac_delta)
+//
+// This fuses RT visibility + delta evaluation into ONE kernel launch,
+// eliminating the sync overhead between visibility and delta computation.
+
+extern "C" __global__ void rt_batch_fused_kernel(
+    // Candidate moves: N × (old_cand_idx, new_antenna_x, new_antenna_y)
+    const int* __restrict__ old_cand_indices,    // [n_moves]
+    const double* __restrict__ new_ant_x,         // [n_moves]
+    const double* __restrict__ new_ant_y,         // [n_moves]
+    int n_moves,
+
+    // Vis table for OLD antenna positions (precomputed, CSR format)
+    const int* __restrict__ vt_offsets,
+    const int* __restrict__ vt_building_ids,
+    const unsigned long long* __restrict__ vt_bits,
+    int max_words_per_building,
+
+    // SA state
+    const unsigned char* __restrict__ vis_count,   // flat [total_samples]
+    const int* __restrict__ sample_offsets,         // [n_buildings + 1]
+    const double* __restrict__ sample_weights,      // flat [total_samples]
+    const double* __restrict__ sample_coords,       // [2 * total_samples] interleaved x,y
+    const double* __restrict__ perimeters,          // [n_buildings]
+    const int* __restrict__ serviced,               // [n_buildings]
+    const double* __restrict__ coverage,            // [n_buildings]
+    int n_buildings,
+    double tau,
+
+    // Building geometry for RT visibility
+    const double* __restrict__ edge_coords,
+    const int* __restrict__ grid_offsets,
+    const int* __restrict__ grid_edge_indices,
+    int grid_nx, int grid_ny,
+    double grid_origin_x, double grid_origin_y,
+    double grid_cell_size,
+    const double* __restrict__ bld_vertices,
+    const int* __restrict__ bld_vertex_offsets,
+    const double* __restrict__ bld_aabbs,
+    const int* __restrict__ bld_edge_offsets,
+
+    // Output: per-move deltas
+    int* __restrict__ out_binary_deltas,           // [n_moves]
+    double* __restrict__ out_frac_deltas,          // [n_moves]
+
+    double max_range_sq  // range limit for visibility queries (0 = no limit)
+)
+{
+    int move_idx = blockIdx.x;
+    if (move_idx >= n_moves) return;
+
+    double ax = new_ant_x[move_idx];
+    double ay = new_ant_y[move_idx];
+    int old_ci = old_cand_indices[move_idx];
+
+    // Old candidate's vis_table entries
+    int old_vt_start = vt_offsets[old_ci];
+    int old_vt_end = vt_offsets[old_ci + 1];
+
+    // Shared memory for per-block reduction
+    extern __shared__ char smem[];
+    int* s_binary = (int*)smem;
+    double* s_frac = (double*)(smem + blockDim.x * sizeof(int));
+
+    int tid = threadIdx.x;
+    int local_binary = 0;
+    double local_frac = 0.0;
+
+    // Each thread processes multiple buildings (strided)
+    for (int bid = tid; bid < n_buildings; bid += blockDim.x) {
+        double perim = perimeters[bid];
+        if (perim < 1e-9) continue;
+
+        int s_start = sample_offsets[bid];
+        int s_end = sample_offsets[bid + 1];
+        int n_samples = s_end - s_start;
+        if (n_samples == 0) continue;
+
+        // Binary search for this building in old candidate's vis_table
+        int old_entry = -1;
+        {
+            int lo = old_vt_start, hi = old_vt_end;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                int mid_bid = vt_building_ids[mid];
+                if (mid_bid < bid) lo = mid + 1;
+                else if (mid_bid > bid) hi = mid;
+                else { old_entry = mid; break; }
+            }
+        }
+
+        // Quick check: if old antenna can't see this building AND new antenna
+        // is far away, skip entirely
+        if (old_entry == -1 && max_range_sq > 0.0) {
+            double dx = ax - bld_aabbs[4*bid], dy = ay - bld_aabbs[4*bid+1];
+            double dx2 = ax - bld_aabbs[4*bid+2], dy2 = ay - bld_aabbs[4*bid+3];
+            double min_dx = fmin(fabs(dx), fabs(dx2));
+            double min_dy = fmin(fabs(dy), fabs(dy2));
+            if (ax >= bld_aabbs[4*bid] && ax <= bld_aabbs[4*bid+2]) min_dx = 0;
+            if (ay >= bld_aabbs[4*bid+1] && ay <= bld_aabbs[4*bid+3]) min_dy = 0;
+            if (min_dx*min_dx + min_dy*min_dy > max_range_sq) continue;
+        }
+
+        bool was_serviced = (serviced[bid] != 0);
+        double new_vis_len = 0.0;
+
+        for (int s = 0; s < n_samples; s++) {
+            int flat_s = s_start + s;
+            unsigned char count = vis_count[flat_s];
+
+            // Old antenna's visibility from vis_table
+            unsigned char loses = 0;
+            if (old_entry >= 0) {
+                int word = s / 64;
+                int bit = s % 64;
+                if (word < max_words_per_building) {
+                    unsigned long long w = vt_bits[old_entry * max_words_per_building + word];
+                    if ((w >> bit) & 1ULL) loses = 1;
+                }
+            }
+
+            // New antenna's visibility via RT (on-the-fly)
+            unsigned char gains = 0;
+            double sx = sample_coords[2 * flat_s];
+            double sy = sample_coords[2 * flat_s + 1];
+
+            // Range check
+            bool in_range = true;
+            if (max_range_sq > 0.0) {
+                double rdx = ax - sx, rdy = ay - sy;
+                if (rdx*rdx + rdy*rdy > max_range_sq) in_range = false;
+            }
+
+            if (in_range) {
+                if (is_visible_device(ax, ay, sx, sy,
+                    edge_coords, grid_offsets, grid_edge_indices,
+                    grid_nx, grid_ny, grid_origin_x, grid_origin_y, grid_cell_size,
+                    bld_vertices, bld_vertex_offsets, bld_aabbs, bld_edge_offsets,
+                    n_buildings))
+                {
+                    gains = 1;
+                }
+            }
+
+            unsigned char new_count = (count >= loses) ? (count - loses + gains) : gains;
+            if (new_count > 0) {
+                new_vis_len += sample_weights[flat_s];
+            }
+        }
+
+        double new_cov = new_vis_len / perim;
+        if (new_cov > 1.0) new_cov = 1.0;
+        bool now_serviced = (new_cov >= tau);
+
+        if (now_serviced && !was_serviced) local_binary += 1;
+        if (!now_serviced && was_serviced) local_binary -= 1;
+        if (!was_serviced) local_frac += new_cov - coverage[bid];
+    }
+
+    // Block-level reduction
+    s_binary[tid] = local_binary;
+    s_frac[tid] = local_frac;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_binary[tid] += s_binary[tid + stride];
+            s_frac[tid] += s_frac[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_binary_deltas[move_idx] = s_binary[0];
+        out_frac_deltas[move_idx] = s_frac[0];
+    }
+}

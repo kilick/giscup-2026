@@ -71,6 +71,8 @@ pub struct GpuSaState {
 
 unsafe impl Send for GpuSaState {}
 
+// SaDevicePtrs is defined in rt_visibility.rs
+
 /// Result of a GPU SA delta evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct SaDeltaResult {
@@ -593,6 +595,26 @@ impl GpuSaState {
         stream.memcpy_htod(&serviced_i32, &mut self.d_serviced)?;
 
         Ok(())
+    }
+
+    /// Get GPU device pointers for cross-engine access (e.g., RT fused kernel).
+    pub fn get_device_ptrs(&self, stream: &Arc<CudaStream>) -> crate::rt_visibility::SaDevicePtrs {
+        fn dev_ptr<T>(slice: &CudaSlice<T>, stream: &Arc<CudaStream>) -> cudarc::driver::sys::CUdeviceptr {
+            let (ptr, _guard) = slice.device_ptr(stream);
+            ptr
+        }
+        crate::rt_visibility::SaDevicePtrs {
+            vt_offsets: dev_ptr(&self.d_vt_offsets, stream),
+            vt_building_ids: dev_ptr(&self.d_vt_building_ids, stream),
+            vt_bits: dev_ptr(&self.d_vt_bits, stream),
+            max_words: self.max_words_per_building,
+            vis_count: dev_ptr(&self.d_vis_count, stream),
+            sample_offsets: dev_ptr(&self.d_sample_offsets, stream),
+            sample_weights: dev_ptr(&self.d_sample_weights, stream),
+            perimeters: dev_ptr(&self.d_perimeters, stream),
+            serviced: dev_ptr(&self.d_serviced, stream),
+            coverage: dev_ptr(&self.d_coverage, stream),
+        }
     }
 }
 
