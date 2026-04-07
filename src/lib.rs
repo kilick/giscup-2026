@@ -20,4 +20,6 @@ pub mod precompute;
 pub mod svg;
 pub mod tiling;
 pub mod upper_bound;
+#[cfg(feature = "cuda")]
+pub mod rt_visibility;
 pub mod visibility;
