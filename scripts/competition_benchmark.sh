@@ -110,41 +110,45 @@ echo "Solver finished in ${WALL}s. Verifying submission..."
   > "$VERIFY_FILE" 2>&1
 VRC=$?
 
-# Parse summary from verifier output. Each (τ,k) sub-problem block:
-#   Sub-problem #N: TAU=0.5, K=50
-#     ...
+# Parse summary from verifier output. Each sub-problem block looks like:
+#   ━━━ Sub-problem N of M: τ=0.5, k=50 ━━━
 #     Claimed score:  X/N
 #     Verified score: Y/N
-#     PASS: ...    OR   DISCREPANCY: ...
+#     Coverage: Z.Z%
+#     PASS: ... | DISCREPANCY: ...
 printf "tau\tk\tclaimed\tverified\tn\tcoverage_pct\tresult\n" > "$SUMMARY_FILE"
 
 awk '
-  /TAU=/ {
-    if (tau != "" && k != "" && claimed != "" && verified != "") {
+  /Sub-problem/ {
+    if (tau != "" && claimed != "" && verified != "") {
       pct = (verified + 0) / (n + 0) * 100
       printf "%s\t%s\t%s\t%s\t%s\t%.2f\t%s\n", tau, k, claimed, verified, n, pct, result
     }
-    tau=""; k=""; claimed=""; verified=""; n=""; result=""
-    match($0, /TAU=[0-9.]+/); tau = substr($0, RSTART+4, RLENGTH-4)
-    match($0, /K=[0-9]+/);    k   = substr($0, RSTART+2, RLENGTH-2)
+    tau=""; k=""; claimed=""; verified=""; n=""; result="?"
+    # τ is multi-byte UTF-8 so character offsets are tricky in awk —
+    # just match the numeric portion directly.
+    if (match($0, /=[0-9]+\.[0-9]+/) > 0) tau = substr($0, RSTART+1, RLENGTH-1)
+    if (match($0, /k=[0-9]+/)  > 0)        k   = substr($0, RSTART+2, RLENGTH-2)
   }
   /Claimed score:/ {
-    match($0, /[0-9]+\/[0-9]+/)
-    s = substr($0, RSTART, RLENGTH)
-    sp = index(s, "/")
-    claimed = substr(s, 1, sp-1)
-    n = substr(s, sp+1)
+    if (match($0, /[0-9]+\/[0-9]+/) > 0) {
+      s = substr($0, RSTART, RLENGTH)
+      sp = index(s, "/")
+      claimed = substr(s, 1, sp-1)
+      n = substr(s, sp+1)
+    }
   }
   /Verified score:/ {
-    match($0, /[0-9]+\/[0-9]+/)
-    s = substr($0, RSTART, RLENGTH)
-    sp = index(s, "/")
-    verified = substr(s, 1, sp-1)
+    if (match($0, /[0-9]+\/[0-9]+/) > 0) {
+      s = substr($0, RSTART, RLENGTH)
+      sp = index(s, "/")
+      verified = substr(s, 1, sp-1)
+    }
   }
   /PASS:/ { result = "PASS" }
   /DISCREPANCY:/ { result = "FAIL" }
   END {
-    if (tau != "" && k != "" && claimed != "" && verified != "") {
+    if (tau != "" && claimed != "" && verified != "") {
       pct = (verified + 0) / (n + 0) * 100
       printf "%s\t%s\t%s\t%s\t%s\t%.2f\t%s\n", tau, k, claimed, verified, n, pct, result
     }
