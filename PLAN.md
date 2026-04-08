@@ -199,6 +199,7 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 | Warm-start SA from corridor | -0.5% | Short SA after corridor improvement. Steals time from parallel workers which are more effective |
 | SA temperature tuning (2x/0.5x) | -0.5% | Higher and lower temps both regress. Current auto-calibrated cooling is well-tuned |
 | Building importance ranking | ~0% | Already implemented: near_threshold list + gap_building + targeted/gradient moves already bias toward almost-serviced buildings |
+| Auto-tune recalibration for k=500/1000 | -0.8% to -3% | Tested April 2026 (target #2 of post-target1 plan).  Discovery: `solve_tiled` ignores `effective_sa_temp`, `effective_levy`, and `effective_lahc` from auto_tune entirely — it uses hardcoded `base_temp = if tau >= 0.6 { 10 } else { 5 }`, levy=0.1, lahc=0 for every (τ, k).  These hardcoded values are well-tuned for the sample dataset; attempts to scale temp with k_per_tile, halve levy, or enable LAHC for low-k tiles all regressed (-43 to -94 buildings on smoke tests).  Auto-tune itself had a real bug (`max_k <= 50` is dead code at competition values, should be `min_k <= 50`), but it only affects the non-tiled path which the sample dataset doesn't touch.  No PR — abandoned. |
 
 ## Competition Timeline
 
