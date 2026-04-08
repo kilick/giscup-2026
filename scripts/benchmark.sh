@@ -1,142 +1,193 @@
-#!/bin/bash
-# GIS Cup 2026 — Automated Benchmark Suite
-# Run before every merge to master.
-# Compares current solver against stored baseline and flags regressions.
+#!/usr/bin/env bash
+# GIS Cup 2026 — primary benchmark
+#
+# Runs the solver against the official sample.geojson with the real
+# competition (τ, k) grid and verifies every sub-problem against the
+# standalone verify binary.  This is the canonical "is the solver
+# improving?" measurement — every change should be evaluated against
+# the most recent run of this script.
 #
 # Usage:
-#   bash scripts/benchmark.sh              # default: 120s per dataset
-#   bash scripts/benchmark.sh --budget 300 # thorough: 300s per dataset
-#   bash scripts/benchmark.sh --quick      # skip 10K datasets, 60s budget
+#   bash scripts/benchmark.sh                            # 30 min full sweep
+#   bash scripts/benchmark.sh --budget 600               # 10 min sweep
+#   bash scripts/benchmark.sh --quick                    # 60s smoke test
+#   bash scripts/benchmark.sh --name v3 --taus 0.5 --ks 50  # focused single-cell run
+#
+# Output:
+#   data/competition/results/<name>.{txt,log}    submission + solver log
+#   data/competition/results/<name>_verify.txt   standalone verify output
+#   data/competition/results/<name>_summary.tsv  parsed per-(τ,k) scores
+#
+# (τ, k) grid per https://sigspatial2026.sigspatial.org/giscup.html:
+#   τ ∈ {0.25, 0.5, 0.75}
+#   k ∈ {50, 500, 1000}
 
-set -e
-export PATH="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin:/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
+set -uo pipefail
+
+export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOLVER="$PROJECT_DIR/target/release/giscup-2026"
-RESULTS_DIR="$PROJECT_DIR/data/benchmarks/results"
-BASELINE="$RESULTS_DIR/baseline.tsv"
-CURRENT="$RESULTS_DIR/current.tsv"
-BUDGET=120
-QUICK=0
+VERIFIER="$PROJECT_DIR/target/release/verify"
 
-# Parse args
+DATASET="$PROJECT_DIR/data/competition/sample.geojson"
+TAUS="0.25,0.5,0.75"
+KS="50,500,1000"
+BUDGET=1800
+NAME="sample"
+
 while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --budget) BUDGET="$2"; shift 2 ;;
-        --quick)  QUICK=1; BUDGET=60; shift ;;
-        *) echo "Unknown arg: $1"; exit 1 ;;
-    esac
+  case "$1" in
+    --budget) BUDGET="$2"; shift 2 ;;
+    --quick) BUDGET=60; shift ;;
+    --input) DATASET="$2"; shift 2 ;;
+    --name) NAME="$2"; shift 2 ;;
+    --taus) TAUS="$2"; shift 2 ;;
+    --ks) KS="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 [--budget SECONDS] [--quick] [--input PATH] [--name LABEL]"
+      echo "       [--taus TAU,...] [--ks K,...]"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1"; exit 1 ;;
+  esac
 done
 
-mkdir -p "$RESULTS_DIR"
+if [ ! -f "$DATASET" ]; then
+  echo "ERROR: dataset not found at $DATASET" >&2
+  echo "Download with:" >&2
+  echo "  curl -fsSL -o data/competition/sample.geojson \\" >&2
+  echo "    https://sigspatial2026.sigspatial.org/img/GIS-cup-sample-dataset.geojson" >&2
+  exit 1
+fi
 
-# Build
+OUTDIR="$PROJECT_DIR/data/competition/results"
+mkdir -p "$OUTDIR"
+
 echo "Building release..."
-cd "$PROJECT_DIR"
-cargo build --release 2>&1 | tail -2
+(cd "$PROJECT_DIR" && cargo build --release --bin giscup-2026 --bin verify) 2>&1 | tail -3
 
-# Dataset configurations: name:path:tau_values:k_values
-DATASETS=(
-    "100_sparse:data/sweep_benchmarks/sweep_100_sparse.json:0.3,0.5,0.7:5,50,200"
-    "100_dense:data/sweep_benchmarks/sweep_100_dense.json:0.3,0.5,0.7:5,50,200"
-    "500_sparse:data/sweep_benchmarks/sweep_500_sparse.json:0.3,0.5,0.7:5,50,200"
-    "500_dense:data/sweep_benchmarks/sweep_500_dense.json:0.3,0.5,0.7:5,50,200"
-    "1K_sparse:data/sweep_benchmarks/sweep_1000_sparse.json:0.3,0.5,0.7:5,50,200"
-    "1K_dense:data/sweep_benchmarks/sweep_1000_dense.json:0.3,0.5,0.7:5,50,200"
-)
-
-if [ "$QUICK" -eq 0 ]; then
-    DATASETS+=(
-        "10K_sparse:data/sweep_benchmarks/sweep_10000_sparse.json:0.3,0.5,0.7:50,200"
-        "10K_dense:data/sweep_benchmarks/sweep_10000_dense.json:0.3,0.5,0.7:50,200"
-    )
-fi
-
-echo ""
-echo "Running benchmarks (budget=${BUDGET}s per dataset, ${#DATASETS[@]} datasets)..."
-echo ""
-
-# TSV header
-printf "dataset\ttau\tk\tgreedy\tfinal\ttotal\tpct\ttime_s\n" > "$CURRENT"
-
-TOTAL_START=$SECONDS
-
-for entry in "${DATASETS[@]}"; do
-    IFS=':' read -r name path taus ks <<< "$entry"
-
-    if [ ! -f "$PROJECT_DIR/$path" ]; then
-        echo "  SKIP: $path not found"
-        continue
-    fi
-
-    echo -n "  $name... "
-    DS_START=$SECONDS
-
-    # Run solver, capture combined stdout+stderr
-    output=$(RUST_LOG=warn "$SOLVER" \
-        --input "$PROJECT_DIR/$path" \
-        --output /dev/null \
-        --tau "$taus" --k "$ks" \
-        --spacing 5.0 \
-        --time-budget "$BUDGET" \
-        2>&1) || true
-
-    DS_ELAPSED=$((SECONDS - DS_START))
-    echo "${DS_ELAPSED}s"
-
-    # Parse result lines from the Unicode table using python3.
-    # Each result line looks like:
-    #   ║  τ=0.3 k=50 ║     ║   10000  ║   10000  ║  10000/10000 (100.0%)  SA:    — ║  ║
-    # Parse with python3.  PYTHONUTF8=1 avoids cp1252 encoding issues on Windows.
-    CURRENT_WIN=$(cygpath -w "$CURRENT")
-    echo "$output" | PYTHONUTF8=1 python3 "$SCRIPT_DIR/_parse_results.py" \
-        "$name" "$DS_ELAPSED" "$CURRENT_WIN"
-done
-
-TOTAL_ELAPSED=$((SECONDS - TOTAL_START))
+SUB_FILE="$OUTDIR/${NAME}.txt"
+LOG_FILE="$OUTDIR/${NAME}.log"
+VERIFY_FILE="$OUTDIR/${NAME}_verify.txt"
+SUMMARY_FILE="$OUTDIR/${NAME}_summary.tsv"
 
 echo ""
 echo "================================================================"
-echo "  RESULTS  (total wall time: ${TOTAL_ELAPSED}s)"
+echo "  GIS Cup 2026 — Competition Benchmark"
 echo "================================================================"
+echo "  Dataset:    $DATASET"
+echo "  τ values:   $TAUS"
+echo "  k values:   $KS"
+echo "  Budget:     ${BUDGET}s ($(( BUDGET / 60 )) min)"
+echo "  Output:     $OUTDIR/${NAME}*"
 echo ""
 
-# Print current results as a table
-printf "%-12s %5s %5s %8s %8s %8s %7s %6s\n" \
-    "Dataset" "tau" "k" "Greedy" "Final" "Total" "%" "Time"
-printf "%-12s %5s %5s %8s %8s %8s %7s %6s\n" \
-    "------------" "-----" "-----" "--------" "--------" "--------" "-------" "------"
-while IFS=$'\t' read -r ds tau k greedy final total pct time_s; do
-    [ "$ds" = "dataset" ] && continue
-    printf "%-12s %5s %5s %8s %8s %8s %6s%% %5ss\n" \
-        "$ds" "$tau" "$k" "$greedy" "$final" "$total" "$pct" "$time_s"
-done < "$CURRENT"
+START=$(date +%s)
+RUST_LOG=info "$SOLVER" \
+  --input "$DATASET" \
+  --output "$SUB_FILE" \
+  --tau "$TAUS" \
+  --k "$KS" \
+  --time-budget "$BUDGET" \
+  --auto \
+  --profile \
+  > "$LOG_FILE" 2>&1
+RC=$?
+END=$(date +%s)
+WALL=$((END - START))
 
-# Compare against baseline if it exists
-BASELINE_WIN=$(cygpath -w "$BASELINE")
-CURRENT_WIN=$(cygpath -w "$CURRENT")
-if [ -f "$BASELINE" ]; then
-    echo ""
-    echo "================================================================"
-    echo "  COMPARISON vs BASELINE"
-    echo "================================================================"
-    echo ""
-
-    PYTHONUTF8=1 python3 "$SCRIPT_DIR/_compare_baseline.py" "$CURRENT_WIN" "$BASELINE_WIN" \
-        && compare_ok=1 || compare_ok=0
-
-    if [ "$compare_ok" -eq 0 ]; then
-        echo ""
-        echo "  Review regressions before merging!"
-    fi
-else
-    echo ""
-    echo "(No baseline found -- saving current run as initial baseline)"
+if [ $RC -ne 0 ]; then
+  echo "Solver FAILED with rc=$RC after ${WALL}s — see $LOG_FILE" >&2
+  exit 1
 fi
 
-# Save current as new baseline
-cp "$CURRENT" "$BASELINE"
+echo "Solver finished in ${WALL}s. Verifying submission..."
+
+"$VERIFIER" \
+  --input "$DATASET" \
+  --submission "$SUB_FILE" \
+  --tau "$TAUS" \
+  --k "$KS" \
+  > "$VERIFY_FILE" 2>&1
+VRC=$?
+
+# Parse summary from verifier output. Each sub-problem block looks like:
+#   ━━━ Sub-problem N of M: τ=0.5, k=50 ━━━
+#     Claimed score:  X/N
+#     Verified score: Y/N
+#     Coverage: Z.Z%
+#     PASS: ... | DISCREPANCY: ...
+printf "tau\tk\tclaimed\tverified\tn\tcoverage_pct\tresult\n" > "$SUMMARY_FILE"
+
+awk '
+  /Sub-problem/ {
+    if (tau != "" && claimed != "" && verified != "") {
+      pct = (verified + 0) / (n + 0) * 100
+      printf "%s\t%s\t%s\t%s\t%s\t%.2f\t%s\n", tau, k, claimed, verified, n, pct, result
+    }
+    tau=""; k=""; claimed=""; verified=""; n=""; result="?"
+    # τ is multi-byte UTF-8 so character offsets are tricky in awk —
+    # just match the numeric portion directly.
+    if (match($0, /=[0-9]+\.[0-9]+/) > 0) tau = substr($0, RSTART+1, RLENGTH-1)
+    if (match($0, /k=[0-9]+/)  > 0)        k   = substr($0, RSTART+2, RLENGTH-2)
+  }
+  /Claimed score:/ {
+    if (match($0, /[0-9]+\/[0-9]+/) > 0) {
+      s = substr($0, RSTART, RLENGTH)
+      sp = index(s, "/")
+      claimed = substr(s, 1, sp-1)
+      n = substr(s, sp+1)
+    }
+  }
+  /Verified score:/ {
+    if (match($0, /[0-9]+\/[0-9]+/) > 0) {
+      s = substr($0, RSTART, RLENGTH)
+      sp = index(s, "/")
+      verified = substr(s, 1, sp-1)
+    }
+  }
+  /PASS:/ { result = "PASS" }
+  /DISCREPANCY:/ { result = "FAIL" }
+  END {
+    if (tau != "" && claimed != "" && verified != "") {
+      pct = (verified + 0) / (n + 0) * 100
+      printf "%s\t%s\t%s\t%s\t%s\t%.2f\t%s\n", tau, k, claimed, verified, n, pct, result
+    }
+  }
+' "$VERIFY_FILE" >> "$SUMMARY_FILE"
+
 echo ""
-echo "Baseline updated: $BASELINE"
-echo "Done."
+echo "================================================================"
+echo "  Results: ${NAME}"
+echo "================================================================"
+echo ""
+printf "%-6s %-6s %10s %10s %8s %s\n" "tau" "k" "claimed" "verified" "%" "result"
+printf "%-6s %-6s %10s %10s %8s %s\n" "----" "----" "----------" "----------" "--------" "------"
+
+while IFS=$'\t' read -r tau k claimed verified n pct result; do
+  [ "$tau" = "tau" ] && continue
+  printf "%-6s %-6s %10s %10s %7s%% %s\n" "$tau" "$k" "$claimed" "$verified" "$pct" "$result"
+done < "$SUMMARY_FILE"
+
+total_verified=$(awk -F'\t' 'NR>1 {s+=$4} END {print s+0}' "$SUMMARY_FILE")
+fail_count=$(awk -F'\t' 'NR>1 && $7 != "PASS" {c++} END {print c+0}' "$SUMMARY_FILE")
+
+echo ""
+echo "Total verified across all sub-problems: $total_verified"
+echo "Wall time:                              ${WALL}s ($(( WALL / 60 )) min $(( WALL % 60 )) sec)"
+
+if [ "$fail_count" -gt 0 ]; then
+  echo "Verifier failures:                      $fail_count sub-problems"
+  echo ""
+  echo "WARNING: at least one sub-problem failed verification — see $VERIFY_FILE"
+  exit 2
+fi
+
+if [ "$VRC" -ne 0 ]; then
+  echo "Verifier exited with rc=$VRC — see $VERIFY_FILE"
+  exit 2
+fi
+
+echo "All sub-problems verified PASS."

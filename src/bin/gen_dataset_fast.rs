@@ -11,7 +11,7 @@
 //!
 //! Usage:
 //!   cargo run --release --bin gen_dataset_fast -- -n 12860 --area 4600 \
-//!     --mimic-sample -o data/synthetic/sample_like.json
+//!     --mimic-sample -o data/sample_like.json
 
 use clap::Parser;
 use rand::{Rng, SeedableRng};

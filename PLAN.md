@@ -71,7 +71,7 @@ from at least one antenna. **9 sub-problems: τ ∈ {0.25, 0.5, 0.75} × k ∈ {
 - [x] 92 tests: edge cases, concave polygons, brute-force optimality, scaling, correctness validation, spec figure tests
 - [x] Competition spec figure tests — 20 tests covering all Definition 1 cases (tangent, vertex graze, interior, shared edges/vertices, corridor, concave polygons, IEEE 754 precision)
 - [x] Live visualization dashboard — particle effects, antenna movement trails, building flash effects, progress ring, convergence chart, HiDPI rendering (`--live-viz`)
-- [x] Automated benchmark suite — `bash scripts/benchmark.sh` with regression detection
+- [x] Sample-dataset benchmark — `bash scripts/benchmark.sh` runs full 9-cell (τ, k) grid + standalone verify against `data/competition/sample.geojson`
 - [x] Clustered dataset generator — `--clusters N` with per-cluster street orientation
 - [x] Deterministic `--seed N` mode — ChaCha8Rng throughout for reproducible runs
 - [x] Competition-day auto-tuning — `--auto` flag selects all parameters based on dataset
