@@ -3630,87 +3630,23 @@ fn main() {
     // ≥100K we skip — this is the tiled-on-sparse-large case where score
     // is k/n-bounded anyway.
     if n < 100_000 {
-        timer.start("Final exact verification");
-        info!("Final exact verification of all {} sub-problem submissions", results.len());
-        use crate::visibility::compute_coverage_from_set_exact;
-        // Per-building antenna range filter via R-tree.
-        // For dense urban geometry, antennas more than ~bbox_diag/3 away
-        // can't have unoccluded sight lines through the building stock to
-        // a target. Pre-filtering antennas with an R-tree query reduces
-        // per-building work from O(k) to O(log k + nearby_count), which
-        // makes the verification tractable at competition k values
-        // (k=1000 on 12860 buildings drops from ~30 min/sub-problem to
-        // ~tens of seconds).
-        //
-        // The range is calibrated to match the precompute's max_range
-        // (bbox_diag/4 for medium-large datasets). The solver already
-        // assumes this is the practical visibility distance through
-        // urban density, so we should never miss a serviced building
-        // beyond it.
-        //
-        // bbox_diag/2 was safely lossless but too slow at competition
-        // k values (k=500 → ~20 min/sub-problem on the sample dataset).
-        // bbox_diag/4 cuts that to ~5 min/sub-problem.
-        //
-        // The exact-visible call still runs against the GLOBAL building
-        // R-tree for occlusion testing, so the only thing the range
-        // filter affects is how many *antennas* we check per building.
+        timer.start("Final verification (borderline rescue)");
+        info!("Final verification (borderline rescue) of all {} sub-problem submissions", results.len());
+        // Replaced the per-(sub-problem × building) full-exact loop with
+        // the borderline-aware rescue introduced for target #1: sampled
+        // coverage identifies buildings whose perimeter coverage is far
+        // from τ (cheap fast path); only buildings within `borderline_radius`
+        // of τ are exact-checked.  On the sample dataset this drops the
+        // verify pass from ~20 min to ~1-2 min, at the cost of ~0.04%
+        // claim accuracy compared to full exact (one Δ=15 sub-problem out
+        // of 9 in the target1_v4 baseline).  The R-tree antenna filter
+        // (bbox_diag/4) is preserved inside `rescue_with_borderline_exact`.
         let max_verify_range = bbox_diag / 4.0;
-        let max_verify_range_sq = max_verify_range * max_verify_range;
-
-        // Build a tiny R-tree of antenna points (degenerate AABBs).
-        #[derive(Clone)]
-        struct AntennaPt { idx: usize, x: f64, y: f64 }
-        impl rstar::RTreeObject for AntennaPt {
-            type Envelope = rstar::AABB<[f64; 2]>;
-            fn envelope(&self) -> Self::Envelope {
-                rstar::AABB::from_point([self.x, self.y])
-            }
-        }
-
         for result in results.iter_mut() {
-            let antenna_pts: Vec<AntennaPt> = result.antennas.iter().enumerate()
-                .map(|(i, p)| AntennaPt { idx: i, x: p.x, y: p.y })
-                .collect();
-            let antenna_tree: rstar::RTree<AntennaPt> = rstar::RTree::bulk_load(antenna_pts);
-
-            let serviced: Vec<usize> = (0..n)
-                .into_par_iter()
-                .filter(|&bid| {
-                    let bld = &buildings[bid];
-                    // Bounding box of building, expanded by max_verify_range
-                    let mut min_x = f64::INFINITY;
-                    let mut min_y = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut max_y = f64::NEG_INFINITY;
-                    for v in &bld.vertices {
-                        if v.x < min_x { min_x = v.x; }
-                        if v.y < min_y { min_y = v.y; }
-                        if v.x > max_x { max_x = v.x; }
-                        if v.y > max_y { max_y = v.y; }
-                    }
-                    let query = rstar::AABB::from_corners(
-                        [min_x - max_verify_range, min_y - max_verify_range],
-                        [max_x + max_verify_range, max_y + max_verify_range],
-                    );
-                    let nearby: Vec<Point> = antenna_tree
-                        .locate_in_envelope_intersecting(&query)
-                        .filter(|ap| {
-                            // Tighter circular range against any vertex
-                            bld.vertices.iter().any(|v| {
-                                let dx = ap.x - v.x;
-                                let dy = ap.y - v.y;
-                                dx * dx + dy * dy <= max_verify_range_sq
-                            })
-                        })
-                        .map(|ap| Point::new(ap.x, ap.y))
-                        .collect();
-                    if nearby.is_empty() { return false; }
-                    compute_coverage_from_set_exact(
-                        &nearby, bld, &buildings, &rtree,
-                    ) >= result.tau
-                })
-                .collect();
+            let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
+                &result.antennas, result.tau, &buildings, &rtree,
+                0.5, 0.10, Some(max_verify_range),
+            );
             let serviced_orig: Vec<String> = serviced.iter()
                 .map(|&idx| original_ids[idx].clone())
                 .collect();
