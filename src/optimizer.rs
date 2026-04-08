@@ -10,7 +10,7 @@ use crate::coverage::{CoverageState, SampledBuilding};
 use crate::geometry::*;
 use crate::live_viz::{VizSender, VizSnapshot, VizPhase};
 use crate::precompute::VisibilityTable;
-use crate::visibility::is_visible;
+use crate::visibility::{is_visible, compute_coverage_from_set_exact};
 use log::info;
 use ordered_float::OrderedFloat;
 use rand::prelude::*;
@@ -3740,6 +3740,137 @@ pub fn compute_serviced_buildings(
         state.place_antenna(ant, tau);
     }
     state.serviced_ids()
+}
+
+/// Compute serviced buildings with **borderline-aware exact rescue**.
+///
+/// The sampled coverage pass identifies buildings whose perimeter coverage is
+/// within `borderline_radius` of τ — those are exactly the cases where
+/// sampling noise causes the +51.5% under-count gap observed at τ=0.5 k=50
+/// on the official sample dataset.  For only those borderline buildings,
+/// re-evaluate with `compute_coverage_from_set_exact` (the same precision
+/// the post-hoc rescue and the competition judge use), then merge with the
+/// non-borderline sampled answers.
+///
+/// Implementation notes — both passes (sampled + exact) iterate buildings
+/// in parallel and query an antenna R-tree to find only nearby antennas
+/// per building.  This is the same per-building filter the final exact
+/// verify uses (main.rs) and is essential for tractability at competition
+/// k values: a naïve antenna-outer/building-inner walk is O(k * n) which
+/// blows up to minutes per call at k=500/1000 on 12K buildings.
+///
+/// `max_range` (optional) is the per-building antenna search radius.
+/// Pass `bbox_diag/4` (same as the final exact-verify) for a near-lossless
+/// speedup.  `None` evaluates against every antenna.
+///
+/// Returns `(corrected_score, serviced_ids)`.  The serviced_ids list is what
+/// the verifier will see.
+pub fn rescue_with_borderline_exact(
+    antennas: &[Point],
+    tau: f64,
+    buildings: &[Polygon],
+    rtree: &RTree<PolygonEnvelope>,
+    samples_per_unit: f64,
+    borderline_radius: f64,
+    max_range: Option<f64>,
+) -> (usize, Vec<usize>) {
+    use crate::coverage::SampledBuilding;
+    use rstar::{RTreeObject, AABB};
+
+    let n = buildings.len();
+    if antennas.is_empty() || n == 0 {
+        return (0, Vec::new());
+    }
+
+    // Antenna R-tree (degenerate AABBs over points) for per-building filtering.
+    #[derive(Clone)]
+    struct AntPt { x: f64, y: f64 }
+    impl RTreeObject for AntPt {
+        type Envelope = AABB<[f64; 2]>;
+        fn envelope(&self) -> Self::Envelope {
+            AABB::from_point([self.x, self.y])
+        }
+    }
+    let antenna_pts: Vec<AntPt> = antennas.iter()
+        .map(|p| AntPt { x: p.x, y: p.y })
+        .collect();
+    let antenna_tree = RTree::bulk_load(antenna_pts);
+
+    let max_r = max_range.unwrap_or(f64::INFINITY);
+    let max_r_sq = if max_r.is_finite() { max_r * max_r } else { f64::INFINITY };
+
+    // Helper: collect antennas near a building
+    let nearby_antennas = |bld: &Polygon| -> Vec<Point> {
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for v in &bld.vertices {
+            if v.x < min_x { min_x = v.x; }
+            if v.y < min_y { min_y = v.y; }
+            if v.x > max_x { max_x = v.x; }
+            if v.y > max_y { max_y = v.y; }
+        }
+        let query = AABB::from_corners(
+            [min_x - max_r, min_y - max_r],
+            [max_x + max_r, max_y + max_r],
+        );
+        antenna_tree.locate_in_envelope_intersecting(&query)
+            .filter(|ap| {
+                if max_r_sq.is_infinite() { return true; }
+                bld.vertices.iter().any(|v| {
+                    let dx = ap.x - v.x;
+                    let dy = ap.y - v.y;
+                    dx * dx + dy * dy <= max_r_sq
+                })
+            })
+            .map(|ap| Point::new(ap.x, ap.y))
+            .collect()
+    };
+
+    // Step 1: per-building sampled coverage (parallel).  Also cache the
+    // per-building "nearby antennas" list — step 3 needs the same lookup
+    // for borderline buildings, and re-querying the R-tree there would
+    // duplicate the per-vertex distance loop.
+    let coverage_and_nearby: Vec<(f64, Vec<Point>)> = (0..n).into_par_iter().map(|bid| {
+        let bld = &buildings[bid];
+        let nearby = nearby_antennas(bld);
+        if nearby.is_empty() { return (0.0, nearby); }
+        let sb = SampledBuilding::from_polygon(bld, samples_per_unit);
+        let mut visible = vec![false; sb.samples.len()];
+        for &ant in &nearby {
+            for (i, &(pt, _)) in sb.samples.iter().enumerate() {
+                if !visible[i] && is_visible(ant, pt, bld.id, buildings, rtree) {
+                    visible[i] = true;
+                }
+            }
+        }
+        (sb.coverage(&visible), nearby)
+    }).collect();
+
+    let mut serviced: Vec<bool> = coverage_and_nearby.iter().map(|(c, _)| *c >= tau).collect();
+
+    // Step 2: identify borderline buildings (sampled coverage close to τ)
+    let borderline: Vec<usize> = (0..n)
+        .filter(|&b| (coverage_and_nearby[b].0 - tau).abs() <= borderline_radius)
+        .collect();
+
+    // Step 3: exact-check borderline buildings reusing the cached nearby set
+    if !borderline.is_empty() {
+        let exact_results: Vec<bool> = borderline.par_iter().map(|&b| {
+            let nearby = &coverage_and_nearby[b].1;
+            if nearby.is_empty() { return false; }
+            let cov = compute_coverage_from_set_exact(nearby, &buildings[b], buildings, rtree);
+            cov >= tau
+        }).collect();
+        for (i, &b) in borderline.iter().enumerate() {
+            serviced[b] = exact_results[i];
+        }
+    }
+
+    let serviced_ids: Vec<usize> = serviced.iter().enumerate()
+        .filter(|(_, &s)| s)
+        .map(|(i, _)| i)
+        .collect();
+    (serviced_ids.len(), serviced_ids)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

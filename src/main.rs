@@ -39,7 +39,7 @@ use crate::optimizer::{
     simulated_annealing_timed, simulated_annealing_timed_seeded,
     perturb_solution, extract_subset,
     iterated_greedy, memetic_search, corridor_refinement, extend_solution,
-    Candidate, compute_serviced_buildings, verification_rescue,
+    Candidate, compute_serviced_buildings, rescue_with_borderline_exact, verification_rescue,
 };
 use crate::precompute::VisibilityTable;
 use crate::scheduler::{Scheduler, SubProblemState};
@@ -461,8 +461,23 @@ fn solve_tiled(
     gpu: bool,
     timer: &mut PhaseTimer,
     viz_sender: &Option<VizSender>,
-    _bbox_diag: f64,
+    bbox_diag: f64,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
+    // Borderline-aware exact rescue tuning.  These knobs are kept together
+    // so the rescue cost vs accuracy tradeoff is documented in one place:
+    //   - RESCUE_SPU: sampled coverage density for the rescue's first pass.
+    //     0.5 = half the default 1.0 — fast enough to run per-round but
+    //     dense enough to flag borderline buildings reliably.
+    //   - RESCUE_BORDERLINE_RADIUS: how close to τ a building must be to
+    //     trigger an exact recheck.  0.10 covers the sampling-noise band
+    //     where the +51.5% under-count gap originates.
+    //   - max_range = bbox_diag/4: per-building antenna search radius,
+    //     same as the final exact-verify uses (lossless within the
+    //     observed 0.05–0.6% filter loss range).
+    const RESCUE_SPU: f64 = 0.5;
+    const RESCUE_BORDERLINE_RADIUS: f64 = 0.10;
+    let rescue_max_range = bbox_diag / 4.0;
+
     let n = buildings.len();
     let _use_time_budget = global_deadline.is_some();
 
@@ -1126,6 +1141,17 @@ fn solve_tiled(
             // Make selected mutable so we can update it across SA rounds.
             let mut selected = selected;
 
+            // Track the best (antennas, score) seen across all SA rounds, where
+            // "score" is the borderline-aware exact-rescued count on the GLOBAL
+            // building set.  At the end, if any earlier round produced a better
+            // result than what Phase 4 ends up with, we fall back to it.
+            // This closes the "transient peak" gap where SA's per-tile sampled
+            // best walks past a global exact peak before the post-hoc rescue
+            // sees it.
+            let mut best_round_score: usize = 0;
+            let mut best_round_antennas: Vec<Point> = Vec::new();
+            let mut best_round_serviced: Vec<usize> = Vec::new();
+
             // Track per-tile scores for identifying imperfect tiles.
             // Initialize from the greedy/DP results.
             // Skip tiles with 0 allocation — they have no antennas so score is 0.
@@ -1147,17 +1173,28 @@ fn solve_tiled(
                 local_serviced.len()
             }).collect();
 
-            if let Some(viz) = viz_sender {
+            // Post-greedy/DP rescue: compute global borderline-aware score
+            // and seed the best-round tracker.
+            {
                 let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
-                let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
-                let total_score: usize = tile_scores.iter().sum();
-                viz.force_send(crate::live_viz::VizSnapshot::minimal(
-                    tau, k, crate::live_viz::VizPhase::Greedy, 0,
-                    total_score, n,
-                    antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
-                    &serviced,
-                    solve_start.elapsed().as_secs_f64(),
-                ));
+                let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
+                    &antennas_pts, tau, buildings, global_rtree,
+                    RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
+                );
+                if rescued_score > best_round_score {
+                    best_round_score = rescued_score;
+                    best_round_antennas = antennas_pts.clone();
+                    best_round_serviced = rescued_serviced.clone();
+                }
+                if let Some(viz) = viz_sender {
+                    viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                        tau, k, crate::live_viz::VizPhase::Greedy, 0,
+                        rescued_score, n,
+                        antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                        &rescued_serviced,
+                        solve_start.elapsed().as_secs_f64(),
+                    ));
+                }
             }
 
             let mut sa_round = 0u32;
@@ -1402,15 +1439,32 @@ fn solve_tiled(
                         total_score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
                     );
 
+                    // Post-round rescue + best-round tracking.  Always compute
+                    // the global borderline-aware score for the merged solution
+                    // so we capture transient exact peaks before SA's per-tile
+                    // sampled scoring potentially walks away from them.
+                    let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                    let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
+                        &antennas_pts, tau, buildings, global_rtree,
+                        RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
+                    );
+                    if rescued_score > best_round_score {
+                        info!(
+                            "  SA round {} rescue: {} > best_round={} (Δ {})",
+                            sa_round + 1, rescued_score, best_round_score,
+                            rescued_score as i64 - best_round_score as i64,
+                        );
+                        best_round_score = rescued_score;
+                        best_round_antennas = antennas_pts.clone();
+                        best_round_serviced = rescued_serviced.clone();
+                    }
                     if let Some(viz) = viz_sender {
-                        let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
-                        let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
                         viz.force_send(crate::live_viz::VizSnapshot::minimal(
                             tau, k, crate::live_viz::VizPhase::SA,
                             sa_round as u64 + 1,
-                            total_score, n,
+                            rescued_score, n,
                             antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
-                            &serviced,
+                            &rescued_serviced,
                             elapsed.as_secs_f64(),
                         ));
                     }
@@ -1697,8 +1751,24 @@ fn solve_tiled(
                 );
             }
 
-            let serviced = all_serviced_global;
-            let score = serviced.len();
+            let mut serviced = all_serviced_global;
+            let mut score = serviced.len();
+            let mut chosen_antennas = final_antennas;
+
+            // Borderline-aware best-round fallback.  If any earlier SA round's
+            // merged solution scored higher (with the same borderline-rescue
+            // applied) than what Phase 4 + cross-tile verify produced, prefer
+            // it.  The final exact verification pass will re-score whichever
+            // antennas we hand it.
+            if best_round_score > score {
+                info!(
+                    "  Best-round fallback τ={tau} k={k}: round-best={} > phase4+cross={} (Δ +{})",
+                    best_round_score, score, best_round_score - score,
+                );
+                serviced = best_round_serviced;
+                score = best_round_score;
+                chosen_antennas = best_round_antennas;
+            }
 
             let elapsed = solve_start.elapsed();
             let sa_label = if sa_round > 0 {
@@ -1727,7 +1797,7 @@ fn solve_tiled(
             results.push(SubProblemResult {
                 tau,
                 k,
-                antennas: final_antennas,
+                antennas: chosen_antennas,
                 serviced_building_ids: serviced_orig,
             });
         }
