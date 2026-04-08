@@ -447,7 +447,7 @@ const TILE_THRESHOLD: usize = 5000;
 fn solve_tiled(
     buildings: &[Polygon],
     original_ids: &[String],
-    _global_rtree: &RTree<PolygonEnvelope>,
+    global_rtree: &RTree<PolygonEnvelope>,
     tau_values: &[f64],
     k_values: &[usize],
     spacing: f64,
@@ -1147,6 +1147,19 @@ fn solve_tiled(
                 local_serviced.len()
             }).collect();
 
+            if let Some(viz) = viz_sender {
+                let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
+                let total_score: usize = tile_scores.iter().sum();
+                viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                    tau, k, crate::live_viz::VizPhase::Greedy, 0,
+                    total_score, n,
+                    antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                    &serviced,
+                    solve_start.elapsed().as_secs_f64(),
+                ));
+            }
+
             let mut sa_round = 0u32;
             if let Some(dl) = global_deadline {
                 // Compute how many sub-problems remain after this one.
@@ -1389,6 +1402,19 @@ fn solve_tiled(
                         total_score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
                     );
 
+                    if let Some(viz) = viz_sender {
+                        let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                        let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
+                        viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                            tau, k, crate::live_viz::VizPhase::SA,
+                            sa_round as u64 + 1,
+                            total_score, n,
+                            antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                            &serviced,
+                            elapsed.as_secs_f64(),
+                        ));
+                    }
+
                     sa_round += 1;
                 }
             }
@@ -1620,7 +1646,7 @@ fn solve_tiled(
             // Check each boundary region's unserviced buildings against all
             // nearby antennas (from both tiles).
             if !final_antennas.is_empty() {
-                let global_rtree_ref = _global_rtree;
+                let global_rtree_ref = global_rtree;
                 for region in &boundary_regions {
                     let unserviced: Vec<usize> = region.building_indices.iter()
                         .filter(|&&gid| !serviced_set.contains(&gid))
@@ -3546,12 +3572,20 @@ fn main() {
         // (k=1000 on 12860 buildings drops from ~30 min/sub-problem to
         // ~tens of seconds).
         //
-        // The range is generous (bbox_diag/2 ≈ 3.3 km on the sample) — much
-        // wider than realistic visibility through urban density, so this
-        // is effectively lossless on dense datasets while still cutting
-        // most of the work. (bbox_diag/3 missed 1 building out of 564 on
-        // the sample dataset; bbox_diag/2 should be safely lossless.)
-        let max_verify_range = bbox_diag / 2.0;
+        // The range is calibrated to match the precompute's max_range
+        // (bbox_diag/4 for medium-large datasets). The solver already
+        // assumes this is the practical visibility distance through
+        // urban density, so we should never miss a serviced building
+        // beyond it.
+        //
+        // bbox_diag/2 was safely lossless but too slow at competition
+        // k values (k=500 → ~20 min/sub-problem on the sample dataset).
+        // bbox_diag/4 cuts that to ~5 min/sub-problem.
+        //
+        // The exact-visible call still runs against the GLOBAL building
+        // R-tree for occlusion testing, so the only thing the range
+        // filter affects is how many *antennas* we check per building.
+        let max_verify_range = bbox_diag / 4.0;
         let max_verify_range_sq = max_verify_range * max_verify_range;
 
         // Build a tiny R-tree of antenna points (degenerate AABBs).

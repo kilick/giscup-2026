@@ -149,9 +149,18 @@ const BUILDINGS = /*BUILDINGS_JSON*/;
 const TX_BASE = /*TRANSFORM_JSON*/;
 
 // ─── Coordinate transform ────────────────────────────────────────────────────
+const WHEEL_ZOOM_SENSITIVITY = 0.0015;
+const MAX_ZOOM = 40;
+const MIN_ZOOM = 1;
+const DRAG_THRESHOLD_PX = 3;
+
 let mapScale = 1;
-function wx(x) { return (TX_BASE.pad + (x - TX_BASE.min_x) * TX_BASE.scale) * mapScale; }
-function wy(y) { return (TX_BASE.pad + TX_BASE.draw_h - (y - TX_BASE.min_y) * TX_BASE.scale) * mapScale; }
+let viewZoom = 1;
+let viewOffsetX = 0;
+let viewOffsetY = 0;
+function wx(x) { return ((TX_BASE.pad + (x - TX_BASE.min_x) * TX_BASE.scale) * mapScale) * viewZoom + viewOffsetX; }
+function wy(y) { return ((TX_BASE.pad + TX_BASE.draw_h - (y - TX_BASE.min_y) * TX_BASE.scale) * mapScale) * viewZoom + viewOffsetY; }
+function resetView() { viewZoom = 1; viewOffsetX = 0; viewOffsetY = 0; rebuildBldgPts(); }
 
 let BLDG_PTS = [];
 function rebuildBldgPts() {
@@ -342,8 +351,10 @@ function resizeCanvases() {
 resizeCanvases();
 window.addEventListener("resize", resizeCanvases);
 
-// Map click for tile selection
+// Map click for tile selection (suppressed if a drag just happened)
+let justDragged = false;
 mapCv.addEventListener("click", (e) => {
+  if (justDragged) { justDragged = false; return; }
   if (!tiles || tiles.length === 0) return;
   const rect = mapCv.getBoundingClientRect();
   const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
@@ -355,6 +366,46 @@ mapCv.addEventListener("click", (e) => {
     if (cx >= l && cx <= r && cy >= tp && cy <= bt) { selectedTile = t.id; return; }
   }
 });
+
+mapCv.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const rect = mapCv.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const factor = Math.exp(-e.deltaY * WHEEL_ZOOM_SENSITIVITY);
+  const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, viewZoom * factor));
+  if (newZoom === viewZoom) return;
+  // Keep the world point under the cursor stationary on screen.
+  const ratio = newZoom / viewZoom;
+  viewOffsetX = mx - (mx - viewOffsetX) * ratio;
+  viewOffsetY = my - (my - viewOffsetY) * ratio;
+  viewZoom = newZoom;
+  if (viewZoom === MIN_ZOOM) { viewOffsetX = 0; viewOffsetY = 0; }
+  rebuildBldgPts();
+}, { passive: false });
+
+let dragStart = null;
+mapCv.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  dragStart = { mx: e.clientX, my: e.clientY, ox: viewOffsetX, oy: viewOffsetY, moved: false };
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragStart) return;
+  const dx = e.clientX - dragStart.mx;
+  const dy = e.clientY - dragStart.my;
+  if (!dragStart.moved && Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+  dragStart.moved = true;
+  viewOffsetX = dragStart.ox + dx;
+  viewOffsetY = dragStart.oy + dy;
+  rebuildBldgPts();
+});
+window.addEventListener("mouseup", () => {
+  if (!dragStart) return;
+  if (dragStart.moved) justDragged = true;
+  dragStart = null;
+});
+
+mapCv.addEventListener("dblclick", (e) => { e.preventDefault(); resetView(); });
 
 // ─── Colors ──────────────────────────────────────────────────────────────────
 function covColor(c, tau) {
@@ -473,12 +524,15 @@ function drawMap(d) {
     mapCtx.fill();
   }
 
-  // Tile overlay
+  // Tile overlay — visible grid lines + per-tile id label
   if (tiles && tiles.length > 0) {
     const TILE_COLORS = [
-      "rgba(80,120,255,0.06)","rgba(255,120,80,0.06)","rgba(80,255,120,0.06)",
-      "rgba(255,80,255,0.06)","rgba(255,255,80,0.06)","rgba(80,255,255,0.06)",
+      "rgba(80,120,255,0.10)","rgba(255,120,80,0.10)","rgba(80,255,120,0.10)",
+      "rgba(255,80,255,0.10)","rgba(255,255,80,0.10)","rgba(80,255,255,0.10)",
     ];
+    mapCtx.font = "10px monospace";
+    mapCtx.textAlign = "left";
+    mapCtx.textBaseline = "top";
     for (const t of tiles) {
       const x0 = wx(t.bounds[0]), y0 = wy(t.bounds[3]);
       const x1 = wx(t.bounds[2]), y1 = wy(t.bounds[1]);
@@ -487,9 +541,18 @@ function drawMap(d) {
       mapCtx.fillStyle = TILE_COLORS[t.id % TILE_COLORS.length];
       mapCtx.fillRect(left, top, w, h);
       const isSel = t.id === selectedTile;
-      mapCtx.strokeStyle = isSel ? "#ff0" : "rgba(255,255,255,0.1)";
-      mapCtx.lineWidth = isSel ? 2 : 0.4;
+      mapCtx.strokeStyle = isSel ? "#ff0" : "rgba(255,255,255,0.45)";
+      mapCtx.lineWidth = isSel ? 2.5 : 1.2;
       mapCtx.strokeRect(left, top, w, h);
+      // Tile id + building count label (top-left corner of tile)
+      if (w > 40 && h > 18) {
+        const label = `${t.id}·${t.n}`;
+        const txtW = mapCtx.measureText(label).width;
+        mapCtx.fillStyle = "rgba(10,10,22,0.7)";
+        mapCtx.fillRect(left + 2, top + 2, txtW + 4, 12);
+        mapCtx.fillStyle = isSel ? "#ff0" : "rgba(220,220,255,0.85)";
+        mapCtx.fillText(label, left + 4, top + 3);
+      }
     }
   }
 
@@ -501,6 +564,16 @@ function drawMap(d) {
   mapCtx.textAlign = "left";
   const nAnt = d.antennas ? d.antennas.length : 0;
   mapCtx.fillText(`${nAnt}/${d.k} antennas  ·  ${d.score}/${d.n} serviced`, 8, 19);
+
+  // Zoom indicator + control hint
+  if (viewZoom > 1.001) {
+    const W = mapCv.width / devicePixelRatio;
+    mapCtx.fillStyle = "rgba(10,10,22,0.75)";
+    mapCtx.fillRect(W - 184, 4, 180, 22);
+    mapCtx.fillStyle = "#8aadee";
+    mapCtx.font = "11px monospace";
+    mapCtx.fillText(`zoom ${viewZoom.toFixed(2)}× · dblclk reset`, W - 178, 19);
+  }
 
   document.getElementById("map-badge").textContent = `τ=${d.tau} k=${d.k}`;
 }

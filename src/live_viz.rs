@@ -126,6 +126,41 @@ impl VizPhase {
 }
 
 impl VizSnapshot {
+    /// Build a "minimal" snapshot for phase-summary pushes (e.g. post-greedy
+    /// or end-of-SA-round in the tiled solver), where most SA-loop fields
+    /// (move stats, temperature, recent deltas, etc.) aren't tracked.
+    /// `serviced` is a sparse set of building IDs known to meet τ; the
+    /// returned `coverage` vec is `1.0` at those IDs and `0.0` elsewhere.
+    pub fn minimal(
+        tau: f64,
+        k: usize,
+        phase: VizPhase,
+        iteration: u64,
+        score: usize,
+        n_buildings: usize,
+        antennas: Vec<[f64; 2]>,
+        serviced: &[usize],
+        elapsed_secs: f64,
+    ) -> Self {
+        let mut coverage = vec![0.0_f64; n_buildings];
+        for &id in serviced {
+            if id < n_buildings { coverage[id] = 1.0; }
+        }
+        VizSnapshot {
+            tau, k, phase, iteration,
+            temperature: 0.0,
+            score, best_score: score, n_buildings,
+            antennas, coverage,
+            moves_total: 0, moves_accepted: 0,
+            moves_by_type: [0; 4], accepted_by_type: [0; 4],
+            elapsed_secs, levy_scale: 0.0,
+            tiles: None,
+            last_move: None, newly_serviced: 0, time_budget: 0.0,
+            recent_deltas: Vec::new(), antenna_uniqueness: Vec::new(),
+            near_threshold_count: 0, stagnant_iters: 0,
+        }
+    }
+
     /// Serialize to JSON without serde.  Follows the same hand-rolled pattern
     /// used in `animate.rs`.
     pub fn to_json(&self) -> String {
@@ -236,8 +271,18 @@ impl VizSnapshot {
 /// throttle ensures only ~20 snapshots/sec actually get serialized.  The
 /// fast-path (throttled) costs one `Instant::elapsed()` + one atomic load
 /// (~20-40 ns).
+/// Slot holds the latest snapshot plus a monotonically incrementing generation
+/// counter.  Receivers track the last generation they've forwarded so that:
+///   - reads are non-destructive (the slot retains the latest state for the
+///     next browser tab to connect)
+///   - duplicate sends to the same browser are skipped
+struct Slot {
+    gen: u64,
+    snapshot: Option<VizSnapshot>,
+}
+
 pub struct VizSender {
-    slot: Arc<Mutex<Option<VizSnapshot>>>,
+    slot: Arc<Mutex<Slot>>,
     min_interval_nanos: u64,
     last_send_nanos: AtomicU64,
     epoch: Instant,
@@ -246,12 +291,12 @@ pub struct VizSender {
 /// Receiver side, owned by the HTTP server thread.
 #[derive(Clone)]
 pub struct VizReceiver {
-    slot: Arc<Mutex<Option<VizSnapshot>>>,
+    slot: Arc<Mutex<Slot>>,
 }
 
 /// Create a sender/receiver pair with the given target update rate.
 pub fn viz_channel(hz: u32) -> (VizSender, VizReceiver) {
-    let slot = Arc::new(Mutex::new(None));
+    let slot = Arc::new(Mutex::new(Slot { gen: 0, snapshot: None }));
     let interval_nanos = 1_000_000_000u64 / hz.max(1) as u64;
     let epoch = Instant::now();
     (
@@ -266,12 +311,17 @@ pub fn viz_channel(hz: u32) -> (VizSender, VizReceiver) {
 }
 
 impl VizSender {
+    fn store(&self, snapshot: VizSnapshot) {
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.gen = slot.gen.wrapping_add(1);
+            slot.snapshot = Some(snapshot);
+        }
+    }
+
     /// Attempt to send a snapshot.  Returns immediately (no-op) if the
     /// throttle interval hasn't elapsed since the last successful send.
     pub fn try_send(&self, snapshot: VizSnapshot) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(snapshot);
-        }
+        self.store(snapshot);
     }
 
     /// Returns true if enough time has passed since the last send.
@@ -291,16 +341,22 @@ impl VizSender {
     pub fn force_send(&self, snapshot: VizSnapshot) {
         let now_nanos = self.epoch.elapsed().as_nanos() as u64;
         self.last_send_nanos.store(now_nanos, Ordering::Relaxed);
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(snapshot);
-        }
+        self.store(snapshot);
     }
 }
 
 impl VizReceiver {
-    /// Non-blocking read.  Returns `Some(snapshot)` if new data is available.
-    fn take(&self) -> Option<VizSnapshot> {
-        self.slot.lock().ok()?.take()
+    /// Non-blocking, non-destructive read.  Returns `Some((gen, snapshot))` if
+    /// the slot's generation differs from `last_seen_gen`; otherwise `None`.
+    /// `None` for `last_seen_gen` means "I haven't seen anything yet" — use
+    /// this on a fresh SSE connection so the latest snapshot is always sent.
+    fn peek_if_newer(&self, last_seen_gen: Option<u64>) -> Option<(u64, VizSnapshot)> {
+        let slot = self.slot.lock().ok()?;
+        if Some(slot.gen) != last_seen_gen {
+            slot.snapshot.as_ref().map(|s| (slot.gen, s.clone()))
+        } else {
+            None
+        }
     }
 }
 
@@ -449,9 +505,14 @@ impl LiveVizServer {
         }
         let _ = stream.flush();
 
-        // Stream snapshots until the connection breaks
+        // Stream snapshots until the connection breaks.  Track the last
+        // generation we forwarded so we don't repeat the same snapshot, but
+        // ALSO so a freshly-connecting browser always picks up whatever's
+        // currently in the slot.
+        let mut last_seen_gen: Option<u64> = None;
         loop {
-            if let Some(snapshot) = receiver.take() {
+            if let Some((gen, snapshot)) = receiver.peek_if_newer(last_seen_gen) {
+                last_seen_gen = Some(gen);
                 let json = snapshot.to_json();
                 let msg = format!("data: {}\n\n", json);
                 if stream.write_all(msg.as_bytes()).is_err() {
