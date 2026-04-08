@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Rust solution for ACM SIGSPATIAL GIS Cup 2026: place k antennas on building perimeters to maximize buildings with ≥ τ fraction of perimeter visible from at least one antenna. Nine sub-problems: 3 threshold values × 3 antenna counts.
+Rust solution for ACM SIGSPATIAL GIS Cup 2026: place k antennas on building perimeters to maximize buildings with ≥ τ fraction of perimeter visible from at least one antenna. Nine sub-problems: **τ ∈ {0.25, 0.5, 0.75}** × **k ∈ {50, 500, 1000}** (per the official sample dataset announcement at https://sigspatial2026.sigspatial.org/giscup.html). The official sample dataset is at `data/competition/sample.geojson` (12,860 buildings, EPSG:32611, ~4.6 km × 4.6 km urban area).
 
 ## Build & Test
 
@@ -13,8 +13,19 @@ cargo build --release
 # Run all tests (must stay green before any commit)
 cargo test
 
-# Run with logging
-RUST_LOG=info cargo run --release -- --input data/test.json --output out.txt --tau 0.3,0.5,0.7 --k 5,10,25 --spacing 5.0
+# Run on the official sample dataset (recommended)
+bash scripts/competition_benchmark.sh                      # 30 min full sweep
+bash scripts/competition_benchmark.sh --quick              # 60s smoke test
+
+# Or directly:
+RUST_LOG=info cargo run --release -- \
+    --input data/competition/sample.geojson \
+    --output submission.txt \
+    --tau 0.25,0.5,0.75 --k 50,500,1000 \
+    --time-budget 1800 --auto
+
+# Live visualization on the sample dataset
+bash scripts/liveviz_sample.sh                             # τ=0.5 k=500 default
 ```
 
 **Windows note:** requires MSYS2 MinGW64 on PATH for the GNU linker.
@@ -137,11 +148,13 @@ Fixed benchmark datasets in `data/benchmarks/` (10 seeded datasets, 20-750 build
 
 ## Competition Day Checklist (August 15–16, 2026)
 
-1. Download dataset → `data/`
+The competition uses **τ ∈ {0.25, 0.5, 0.75}** and **k ∈ {50, 500, 1000}** (per https://sigspatial2026.sigspatial.org/giscup.html). Submission is a zip containing the text file + source code folder with compilation instructions.
+
+1. Download dataset → `data/competition/competition.geojson`
 2. `cargo test` — all green
 3. `cargo build --release`
-4. Quick test run on small subset to verify I/O format
-5. Run all 9 sub-problems with auto-tuning: `RUST_LOG=info cargo run --release -- --input data/competition.json --output submission.txt --tau 0.3,0.5,0.7 --k 50,100,200 --time-budget 3600 --auto`
-6. Verify submission: `cargo run --release --bin verify -- --input data/competition.json --submission submission.txt --tau 0.3,0.5,0.7 --k 50,100,200`
+4. Quick test: `bash scripts/competition_benchmark.sh --input data/competition/competition.geojson --quick`
+5. Full sweep: `RUST_LOG=info cargo run --release -- --input data/competition/competition.geojson --output submission.txt --tau 0.25,0.5,0.75 --k 50,500,1000 --time-budget 3600 --auto`
+6. Verify: `cargo run --release --bin verify -- --input data/competition/competition.geojson --submission submission.txt --tau 0.25,0.5,0.75 --k 50,500,1000`
 7. Visually spot-check results with `--visualize-dir`
 8. Zip source + instructions + `submission.txt` → submit

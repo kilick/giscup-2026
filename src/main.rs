@@ -74,12 +74,14 @@ struct Args {
     #[arg(short, long, default_value = "submission.txt")]
     output: PathBuf,
 
-    /// Threshold values (comma-separated, e.g. "0.3,0.5,0.7").
-    #[arg(short, long, value_delimiter = ',')]
+    /// Threshold values (comma-separated). Defaults to the official GIS Cup
+    /// 2026 competition values: 0.25, 0.5, 0.75.
+    #[arg(short, long, value_delimiter = ',', default_value = "0.25,0.5,0.75")]
     tau: Vec<f64>,
 
-    /// Number of antennas values (comma-separated, e.g. "50,100,200").
-    #[arg(short, long, value_delimiter = ',')]
+    /// Number of antennas values (comma-separated). Defaults to the official
+    /// GIS Cup 2026 competition values: 50, 500, 1000.
+    #[arg(short, long, value_delimiter = ',', default_value = "50,500,1000")]
     k: Vec<usize>,
 
     /// Candidate sampling spacing (smaller = more candidates = slower but better).

@@ -4,7 +4,15 @@
 
 Place `k` antennas on building perimeters in 2D to maximize the number of
 buildings where ≥ τ fraction of their perimeter is visible (line-of-sight)
-from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
+from at least one antenna. **9 sub-problems: τ ∈ {0.25, 0.5, 0.75} × k ∈ {50, 500, 1000}** (per the official sample dataset announcement at https://sigspatial2026.sigspatial.org/giscup.html).
+
+**Sample dataset** (April 2026, `data/competition/sample.geojson`):
+- 12,860 buildings, EPSG:32611 projected coordinates
+- ~4.6 km × 4.6 km urban area (610 bldgs/km²)
+- Mixed building shapes: 46% rectangles, 24% L-shapes, 18% T/U, 12% complex
+- Median building size 18m, p99 66m, max 412m
+
+**Submission format**: zip file containing (1) text file with solutions for all 9 sub-problems, and (2) source code folder with compilation/execution instructions. Each sub-problem in the text file: line 1 `(τ, k)`, line 2 comma-separated antenna coordinates, line 3 comma-separated serviced building IDs. Scoring: per (τ, k), `your_score / best_score_among_all_submissions`. Ranking is total points across all 9 sub-problems.
 
 ## Completed
 
