@@ -13,9 +13,10 @@ cargo build --release
 # Run all tests (must stay green before any commit)
 cargo test
 
-# Run on the official sample dataset (recommended)
-bash scripts/competition_benchmark.sh                      # 30 min full sweep
-bash scripts/competition_benchmark.sh --quick              # 60s smoke test
+# Run the canonical benchmark on the official sample dataset
+bash scripts/benchmark.sh                                  # 30 min full sweep
+bash scripts/benchmark.sh --quick                          # 60s smoke test
+bash scripts/benchmark.sh --name v3 --taus 0.5 --ks 50     # focused single-cell run
 
 # Or directly:
 RUST_LOG=info cargo run --release -- \
@@ -141,10 +142,18 @@ write_submission_file(path, &results)
 
 ## Benchmarks
 
-Fixed benchmark datasets in `data/benchmarks/` (10 seeded datasets, 20-750 buildings).
-- Generate: `bash scripts/generate_benchmarks.sh`
-- Run: `bash scripts/run_benchmarks.sh`
-- Visualize: add `--visualize-dir <dir>` to solver invocation
+The canonical benchmark is `bash scripts/benchmark.sh`, which runs the full
+9-cell (τ, k) grid against `data/competition/sample.geojson` and verifies
+each sub-problem with the standalone `verify` binary.  Outputs go to
+`data/competition/results/<name>.{txt,log,_verify.txt,_summary.tsv}`.
+
+Use `--name <label>` to differentiate runs (e.g. `--name v3`) so they don't
+overwrite each other, `--quick` for a 60s smoke test, or `--taus`/`--ks` to
+focus on a single sub-problem cell.
+
+The baseline for "did I improve?" comparisons is `data/competition/BENCHMARK_RESULTS.md`
+(captured from the `sample_run3` baseline).  The sample dataset profile and
+edge cases are in `data/competition/SAMPLE_FINDINGS.md`.
 
 ## Competition Day Checklist (August 15–16, 2026)
 
@@ -153,8 +162,8 @@ The competition uses **τ ∈ {0.25, 0.5, 0.75}** and **k ∈ {50, 500, 1000}** 
 1. Download dataset → `data/competition/competition.geojson`
 2. `cargo test` — all green
 3. `cargo build --release`
-4. Quick test: `bash scripts/competition_benchmark.sh --input data/competition/competition.geojson --quick`
-5. Full sweep: `RUST_LOG=info cargo run --release -- --input data/competition/competition.geojson --output submission.txt --tau 0.25,0.5,0.75 --k 50,500,1000 --time-budget 3600 --auto`
-6. Verify: `cargo run --release --bin verify -- --input data/competition/competition.geojson --submission submission.txt --tau 0.25,0.5,0.75 --k 50,500,1000`
+4. Quick test: `bash scripts/benchmark.sh --input data/competition/competition.geojson --quick`
+5. Full sweep: `bash scripts/benchmark.sh --input data/competition/competition.geojson --budget 3600`
+6. Verify: `cargo run --release --bin verify -- --input data/competition/competition.geojson --submission data/competition/results/sample.txt --tau 0.25,0.5,0.75 --k 50,500,1000`
 7. Visually spot-check results with `--visualize-dir`
 8. Zip source + instructions + `submission.txt` → submit

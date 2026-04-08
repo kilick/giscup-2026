@@ -1,9 +1,6 @@
 /target/
 .claude/
 
-# Benchmark results — track baseline, ignore ephemeral current run
-data/benchmarks/results/current.tsv
-
 # Autoresearch experiment log — must survive git reset --hard
 autoresearch/results.tsv
 autoresearch/run.log
@@ -11,13 +8,10 @@ autoresearch/run.log
 # Experiment logs (large, regenerable) — keep findings.md, drop everything else
 data/experiments/**/*.log
 data/experiments/**/*.txt
+data/experiments/**/*.json
 
-# Stress test datasets (large, regenerable via gen_dataset_fast)
-data/stress_tests/stress_*.json
-
-# Competition run results (the dataset itself is committed)
+# Competition benchmark results (the dataset itself is committed)
 data/competition/results/
-data/synthetic/
 
 # OptiX build artifacts
 optix_bench/*.exe
