@@ -88,6 +88,107 @@ pub fn parse_json(path: &Path) -> io::Result<Dataset> {
     Ok(Dataset { buildings, original_ids })
 }
 
+/// Parse buildings from a GeoJSON FeatureCollection. This is the format the
+/// official GIS Cup sample dataset ships in (EPSG:32611 projected
+/// coordinates, Polygon features with `properties.id`).
+pub fn parse_geojson(path: &Path) -> io::Result<Dataset> {
+    let content = fs::read_to_string(path)?;
+    let root: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let features = root.get("features")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+            "GeoJSON: missing 'features' array"))?;
+
+    let mut buildings = Vec::with_capacity(features.len());
+    let mut original_ids = Vec::with_capacity(features.len());
+
+    for (idx, feat) in features.iter().enumerate() {
+        // Extract id from properties (may be int, string, or absent)
+        let orig_id = feat.get("properties")
+            .and_then(|p| p.get("id"))
+            .map(|v| match v {
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| idx.to_string());
+
+        // Extract geometry. Support Polygon (single outer ring + optional holes)
+        // and MultiPolygon (treat first polygon's outer ring; rare for buildings).
+        let geom = feat.get("geometry")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                format!("Feature {idx}: missing geometry")))?;
+        let geom_type = geom.get("type").and_then(|t| t.as_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                format!("Feature {idx}: missing geometry.type")))?;
+
+        // outer_ring will be Vec<[f64;2]>
+        let outer_ring: Vec<[f64; 2]> = match geom_type {
+            "Polygon" => {
+                // coordinates: [[ [x,y], [x,y], ... ], (optional holes...)]
+                let coords = geom.get("coordinates")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                        format!("Feature {idx}: Polygon missing coordinates")))?;
+                let outer = coords.first()
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                        format!("Feature {idx}: Polygon empty coordinates")))?;
+                outer.iter().filter_map(|p| {
+                    let arr = p.as_array()?;
+                    let x = arr.first()?.as_f64()?;
+                    let y = arr.get(1)?.as_f64()?;
+                    Some([x, y])
+                }).collect()
+            }
+            "MultiPolygon" => {
+                // coordinates: [ [[ [x,y]... ], holes...], polygon2, ... ]
+                let polys = geom.get("coordinates")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                        format!("Feature {idx}: MultiPolygon missing coordinates")))?;
+                let first_poly = polys.first()
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                        format!("Feature {idx}: MultiPolygon empty")))?;
+                let outer = first_poly.first()
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                        format!("Feature {idx}: MultiPolygon polygon empty")))?;
+                outer.iter().filter_map(|p| {
+                    let arr = p.as_array()?;
+                    let x = arr.first()?.as_f64()?;
+                    let y = arr.get(1)?.as_f64()?;
+                    Some([x, y])
+                }).collect()
+            }
+            other => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("Feature {idx}: unsupported geometry type {other}")));
+            }
+        };
+
+        if outer_ring.len() < 3 {
+            // Skip degenerate features rather than fail the whole parse
+            continue;
+        }
+
+        original_ids.push(orig_id);
+        let vertices: Vec<Point> = outer_ring.into_iter()
+            .map(|[x, y]| Point::new(x, y))
+            .collect();
+        let mut poly = Polygon::new(buildings.len(), vertices);
+        normalize_polygon(&mut poly);
+        buildings.push(poly);
+    }
+
+    let n_total = buildings.len();
+    info!("Parsed {n_total} buildings from GeoJSON");
+    Ok(Dataset { buildings, original_ids })
+}
+
 /// Parse buildings from a simple CSV/TSV format:
 ///   building_id, x1, y1, x2, y2, x3, y3, ...
 /// One building per line.
@@ -134,6 +235,11 @@ pub fn parse_csv(path: &Path) -> io::Result<Dataset> {
 }
 
 /// Auto-detect format and parse.
+///
+/// Supports three formats:
+/// 1. Flat JSON: `[{"id":..., "coordinates":[[x,y],...]}, ...]`
+/// 2. GeoJSON FeatureCollection (the official GIS Cup sample format)
+/// 3. CSV: `building_id, x1, y1, x2, y2, ...`
 pub fn parse_input(path: &Path) -> io::Result<Dataset> {
     let ext = path
         .extension()
@@ -141,13 +247,23 @@ pub fn parse_input(path: &Path) -> io::Result<Dataset> {
         .unwrap_or("")
         .to_lowercase();
 
-    match ext.as_str() {
-        "json" | "geojson" => parse_json(path),
-        "csv" | "tsv" | "txt" => parse_csv(path),
-        _ => {
-            // Try JSON first, then CSV
-            parse_json(path).or_else(|_| parse_csv(path))
+    // Both .json and .geojson can hold either format. Sniff the first non-
+    // whitespace character: '[' is flat JSON array, '{' is GeoJSON object.
+    let try_json_or_geojson = |p: &Path| -> io::Result<Dataset> {
+        let content = fs::read_to_string(p)?;
+        let first_nonws = content.chars().find(|c| !c.is_whitespace());
+        match first_nonws {
+            Some('{') => parse_geojson(p),
+            Some('[') => parse_json(p),
+            _ => parse_json(p).or_else(|_| parse_geojson(p)),
         }
+    };
+
+    match ext.as_str() {
+        "geojson" => parse_geojson(path),
+        "json" => try_json_or_geojson(path),
+        "csv" | "tsv" | "txt" => parse_csv(path),
+        _ => try_json_or_geojson(path).or_else(|_| parse_csv(path)),
     }
 }
 

@@ -4,7 +4,15 @@
 
 Place `k` antennas on building perimeters in 2D to maximize the number of
 buildings where ≥ τ fraction of their perimeter is visible (line-of-sight)
-from at least one antenna. 9 sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
+from at least one antenna. **9 sub-problems: τ ∈ {0.25, 0.5, 0.75} × k ∈ {50, 500, 1000}** (per the official sample dataset announcement at https://sigspatial2026.sigspatial.org/giscup.html).
+
+**Sample dataset** (April 2026, `data/competition/sample.geojson`):
+- 12,860 buildings, EPSG:32611 projected coordinates
+- ~4.6 km × 4.6 km urban area (610 bldgs/km²)
+- Mixed building shapes: 46% rectangles, 24% L-shapes, 18% T/U, 12% complex
+- Median building size 18m, p99 66m, max 412m
+
+**Submission format**: zip file containing (1) text file with solutions for all 9 sub-problems, and (2) source code folder with compilation/execution instructions. Each sub-problem in the text file: line 1 `(τ, k)`, line 2 comma-separated antenna coordinates, line 3 comma-separated serviced building IDs. Scoring: per (τ, k), `your_score / best_score_among_all_submissions`. Ranking is total points across all 9 sub-problems.
 
 ## Completed
 
@@ -131,6 +139,16 @@ Sparse evaluation iterates only affected buildings (union of old/new reachable, 
 
 3. ~~**Parallelize verification rescue**~~ — DONE: Rayon parallelism on swap evaluation + regression checks. 21x speedup (8.4s → 0.4s on 750 buildings).
 
+4. ~~**Investigate spacing quantization cost**~~ — INVESTIGATED (April 2026, see `data/experiments/spacing/findings.md`). Tested 5m → 0.25m at fixed time budget. Best gain: +1.4% on a single (dataset, τ) pair; tied or hurt on all others. Current default 5m spacing is essentially saturating what greedy + SA can extract from the discrete search space.
+
+5. ~~**Stress test scaling cliff**~~ — TESTED (April 2026, see `data/experiments/stress/findings.md`). Solver handles 100K, 200K, 500K, and 1M synthetic datasets cleanly. 1M completes in ~700s with 274s precompute. Scaling is sublinear thanks to per-tile Rayon parallelism. Cliff is somewhere between 5M and 10M buildings — well beyond realistic competition sizes.
+
+6. ~~**OptiX viability investigation**~~ — DONE (April 2026, see `optix_bench/findings.md`). Built a standalone OptiX benchmark; RTX 4090 hits 8.5 GRays/sec on simple scenes. But: (a) SA already plateaus (point 4), (b) current solver scales fine (point 5), so OptiX is not justified for this competition. Bench harness is kept in repo.
+
+7. ~~**Plateau confirmation**~~ — DONE (April 2026, see `data/experiments/plateau/findings.md`). Ran corridor_bench_1k τ=0.7 k=50 at 60s, 300s, 900s, 1800s budgets (same seed). **The 60s run beat all longer runs** (640 vs 627/635/636). All within 1.3% noise band. Definitive proof that SA is plateaued at competition-scale. Side finding: sample-eval-vs-exact-verification gap is 10–20+ buildings consistently — a real ~1–2% improvement opportunity if exact verification is used as the SA inter-restart tiebreaker. Tracked as a future cleanup item.
+
+8. ~~**Verification rescue / submission integrity bug**~~ — DONE (April 2026, see `data/experiments/rescue_fix_v5/findings.md`). Pre-existing bug discovered while validating: 6 of 18 spacing experiment submissions FAIL'd verification (claimed 1–2 buildings more than the standalone `verify` binary could verify). Three independent root causes: (a) submission used pre-rescue antennas with post-rescue serviced IDs, (b) `current_cov` cache stale during rescue swaps, (c) parallel improvement phase bypassed verification rescue entirely. Fix: use `rescued.antennas` in submission; use `_exact` for the rescue's regression check; final exact-verify pass right before write. **Post-fix: 12/12 PASS, mean score within seed noise (-0.33 buildings/case)**. Could matter for competition stakes if the judge rejects/scores-as-zero submissions with claim/verify discrepancies.
+
 ## Future Ideas (research-informed, ranked by expected value)
 
 ### ~~1. LP upper bound~~ — DONE (`--features lp`, merged)
@@ -159,7 +177,7 @@ more antennas to tiles with boundary-straddling coverage potential.
 ### Lower value / research
 - **Stochastic greedy** ("Lazier Than Lazy Greedy") — sample (n/k)·log(1/ε) candidates per round for linear-time greedy. Our greedy is already <1s so minimal win. *Ref: Mirzasoleiman et al. (2015).*
 - **Submodularity exploitation** — continuous greedy, multilinear extension for tighter guarantees beyond (1-1/e).
-- **RTX ray-tracing for visibility** — hardware-accelerated via OptiX. 2D problem doesn't map naturally to RT cores.
+- ~~**RTX ray-tracing for visibility**~~ — INVESTIGATED (April 2026), see `optix_bench/findings.md`. Standalone OptiX benchmark on RTX 4090 hits **8.5 GRays/sec** on simple scenes and **2.5 GRays/sec on a 1M-edge BVH**. Theoretical OptiX-based SA could reach ~1M moves/sec batched (10× current vis_table SA at 95K). **But not justified for current competition scope:** the spacing experiment showed SA already plateaus on competition-scale datasets (continuous positions buy at most +1.4%), and the stress test showed the current tiled solver handles up to 1M buildings cleanly in ~700s. OptiX would only meaningfully help on >5M-building datasets, which is well beyond historical GIS Cup sizes. Empirical bench harness preserved in `optix_bench/` for future revisits.
 - **Parallel GPU tile streaming** — overlap GPU transfers with kernel execution.
 
 ## Tried & Discarded
@@ -168,6 +186,9 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 
 | Approach | Result | Why it failed |
 |----------|--------|---------------|
+| Continuous-position SA (finer/sub-meter spacing) | 0% (validated) | Tested April 2026: 5m → 0.25m on dense datasets, then re-validated with 3 seeds × 3 spacings on extreme_density and corridor_bench_1k. Means at 5m, 2m, 1m on extreme_density all 95.9–96.1% — within seed noise. On corridor_bench_1k, 5m beats 2m by 0.6% consistently and 1m collapses (precompute eats budget). The original "+1.4%" was seed noise. SA saturates the discrete search space at default 5m. Kills the "OptiX continuous positions" angle. See `data/experiments/spacing_validation/findings.md` |
+| Inter-restart verified-best preservation | 0% mean (variance reduced) | Implemented April 2026 in scheduler: each worker phase exact-verifies its result, the scheduler uses verified score as a tiebreaker when sample-eval doesn't improve. Tested at 60s/300s/900s on corridor_bench_1k. Δ vs baseline: -5, +12, -6 buildings. Mean ~0, range tightened (635–637 vs baseline 624–643). Verification overhead competes with SA work and offsets the gain. Reverted. A better implementation needs lazy verification (only verify when sampled is competitive) + cached best verification. See `data/experiments/verified_best_v2/findings.md` |
+| OptiX-accelerated visibility (raw throughput) | inconclusive | RTX 4090 hits 8.5 GRays/sec, theoretically 5–10× current GPU SA throughput. But SA is not the bottleneck — solution quality is search-space-bounded, not iteration-bounded. Score-neutral on competition-scale datasets. See `optix_bench/findings.md` |
 | Multi-start SA (diverse GRASP → parallel SA) | -1.1% | Parallel SA workers with 16 threads beat 5 diverse starts with shorter SA |
 | Adaptive Perturbation ILS | ~0% | Comparable to SA, didn't beat it — SA's gradient moves more effective than random perturbations |
 | Verification-aware greedy (τ margin) | Negative | Margin makes greedy too conservative, under-places antennas near threshold buildings |

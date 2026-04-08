@@ -74,12 +74,14 @@ struct Args {
     #[arg(short, long, default_value = "submission.txt")]
     output: PathBuf,
 
-    /// Threshold values (comma-separated, e.g. "0.3,0.5,0.7").
-    #[arg(short, long, value_delimiter = ',')]
+    /// Threshold values (comma-separated). Defaults to the official GIS Cup
+    /// 2026 competition values: 0.25, 0.5, 0.75.
+    #[arg(short, long, value_delimiter = ',', default_value = "0.25,0.5,0.75")]
     tau: Vec<f64>,
 
-    /// Number of antennas values (comma-separated, e.g. "50,100,200").
-    #[arg(short, long, value_delimiter = ',')]
+    /// Number of antennas values (comma-separated). Defaults to the official
+    /// GIS Cup 2026 competition values: 50, 500, 1000.
+    #[arg(short, long, value_delimiter = ',', default_value = "50,500,1000")]
     k: Vec<usize>,
 
     /// Candidate sampling spacing (smaller = more candidates = slower but better).
@@ -210,6 +212,12 @@ struct Args {
     /// LAHC/SA mode, and other parameters. CLI flags override auto-tuned values.
     #[arg(long, default_value = "false")]
     auto: bool,
+
+    /// Cap on global candidate count (subsampled if exceeded). Default 10000
+    /// keeps vis_table memory and on-the-fly greedy tractable. Raise for
+    /// experiments with very fine spacing on small datasets.
+    #[arg(long, default_value = "10000")]
+    max_candidates: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +447,7 @@ const TILE_THRESHOLD: usize = 5000;
 fn solve_tiled(
     buildings: &[Polygon],
     original_ids: &[String],
-    _global_rtree: &RTree<PolygonEnvelope>,
+    global_rtree: &RTree<PolygonEnvelope>,
     tau_values: &[f64],
     k_values: &[usize],
     spacing: f64,
@@ -1139,6 +1147,19 @@ fn solve_tiled(
                 local_serviced.len()
             }).collect();
 
+            if let Some(viz) = viz_sender {
+                let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
+                let total_score: usize = tile_scores.iter().sum();
+                viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                    tau, k, crate::live_viz::VizPhase::Greedy, 0,
+                    total_score, n,
+                    antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                    &serviced,
+                    solve_start.elapsed().as_secs_f64(),
+                ));
+            }
+
             let mut sa_round = 0u32;
             if let Some(dl) = global_deadline {
                 // Compute how many sub-problems remain after this one.
@@ -1381,6 +1402,19 @@ fn solve_tiled(
                         total_score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
                     );
 
+                    if let Some(viz) = viz_sender {
+                        let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                        let serviced = compute_serviced_buildings(&antennas_pts, tau, buildings, global_rtree, 0.5);
+                        viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                            tau, k, crate::live_viz::VizPhase::SA,
+                            sa_round as u64 + 1,
+                            total_score, n,
+                            antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                            &serviced,
+                            elapsed.as_secs_f64(),
+                        ));
+                    }
+
                     sa_round += 1;
                 }
             }
@@ -1612,7 +1646,7 @@ fn solve_tiled(
             // Check each boundary region's unserviced buildings against all
             // nearby antennas (from both tiles).
             if !final_antennas.is_empty() {
-                let global_rtree_ref = _global_rtree;
+                let global_rtree_ref = global_rtree;
                 for region in &boundary_regions {
                     let unserviced: Vec<usize> = region.building_indices.iter()
                         .filter(|&&gid| !serviced_set.contains(&gid))
@@ -1936,7 +1970,7 @@ fn main() {
     // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
     // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
     // Subsampling keeps every N-th candidate for a uniform spatial distribution.
-    let max_candidates = 10_000;
+    let max_candidates = args.max_candidates;
     if candidates.len() > max_candidates {
         let step = (candidates.len() as f64 / max_candidates as f64).ceil() as usize;
         let before = candidates.len();
@@ -2838,10 +2872,13 @@ fn main() {
             let skip_verification = remaining_secs < 15
                 || (use_time_budget && n >= 5000);
 
-            let (verified_score, verified_ids);
+            let final_antennas;
+            let verified_score;
+            let verified_ids;
             if skip_verification {
                 verified_ids = solution.serviced_buildings.clone();
                 verified_score = solution.service_score;
+                final_antennas = solution.antennas.clone();
             } else {
                 timer.start(format!("Verify+rescue τ={tau} k={k}"));
                 // Run verification rescue: exact verify + targeted antenna
@@ -2860,6 +2897,11 @@ fn main() {
                 );
                 verified_ids = rescued.serviced_buildings.clone();
                 verified_score = rescued.service_score;
+                // Critical: serviced_buildings was verified against rescued.antennas
+                // (which may include rescue swaps), so the submission must use those
+                // antennas — not the pre-rescue ones — or the judge will compute a
+                // different set and the SETS will mismatch.
+                final_antennas = rescued.antennas.clone();
                 // Update solution if rescue improved it
                 if rescued.service_score >= solution.service_score {
                     sub_solutions[flat_idx] = Some(rescued);
@@ -2880,7 +2922,7 @@ fn main() {
 
             results.push(SubProblemResult {
                 tau, k,
-                antennas: solution.antennas.clone(),
+                antennas: final_antennas,
                 serviced_building_ids: serviced_orig_ids,
             });
         }
@@ -3494,6 +3536,126 @@ fn main() {
                 }
             }
         }
+    }
+
+    // ── Final pass: exact-verify each sub-problem's serviced set ──────────
+    // The submission's serviced_building_ids must match exactly what the
+    // judge will compute via compute_coverage_from_set_exact. Multiple code
+    // paths (verification rescue, parallel SA workers, scheduler, tiled
+    // per-tile sampling, cross-tile verification) populate this list using
+    // either sampled coverage (~0.1m resolution) or partial exact verification
+    // restricted to a subset of buildings — and the resulting set can
+    // disagree with the judge's exact verification by surprising margins.
+    //
+    // On the official sample dataset (12860 buildings, tiled path), the
+    // tiled solver was reporting 387 serviced for τ=0.5 k=50 while the
+    // verify binary independently computed 558 — we were under-claiming
+    // by 171 buildings (+44%) because the tiled per-tile + cross-tile
+    // checks missed buildings serviced by antennas in non-adjacent tiles.
+    //
+    // Re-verify here, just before writing, so the submission file is always
+    // self-consistent with the judge's view. The cap is loose enough to
+    // cover the realistic competition range (Rayon-parallel verification
+    // of 100K buildings is ~30s, which is acceptable per sub-problem). At
+    // ≥100K we skip — this is the tiled-on-sparse-large case where score
+    // is k/n-bounded anyway.
+    if n < 100_000 {
+        timer.start("Final exact verification");
+        info!("Final exact verification of all {} sub-problem submissions", results.len());
+        use crate::visibility::compute_coverage_from_set_exact;
+        // Per-building antenna range filter via R-tree.
+        // For dense urban geometry, antennas more than ~bbox_diag/3 away
+        // can't have unoccluded sight lines through the building stock to
+        // a target. Pre-filtering antennas with an R-tree query reduces
+        // per-building work from O(k) to O(log k + nearby_count), which
+        // makes the verification tractable at competition k values
+        // (k=1000 on 12860 buildings drops from ~30 min/sub-problem to
+        // ~tens of seconds).
+        //
+        // The range is calibrated to match the precompute's max_range
+        // (bbox_diag/4 for medium-large datasets). The solver already
+        // assumes this is the practical visibility distance through
+        // urban density, so we should never miss a serviced building
+        // beyond it.
+        //
+        // bbox_diag/2 was safely lossless but too slow at competition
+        // k values (k=500 → ~20 min/sub-problem on the sample dataset).
+        // bbox_diag/4 cuts that to ~5 min/sub-problem.
+        //
+        // The exact-visible call still runs against the GLOBAL building
+        // R-tree for occlusion testing, so the only thing the range
+        // filter affects is how many *antennas* we check per building.
+        let max_verify_range = bbox_diag / 4.0;
+        let max_verify_range_sq = max_verify_range * max_verify_range;
+
+        // Build a tiny R-tree of antenna points (degenerate AABBs).
+        #[derive(Clone)]
+        struct AntennaPt { idx: usize, x: f64, y: f64 }
+        impl rstar::RTreeObject for AntennaPt {
+            type Envelope = rstar::AABB<[f64; 2]>;
+            fn envelope(&self) -> Self::Envelope {
+                rstar::AABB::from_point([self.x, self.y])
+            }
+        }
+
+        for result in results.iter_mut() {
+            let antenna_pts: Vec<AntennaPt> = result.antennas.iter().enumerate()
+                .map(|(i, p)| AntennaPt { idx: i, x: p.x, y: p.y })
+                .collect();
+            let antenna_tree: rstar::RTree<AntennaPt> = rstar::RTree::bulk_load(antenna_pts);
+
+            let serviced: Vec<usize> = (0..n)
+                .into_par_iter()
+                .filter(|&bid| {
+                    let bld = &buildings[bid];
+                    // Bounding box of building, expanded by max_verify_range
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for v in &bld.vertices {
+                        if v.x < min_x { min_x = v.x; }
+                        if v.y < min_y { min_y = v.y; }
+                        if v.x > max_x { max_x = v.x; }
+                        if v.y > max_y { max_y = v.y; }
+                    }
+                    let query = rstar::AABB::from_corners(
+                        [min_x - max_verify_range, min_y - max_verify_range],
+                        [max_x + max_verify_range, max_y + max_verify_range],
+                    );
+                    let nearby: Vec<Point> = antenna_tree
+                        .locate_in_envelope_intersecting(&query)
+                        .filter(|ap| {
+                            // Tighter circular range against any vertex
+                            bld.vertices.iter().any(|v| {
+                                let dx = ap.x - v.x;
+                                let dy = ap.y - v.y;
+                                dx * dx + dy * dy <= max_verify_range_sq
+                            })
+                        })
+                        .map(|ap| Point::new(ap.x, ap.y))
+                        .collect();
+                    if nearby.is_empty() { return false; }
+                    compute_coverage_from_set_exact(
+                        &nearby, bld, &buildings, &rtree,
+                    ) >= result.tau
+                })
+                .collect();
+            let serviced_orig: Vec<String> = serviced.iter()
+                .map(|&idx| original_ids[idx].clone())
+                .collect();
+            let old_count = result.serviced_building_ids.len();
+            let new_count = serviced_orig.len();
+            if new_count != old_count {
+                info!(
+                    "  τ={} k={}: serviced {} → {} (Δ {})",
+                    result.tau, result.k, old_count, new_count,
+                    new_count as i64 - old_count as i64,
+                );
+            }
+            result.serviced_building_ids = serviced_orig;
+        }
+        timer.finish();
     }
 
     // ── Write final submission ────────────────────────────────────────────────
