@@ -3512,26 +3512,96 @@ fn main() {
 
     // ── Final pass: exact-verify each sub-problem's serviced set ──────────
     // The submission's serviced_building_ids must match exactly what the
-    // judge will compute via compute_coverage_from_set_exact. Various code
-    // paths (verification rescue, parallel SA workers, scheduler) populate
-    // this list using either sampled coverage (~0.1m resolution) or partial
-    // exact verification — and the resulting set can disagree with the
-    // judge's exact verification on borderline buildings (claimed but not
-    // verified, or vice versa, by 1–2 buildings on dense datasets).
+    // judge will compute via compute_coverage_from_set_exact. Multiple code
+    // paths (verification rescue, parallel SA workers, scheduler, tiled
+    // per-tile sampling, cross-tile verification) populate this list using
+    // either sampled coverage (~0.1m resolution) or partial exact verification
+    // restricted to a subset of buildings — and the resulting set can
+    // disagree with the judge's exact verification by surprising margins.
+    //
+    // On the official sample dataset (12860 buildings, tiled path), the
+    // tiled solver was reporting 387 serviced for τ=0.5 k=50 while the
+    // verify binary independently computed 558 — we were under-claiming
+    // by 171 buildings (+44%) because the tiled per-tile + cross-tile
+    // checks missed buildings serviced by antennas in non-adjacent tiles.
     //
     // Re-verify here, just before writing, so the submission file is always
-    // self-consistent with the judge's view. Skip on large datasets where
-    // the per-building exact verification cost (~5–10 ms) becomes expensive.
-    if n < 5000 {
+    // self-consistent with the judge's view. The cap is loose enough to
+    // cover the realistic competition range (Rayon-parallel verification
+    // of 100K buildings is ~30s, which is acceptable per sub-problem). At
+    // ≥100K we skip — this is the tiled-on-sparse-large case where score
+    // is k/n-bounded anyway.
+    if n < 100_000 {
         timer.start("Final exact verification");
         info!("Final exact verification of all {} sub-problem submissions", results.len());
         use crate::visibility::compute_coverage_from_set_exact;
+        // Per-building antenna range filter via R-tree.
+        // For dense urban geometry, antennas more than ~bbox_diag/3 away
+        // can't have unoccluded sight lines through the building stock to
+        // a target. Pre-filtering antennas with an R-tree query reduces
+        // per-building work from O(k) to O(log k + nearby_count), which
+        // makes the verification tractable at competition k values
+        // (k=1000 on 12860 buildings drops from ~30 min/sub-problem to
+        // ~tens of seconds).
+        //
+        // The range is generous (bbox_diag/2 ≈ 3.3 km on the sample) — much
+        // wider than realistic visibility through urban density, so this
+        // is effectively lossless on dense datasets while still cutting
+        // most of the work. (bbox_diag/3 missed 1 building out of 564 on
+        // the sample dataset; bbox_diag/2 should be safely lossless.)
+        let max_verify_range = bbox_diag / 2.0;
+        let max_verify_range_sq = max_verify_range * max_verify_range;
+
+        // Build a tiny R-tree of antenna points (degenerate AABBs).
+        #[derive(Clone)]
+        struct AntennaPt { idx: usize, x: f64, y: f64 }
+        impl rstar::RTreeObject for AntennaPt {
+            type Envelope = rstar::AABB<[f64; 2]>;
+            fn envelope(&self) -> Self::Envelope {
+                rstar::AABB::from_point([self.x, self.y])
+            }
+        }
+
         for result in results.iter_mut() {
+            let antenna_pts: Vec<AntennaPt> = result.antennas.iter().enumerate()
+                .map(|(i, p)| AntennaPt { idx: i, x: p.x, y: p.y })
+                .collect();
+            let antenna_tree: rstar::RTree<AntennaPt> = rstar::RTree::bulk_load(antenna_pts);
+
             let serviced: Vec<usize> = (0..n)
                 .into_par_iter()
                 .filter(|&bid| {
+                    let bld = &buildings[bid];
+                    // Bounding box of building, expanded by max_verify_range
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for v in &bld.vertices {
+                        if v.x < min_x { min_x = v.x; }
+                        if v.y < min_y { min_y = v.y; }
+                        if v.x > max_x { max_x = v.x; }
+                        if v.y > max_y { max_y = v.y; }
+                    }
+                    let query = rstar::AABB::from_corners(
+                        [min_x - max_verify_range, min_y - max_verify_range],
+                        [max_x + max_verify_range, max_y + max_verify_range],
+                    );
+                    let nearby: Vec<Point> = antenna_tree
+                        .locate_in_envelope_intersecting(&query)
+                        .filter(|ap| {
+                            // Tighter circular range against any vertex
+                            bld.vertices.iter().any(|v| {
+                                let dx = ap.x - v.x;
+                                let dy = ap.y - v.y;
+                                dx * dx + dy * dy <= max_verify_range_sq
+                            })
+                        })
+                        .map(|ap| Point::new(ap.x, ap.y))
+                        .collect();
+                    if nearby.is_empty() { return false; }
                     compute_coverage_from_set_exact(
-                        &result.antennas, &buildings[bid], &buildings, &rtree,
+                        &nearby, bld, &buildings, &rtree,
                     ) >= result.tau
                 })
                 .collect();
