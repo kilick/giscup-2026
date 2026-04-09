@@ -1186,13 +1186,20 @@ fn solve_tiled(
             }).collect();
 
             // Post-greedy/DP rescue: compute global borderline-aware score
-            // and seed the best-round tracker.
+            // and seed the best-round tracker.  Also keep `greedy_initial`
+            // for the per-cell summary so we can see how much SA actually
+            // contributes vs the greedy starting point.
+            let greedy_initial: usize;
+            // round_progression[i] = (rescued_score, elapsed_secs) for SA round i (0 = post-greedy).
+            let mut round_progression: Vec<(usize, f64)> = Vec::new();
             {
                 let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
                 let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
                     &antennas_pts, tau, buildings, global_rtree,
                     RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
                 );
+                greedy_initial = rescued_score;
+                round_progression.push((rescued_score, solve_start.elapsed().as_secs_f64()));
                 if rescued_score > best_round_score {
                     best_round_score = rescued_score;
                     best_round_antennas = antennas_pts.clone();
@@ -1460,16 +1467,22 @@ fn solve_tiled(
                         &antennas_pts, tau, buildings, global_rtree,
                         RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
                     );
-                    if rescued_score > best_round_score {
-                        info!(
-                            "  SA round {} rescue: {} > best_round={} (Δ {})",
-                            sa_round + 1, rescued_score, best_round_score,
-                            rescued_score as i64 - best_round_score as i64,
-                        );
+                    let prev_best = best_round_score;
+                    let improved = rescued_score > best_round_score;
+                    if improved {
                         best_round_score = rescued_score;
                         best_round_antennas = antennas_pts.clone();
                         best_round_serviced = rescued_serviced.clone();
                     }
+                    round_progression.push((rescued_score, elapsed.as_secs_f64()));
+                    info!(
+                        "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{}",
+                        sa_round + 1,
+                        rescued_score,
+                        best_round_score,
+                        rescued_score as i64 - prev_best as i64,
+                        if improved { " ★" } else { "" },
+                    );
                     if let Some(viz) = viz_sender {
                         viz.force_send(crate::live_viz::VizSnapshot::minimal(
                             tau, k, crate::live_viz::VizPhase::SA,
@@ -1672,115 +1685,31 @@ fn solve_tiled(
                 }
             }
 
-            // ── Compute final serviced buildings (cross-tile aware) ─────────
-            // First pass: per-tile verification (fast, same as before).
-            // Second pass: boundary buildings re-checked against neighboring
-            // tile antennas to catch cross-tile coverage.
+            // Score post-Phase-4 antennas with the same borderline rescue
+            // used for `best_round_score`, so the fallback below compares
+            // apples-to-apples.  `rescue_with_borderline_exact` handles
+            // cross-tile coverage globally via the antenna R-tree, replacing
+            // the per-tile + cross-tile raw-exact loop that lived here before.
             let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
 
-            let mut all_serviced_global: Vec<usize> = Vec::new();
-            for (ti, td) in tile_data.iter().enumerate() {
-                let tile_ants: Vec<Point> = selected.iter()
-                    .filter(|&&(_, t, _)| t == ti)
-                    .map(|&(p, _, _)| p)
-                    .collect();
-                if tile_ants.is_empty() {
-                    continue;
-                }
+            let (phase4_rescued_score, phase4_rescued_serviced) = rescue_with_borderline_exact(
+                &final_antennas, tau, buildings, global_rtree,
+                RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
+            );
 
-                let local_serviced = compute_serviced_buildings(
-                    &tile_ants, tau, &td.local_buildings, &td.local_rtree, td.effective_spu,
-                );
-
-                for &local_bid in &local_serviced {
-                    if let Some(&gid) = td.local_to_global.get(local_bid) {
-                        all_serviced_global.push(gid);
-                    }
-                }
-            }
-            all_serviced_global.sort_unstable();
-            all_serviced_global.dedup();
-
-            // Cross-tile boundary verification: for buildings near tile edges
-            // that aren't yet serviced, check them against ALL nearby antennas
-            // (including those from adjacent tiles). This uses the global R-tree
-            // and is done only for unserviced boundary buildings (small subset).
-            let serviced_set: std::collections::HashSet<usize> =
-                all_serviced_global.iter().copied().collect();
-            let n_before_cross = all_serviced_global.len();
-
-            // Check each boundary region's unserviced buildings against all
-            // nearby antennas (from both tiles).
-            if !final_antennas.is_empty() {
-                let global_rtree_ref = global_rtree;
-                for region in &boundary_regions {
-                    let unserviced: Vec<usize> = region.building_indices.iter()
-                        .filter(|&&gid| !serviced_set.contains(&gid))
-                        .copied()
-                        .collect();
-                    if unserviced.is_empty() { continue; }
-
-                    // Collect ALL antennas near this boundary (from any tile)
-                    let region_ants: Vec<Point> = region.antenna_indices.iter()
-                        .map(|&ai| final_antennas[ai])
-                        .collect();
-                    if region_ants.is_empty() { continue; }
-
-                    // Check each unserviced building against the region antennas
-                    for &gid in &unserviced {
-                        // Build a tiny coverage state for just this building
-                        let b = &buildings[gid];
-                        let sampled = SampledBuilding::from_polygon(b, precompute_spu);
-                        let mut visible = vec![false; sampled.samples.len()];
-
-                        for &ant in &region_ants {
-                            for (si, &(pt, _)) in sampled.samples.iter().enumerate() {
-                                if !visible[si]
-                                    && crate::visibility::is_visible(
-                                        ant, pt, gid, buildings, global_rtree_ref,
-                                    )
-                                {
-                                    visible[si] = true;
-                                }
-                            }
-                        }
-
-                        let cov = sampled.coverage(&visible);
-                        if cov >= tau {
-                            all_serviced_global.push(gid);
-                        }
-                    }
-                }
-                all_serviced_global.sort_unstable();
-                all_serviced_global.dedup();
-            }
-
-            let n_cross_tile_bonus = all_serviced_global.len() - n_before_cross;
-            if n_cross_tile_bonus > 0 {
-                info!(
-                    "  Cross-tile verification: +{} buildings from boundary coverage",
-                    n_cross_tile_bonus,
-                );
-            }
-
-            let mut serviced = all_serviced_global;
-            let mut score = serviced.len();
-            let mut chosen_antennas = final_antennas;
-
-            // Borderline-aware best-round fallback.  If any earlier SA round's
-            // merged solution scored higher (with the same borderline-rescue
-            // applied) than what Phase 4 + cross-tile verify produced, prefer
-            // it.  The final exact verification pass will re-score whichever
-            // antennas we hand it.
-            if best_round_score > score {
-                info!(
-                    "  Best-round fallback τ={tau} k={k}: round-best={} > phase4+cross={} (Δ +{})",
-                    best_round_score, score, best_round_score - score,
-                );
-                serviced = best_round_serviced;
-                score = best_round_score;
-                chosen_antennas = best_round_antennas;
-            }
+            let (serviced, score, chosen_antennas, winner) =
+                if best_round_score > phase4_rescued_score {
+                    (best_round_serviced, best_round_score, best_round_antennas, "best-round")
+                } else {
+                    (phase4_rescued_serviced, phase4_rescued_score, final_antennas, "phase4")
+                };
+            info!(
+                "  Round selection τ={tau} k={k}: phase4_rescued={}, best_round={}, winner={} (Δ {:+})",
+                phase4_rescued_score,
+                best_round_score,
+                winner,
+                phase4_rescued_score as i64 - best_round_score as i64,
+            );
 
             let elapsed = solve_start.elapsed();
             let sa_label = if sa_round > 0 {
@@ -1791,6 +1720,24 @@ fn solve_tiled(
             info!(
                 "  Tiled solve τ={tau} k={k}: score={}/{} ({:.1}%) in {:.1}s{}",
                 score, n, score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(), sa_label,
+            );
+
+            // Structured per-cell summary line — one stable shape, easy to parse
+            // out of the log for offline analysis.  Reports every score we
+            // computed for this cell so we can see where the contribution
+            // actually came from (greedy vs SA vs phase4) and whether SA
+            // plateaued.
+            let progression_str: String = round_progression
+                .iter()
+                .map(|(s, t)| format!("{}@{:.0}s", s, t))
+                .collect::<Vec<_>>()
+                .join("→");
+            info!(
+                "  CELL_SUMMARY tau={tau} k={k} greedy={greedy_initial} sa_best={best_round_score} \
+                 phase4_rescued={phase4_rescued_score} winner={winner} final={score} \
+                 sa_rounds={sa_round} elapsed={:.1}s progression=[{}]",
+                elapsed.as_secs_f64(),
+                progression_str,
             );
 
             let serviced_orig: Vec<String> = serviced
