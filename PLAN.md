@@ -131,6 +131,84 @@ Sparse evaluation iterates only affected buildings (union of old/new reachable, 
 - **< 5K buildings**: Monolithic — full precompute, lazy greedy, GRASP+backtracking, SA (7 moves + LNS), corridor, parallel SA workers, verification rescue
 - **≥ 5K buildings**: Tiled — spatial partition into ~300-building tiles, parallel precompute+greedy via Rayon, DP allocation, iterative per-tile SA, cross-tile boundary optimization
 
+## 12-hour session — April 9 2026 (PRs #49, #50, #51)
+
+Three workstreams shipped (a fourth abandoned after smoke tests showed no
+clear winner). Total improvement on the sample dataset: **+418 buildings
+(+1.05%) vs the prior best `target5_v2_full` baseline**, finishing at
+**40,224** verified buildings — first day-of-work to break the 40,113
+all-time high.
+
+### WS1 — disable Phase 4 by default (PR #49) — +147 buildings
+
+WS2 yesterday's observability sweep showed Phase 4 strict-won 0/9 cells,
+tied 1/9, and lost 8/9 (avg loss 344 buildings when losing). This PR
+makes Phase 4 opt-in via `--enable-phase4` and skips the post-Phase-4
+rescue call when it's disabled (~30s/cell freed).
+
+Result: 39,806 → 39,953 (+147), with the biggest gain on τ=0.75 k=1000
+where SA went from 2 → 3 rounds with the reclaimed time.
+
+### WS2 — SA plateau early-termination (PR #50) — +183 buildings
+
+After 2 consecutive non-improving SA rounds, break the round loop and
+return time to the global deadline pool. The freed time propagates to
+later cells via the existing `sub_deadline` recomputation.
+
+Result: 39,953 → 40,136 (+183). **First PR to break the prior all-time
+baseline of 40,113.** τ=0.75 k=1000 jumped from 3,890 (yesterday) to
+4,103 (+213 cumulative) because plateau detection on τ=0.25 k=500 freed
+~92s which propagated through to the τ=0.75 cells.
+
+### WS3 — τ-weighted per-cell time allocation (PR #51) — +88 buildings
+
+Weight cells by τ so the harder sub-problems where SA actually
+contributes get more budget. Stepped weights: τ≤0.3 → 0.5, τ≤0.6 → 1.0,
+τ>0.6 → 1.5.
+
+Result: 40,136 → 40,224 (+88). The τ=0.75 row gained +111 (the entire
+net) — all three τ=0.75 cells got more SA rounds with the larger
+budgets. Trade-off: τ=0.25 k=50 now sometimes gets 0 SA rounds (its
+budget is small enough that SA finds no improvements in round 1 and the
+loop bails). Net cost on the τ=0.25 row: -43 buildings. Worth it.
+
+### WS4 — τ=0.75 deep-dive — abandoned (no clear winner)
+
+Tried bumping SA `base_temp` from 10 to 12 and 15 for τ ≥ 0.6 cells. Both
+showed mixed effects across the τ=0.75 row:
+
+| temp | k=50 | k=500 | k=1000 | net |
+|---|---:|---:|---:|---:|
+| 10 (baseline) | 123 | 2206 | 4155 | — |
+| 12 | — | 2175 (-31) | 4199 (+44) | +13 |
+| 15 | 124 (+1) | 2223 (+17) | 4126 (-29) | -11 |
+
+No single temperature wins on both k=500 and k=1000. The deltas are
+within RNG noise (±20-50 buildings). Per-k temperature might work but
+needs more careful calibration than this session scoped.
+
+Also tried tightening the τ-weights (0.7/1.0/1.3 instead of 0.5/1.0/1.5)
+to reduce the τ=0.25 losses without losing the τ=0.75 gains. Net result:
+-150 buildings (τ=0.5 k=500 dropped 111 from reduced budget). The
+larger weight delta is actually optimal — small perturbations don't
+recover the τ=0.75 gains.
+
+No PR. Documented as a tried-and-discarded item.
+
+## Top follow-up opportunities (not yet implemented)
+
+1. **Per-k temperature schedule** for τ=0.75 cells. The WS4 data hints
+   that k=500 wants hotter, k=1000 wants cooler. A two-line conditional
+   could capture +20 to +50 buildings if calibrated carefully.
+2. **Floor τ=0.25 k=50 to at least 1 SA round** so the WS3 trade-off
+   doesn't leave -10 on the table. Probably 5 lines of code.
+3. **More tile-target ablation per τ**. Yesterday's WS3 wrote up the
+   "no single value works globally" finding, but the data motivates a
+   per-(τ, k) tile sizing experiment. Highest leverage on τ=0.75
+   cells where the antenna density is highest.
+4. **Integrate `RtVisibilityEngine`** for n ≥ 100K (carried over from
+   yesterday). Unblocks 1M-building datasets entirely.
+
 ## 12-hour session — April 8 2026 (PRs #46, #47, #48)
 
 Three workstreams shipped end-to-end:

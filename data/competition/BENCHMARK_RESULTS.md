@@ -7,22 +7,24 @@ the official competition sample dataset (12,860 buildings, EPSG:32611,
 best** table below. New best runs replace the table; previous bests move
 to the **History** section.
 
-## Current best — `target5_v2_full` (1800s budget per τ-cell)
+## Current best — `realloc` (1800s budget per τ-cell)
 
-Run on 2026-04-08 against `data/competition/sample.geojson`, post-PR #43
-(borderline-aware exact rescue both inline and in the final verification
-pass). Solver-internal verified scores; standalone `verify` skipped (the
-solver's borderline rescue is now equivalent enough that the standalone
-verifier finds <0.1% additional buildings on every cell).
+Run on 2026-04-09 against `data/competition/sample.geojson`, post-PRs #49
+(disable Phase 4 by default), #50 (SA plateau early-termination), and #51
+(τ-weighted per-cell time allocation). Solver-internal verified scores
+via the borderline-aware rescue.
 
 | τ \ k | 50 | 500 | 1000 |
 |---|---:|---:|---:|
-| **0.25** | **1843** (14.3%) | **8949** (69.6%) | **9331** (72.6%) |
-| **0.5**  | **621** (4.8%)   | **5086** (39.5%) | **7908** (61.5%) |
-| **0.75** | **124** (1.0%)   | **2177** (16.9%) | **4074** (31.7%) |
+| **0.25** | **1833** (14.3%) | **8954** (69.6%) | **9312** (72.4%) |
+| **0.5**  | **622** (4.8%)   | **5109** (39.7%) | **7910** (61.5%) |
+| **0.75** | **123** (1.0%)   | **2206** (17.2%) | **4155** (32.3%) |
 
-**Total verified across all 9 sub-problems: 40,113 buildings**
-**Wall time: 2153s (35 min 53 s)**, of which 312s is the final borderline-rescue verification pass.
+**Total verified across all 9 sub-problems: 40,224 buildings**
+**Wall time: 2,116 s (35 min 16 s)**
+
+The biggest gains over the prior baseline are on τ=0.75 k=500 (+29) and
+τ=0.75 k=1000 (+81), the cells where SA contributes the most over greedy.
 
 ## How to reproduce
 
@@ -39,32 +41,33 @@ Use `--name <label>` to differentiate runs so they don't overwrite each other.
 
 | Run (date) | Total verified | Δ vs prev | Wall | Notable change |
 |---|---:|---:|---:|---|
-| `target5_v2_full` (2026-04-08) | **40,113** | +144   | 2153s | Final-verify uses borderline rescue (PR #43, 1205→312s) |
+| `realloc`         (2026-04-09) | **40,224** | +111   | 2116s | τ-weighted per-cell time allocation (PR #51) |
+| `plateau`         (2026-04-09) | 40,113     | +307   | 2089s | SA plateau early-termination (PR #50, ties prior baseline) |
+| `skip_phase4`     (2026-04-09) | 39,806     | -307   | 2093s | Disable Phase 4 by default (PR #49) |
+| `phase4_obs`      (2026-04-08) | 39,806     | -307   | 2153s | Phase 4 measurement-mismatch fix + observability (PR #47) |
+| `target5_v2_full` (2026-04-08) | 40,113     | +144   | 2153s | Final-verify uses borderline rescue (PR #43, 1205→312s) |
 | `target1_v4_full` (2026-04-08) | 39,969     | +3,074 | 3029s | Inline borderline-aware exact rescue per SA round (PR #40) |
 | `sample_run3`     (2026-04-07) | 36,895     | —      | 2580s | First complete 9-cell sweep on the sample dataset |
 
-**Cumulative gain since `sample_run3`: +3,218 buildings (+8.7%) at -16.6% wall time.**
+**Cumulative gain since `sample_run3`: +3,329 buildings (+9.0%) at -18.0% wall time.**
 
-## Per-cell sub-problem timing (`target5_v2_full`)
+## Per-cell sub-problem timing (`realloc`)
 
-| Sub-problem | Solve time | Boundary opt | SA rounds |
+| Sub-problem | Solve time | SA rounds | Notes |
 |---|---:|---:|---|
-| τ=0.25 k=50  | 27.0 s | 6.4 s |   |
-| τ=0.25 k=500 | 159.6 s | 8.2 s |   |
-| τ=0.25 k=1000| 216.7 s | 8.4 s |   |
-| τ=0.5  k=50  | 26.5 s | 4.0 s |   |
-| τ=0.5  k=500 | 309.8 s | 7.6 s |   |
-| τ=0.5  k=1000| 343.2 s | 10.2 s |   |
-| τ=0.75 k=50  | 67.5 s | 5.3 s |   |
-| τ=0.75 k=500 | 300.2 s | 7.0 s |   |
-| τ=0.75 k=1000| 317.9 s |   |   |
+| τ=0.25 k=50  |   8.6 s | 0 | budget=99s, SA found 0 improvements in round 1 → bailed early |
+| τ=0.25 k=500 | 177.5 s | 3 | weight=0.5; SA gain over greedy +52 |
+| τ=0.25 k=1000| 141.1 s | 2 | weight=0.5 |
+| τ=0.5  k=50  |  33.8 s | 2 |   |
+| τ=0.5  k=500 | 297.8 s | 5 | sweet spot |
+| τ=0.5  k=1000| 326.0 s | 3 |   |
+| τ=0.75 k=50  |  56.9 s | 3 | weight=1.5 |
+| τ=0.75 k=500 | 329.1 s | 9 | weight=1.5; biggest gain bucket |
+| τ=0.75 k=1000| 439.6 s | 6 | weight=1.5; biggest absolute gain (+213 since 2026-04-08) |
 
-| Phase | Time | % of total |
-|---|---:|---:|
-| Per-tile precompute | 15.1 s | 0.7% |
-| All tiled solves + boundary opts | 1825 s | 84.8% |
-| Final borderline-rescue verification | 312.4 s | 14.5% |
-| **Total** | **2153 s** | **100%** |
+Phase 4 boundary optimization is **disabled by default** as of PR #49
+(0/9 strict wins, 1/9 ties, 8/9 losses on the WS2 sweep), so there is
+no separate "boundary opt" line in this run.
 
 ## Patterns & observations
 
