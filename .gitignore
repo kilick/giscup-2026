@@ -13,6 +13,10 @@ data/experiments/**/*.json
 # Competition benchmark results (the dataset itself is committed)
 data/competition/results/
 
+# Synthetic stress-test datasets — regenerate via:
+#   ./target/release/gen_dataset_fast --scale-from-sample N -o data/synthetic/sample_Nx.geojson
+data/synthetic/
+
 # OptiX build artifacts
 optix_bench/*.exe
 optix_bench/*.obj
