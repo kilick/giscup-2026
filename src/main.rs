@@ -245,6 +245,15 @@ struct Args {
     ///              where the regular grid wastes compute on sparse cells.
     #[arg(long, value_enum, default_value_t = PartitionStrategy::Grid)]
     partition: PartitionStrategy,
+
+    /// Run Phase 4 boundary-region SA after the per-tile refinement loop.
+    /// On the WS2 observability sweep Phase 4 strict-won 0/9 cells, tied
+    /// 1/9, and lost 8/9 (avg loss 344 buildings when losing).  Disabled
+    /// by default since the time is more productively spent on more SA
+    /// rounds in the main per-tile loop.  Set this flag to re-enable for
+    /// experiments or future datasets where boundary effects might matter.
+    #[arg(long, default_value = "false")]
+    enable_phase4: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -509,6 +518,7 @@ fn solve_tiled(
     bbox_diag: f64,
     tile_target_per_tile: usize,
     partition_strategy: PartitionStrategy,
+    enable_phase4: bool,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
     // Per-building antenna search radius for the rescue: bbox_diag/4 is
     // the same window the final exact-verify uses (lossless within the
@@ -1555,6 +1565,11 @@ fn solve_tiled(
             // and buildings. This pass creates "super-tile" regions spanning each
             // pair of adjacent tiles and re-optimizes boundary antennas with
             // visibility to buildings from both tiles.
+            //
+            // Disabled by default — see --enable-phase4 doc.  WS2 observability
+            // showed 0/9 strict wins on the sample, so the time is more
+            // productively spent on additional SA rounds.
+            if enable_phase4 {
             if let Some(dl) = global_deadline {
                 let remaining_global = dl.saturating_duration_since(Instant::now()).as_secs_f64();
                 if remaining_global > 15.0 && !boundary_regions.is_empty() {
@@ -1716,25 +1731,28 @@ fn solve_tiled(
                         }
                 }
             }
+            } // end if enable_phase4
 
-            // Score post-Phase-4 antennas with the same borderline rescue
-            // used for `best_round_score`, so the fallback below compares
-            // apples-to-apples.  `rescue_with_borderline_exact` handles
-            // cross-tile coverage globally via the antenna R-tree, replacing
-            // the per-tile + cross-tile raw-exact loop that lived here before.
-            let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
-
-            let (phase4_rescued_score, phase4_rescued_serviced) = rescue_with_borderline_exact(
-                &final_antennas, tau, buildings, global_rtree,
-                RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
-            );
-
-            let (serviced, score, chosen_antennas, winner) =
-                if best_round_score > phase4_rescued_score {
-                    (best_round_serviced, best_round_score, best_round_antennas, "best-round")
+            // Pick the antenna set we hand off to the final verification pass.
+            // When Phase 4 is enabled we score it via the same borderline
+            // rescue used for `best_round_score` and pick the higher of the
+            // two; when Phase 4 is disabled we go straight to the best round
+            // (saves ~30s per cell of post-Phase-4 rescue work).
+            let (serviced, score, chosen_antennas, winner, phase4_rescued_score) = if enable_phase4 {
+                let final_antennas: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                let (p4_score, p4_serviced) = rescue_with_borderline_exact(
+                    &final_antennas, tau, buildings, global_rtree,
+                    RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
+                );
+                if best_round_score > p4_score {
+                    (best_round_serviced, best_round_score, best_round_antennas, "best-round", p4_score)
                 } else {
-                    (phase4_rescued_serviced, phase4_rescued_score, final_antennas, "phase4")
-                };
+                    (p4_serviced, p4_score, final_antennas, "phase4", p4_score)
+                }
+            } else {
+                // Phase 4 skipped — best_round_* already tracks the global best.
+                (best_round_serviced, best_round_score, best_round_antennas, "best-round (no-phase4)", 0)
+            };
             info!(
                 "  Round selection τ={tau} k={k}: phase4_rescued={}, best_round={}, winner={} (Δ {:+})",
                 phase4_rescued_score,
@@ -2307,6 +2325,7 @@ fn main() {
             bbox_diag,
             effective_tile_target,
             args.partition,
+            args.enable_phase4,
         );
         results = tiled_results;
         phase_scores = tiled_scores;
