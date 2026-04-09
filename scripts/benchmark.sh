@@ -36,6 +36,7 @@ TAUS="0.25,0.5,0.75"
 KS="50,500,1000"
 BUDGET=1800
 NAME="sample"
+TILE_TARGET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,14 +46,20 @@ while [[ $# -gt 0 ]]; do
     --name) NAME="$2"; shift 2 ;;
     --taus) TAUS="$2"; shift 2 ;;
     --ks) KS="$2"; shift 2 ;;
+    --tile-target) TILE_TARGET="$2"; shift 2 ;;
     -h|--help)
       echo "Usage: $0 [--budget SECONDS] [--quick] [--input PATH] [--name LABEL]"
-      echo "       [--taus TAU,...] [--ks K,...]"
+      echo "       [--taus TAU,...] [--ks K,...] [--tile-target N]"
       exit 0
       ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
+
+EXTRA_SOLVER_ARGS=()
+if [ -n "$TILE_TARGET" ]; then
+  EXTRA_SOLVER_ARGS+=(--tile-target "$TILE_TARGET")
+fi
 
 if [ ! -f "$DATASET" ]; then
   echo "ERROR: dataset not found at $DATASET" >&2
@@ -93,6 +100,7 @@ RUST_LOG=info "$SOLVER" \
   --time-budget "$BUDGET" \
   --auto \
   --profile \
+  "${EXTRA_SOLVER_ARGS[@]}" \
   > "$LOG_FILE" 2>&1
 RC=$?
 END=$(date +%s)

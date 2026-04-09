@@ -218,6 +218,14 @@ struct Args {
     /// experiments with very fine spacing on small datasets.
     #[arg(long, default_value = "10000")]
     max_candidates: usize,
+
+    /// Override the per-tile target building count for the tiled solver.
+    /// Default is 300 (TileConfig::default).  Lower values produce more
+    /// smaller tiles (more parallelism, more cross-tile boundaries);
+    /// higher values produce fewer larger tiles (more SA work per tile,
+    /// fewer boundaries).  Used for ablation experiments.
+    #[arg(long)]
+    tile_target: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +470,7 @@ fn solve_tiled(
     timer: &mut PhaseTimer,
     viz_sender: &Option<VizSender>,
     bbox_diag: f64,
+    tile_target_per_tile: usize,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
     // Borderline-aware exact rescue tuning.  These knobs are kept together
     // so the rescue cost vs accuracy tradeoff is documented in one place:
@@ -483,7 +492,10 @@ fn solve_tiled(
 
     // ── Build tiles ─────────────────────────────────────────────────────────
     timer.start("Build tiles");
-    let tile_config = TileConfig::default();
+    let tile_config = TileConfig {
+        target_per_tile: tile_target_per_tile,
+        ..TileConfig::default()
+    };
     let tiles = tiling::build_tiles(buildings, &tile_config);
     let n_tiles = tiles.len();
 
@@ -1967,6 +1979,11 @@ fn main() {
         TILE_THRESHOLD
     };
 
+    // Effective tile target buildings/tile.  CLI override > TileConfig
+    // default (auto-tune's value is intentionally ignored — see solve_tiled
+    // for the rationale).
+    let effective_tile_target = args.tile_target.unwrap_or(300);
+
     // Effective SA temperature (auto-tuned or CLI)
     let effective_sa_temp = if let Some(ref cfg) = auto_config {
         cfg.sa_temp
@@ -2309,6 +2326,7 @@ fn main() {
             &mut timer,
             &viz_sender,
             bbox_diag,
+            effective_tile_target,
         );
         results = tiled_results;
         phase_scores = tiled_scores;
