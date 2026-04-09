@@ -131,7 +131,41 @@ Sparse evaluation iterates only affected buildings (union of old/new reachable, 
 - **< 5K buildings**: Monolithic — full precompute, lazy greedy, GRASP+backtracking, SA (7 moves + LNS), corridor, parallel SA workers, verification rescue
 - **≥ 5K buildings**: Tiled — spatial partition into ~300-building tiles, parallel precompute+greedy via Rayon, DP allocation, iterative per-tile SA, cross-tile boundary optimization
 
-## Next Up
+## 12-hour session — April 8 2026 (PRs #46, #47, #48)
+
+Three workstreams shipped end-to-end:
+
+### WS1 — synthetic generator emulating sample dataset (PR #46)
+- `gen_dataset_fast --scale-from-sample {1,10,100}` produces 12.8K / 128K / 1.3M building datasets that match the sample's shape mix (46% rect / 24% L / 18% T-U / 11% complex), width percentiles (p25=16, p50=21, p99=73 vs sample 13/18/66), and density (610 bldg/km²).
+- New `Shape::Complex(edge_notches, corner_notches)` variant + `gen_complex_polygon` walker generates 11/13/15/17/19+-vert notched rectangles for the long tail.
+- GeoJSON output via serde-serialized `Feature`/`Geometry` structs (safe against weird floats).
+- `--origin x,y` clap value_parser; streaming write with reusable buffers + 1 MB BufWriter — 100× generation drops from 2.1s to 0.74s, peak RSS no longer scales with building count.
+- New `scripts/profile_dataset.py` sanity-checks any GeoJSON / flat-JSON dataset against the documented sample targets.
+
+### WS2 — Phase 4 measurement-mismatch fix + observability (PR #47)
+- Discovered the "Best-round fallback" log was firing on 9/9 cells of every recent benchmark because `best_round_score` was rescued via `rescue_with_borderline_exact` while the post-Phase-4 score was raw exact `is_visible` — apples to oranges.
+- Fixed by scoring both candidate antenna sets the same way; per-tile + cross-tile loop deleted (the rescue handles cross-tile coverage globally via the antenna R-tree).
+- Added per-cell `CELL_SUMMARY` log line + per-SA-round rescue logging with ★ markers + `scripts/parse_search_metrics.py` parser.
+- Findings written up in `data/competition/SEARCH_STRATEGY.md`:
+  - **Phase 4 has won 0/9 cells, tied 1/9, lost 8/9 on the sample.** The fallback was hiding the truth, but the truth is Phase 4 is a strict regression. Total loss avoided by fallback: 2,752 buildings (would have been -6.9%).
+  - **SA contribution scales dramatically with τ**: 0.4% gain at τ=0.25 (greedy is essentially optimal), 11.6% at τ=0.5 (sweet spot), **92% at τ=0.75** (greedy is poor; SA carries the cell).
+  - **SA plateaus and occasionally regresses** (τ=0.75 k=500 round 7 went 2142 → 2139). Early termination on plateau is a clear next step.
+
+### WS3 — partitioning + scaling validation (PR #48)
+- Ran the solver on 1× / 10× / 100× synthetic datasets. **Cliff identified at 100×**: per-tile precompute consumes the entire 600s budget on 1.3M buildings without finishing (4,356 tiles × ~4,400 candidates × ~100–300 buildings/range × ~20 samples ≈ ~40 billion `is_visible_fast` calls).
+- New `--audit-cross-tile` flag re-runs the rescue with unbounded antenna range. On the real sample at τ=0.5 k=50 it finds +1 missed building; at k=500 it finds +2. The bbox_diag/4 window is calibrated correctly — these are 0.04% of score, not worth widening.
+- New `--partition adaptive` flag runs quadtree subdivision (`tiling::build_tiles_adaptive`). A/B on the real sample shows adaptive produces more uniformly populated tiles (variance 9× → 5×) but with 30–60% more tiles, eating into SA budget. **Grid wins at current scales** because the DP knapsack already handles tile imbalance for free. Adaptive stays in the tree as a flag for future skewed-density datasets.
+- **Cliff #1 fix design (not implemented)**: integrate the existing `src/rt_visibility.rs::RtVisibilityEngine` GPU on-the-fly visibility kernel into the SA delta loop for n ≥ 100K. Memory drops from O(tiles × candidates × buildings × samples) to O(buildings × verts) — fits comfortably on the RTX 4090 at 1M+ scale. Full sketch in `data/competition/PARTITIONING_AT_SCALE.md`.
+- Cleanup folded in: `RESCUE_SPU` / `RESCUE_BORDERLINE_RADIUS` hoisted to module scope so all callers share one definition; `--partition` is a clap `ValueEnum`.
+
+### Top follow-up opportunities (ranked, not yet implemented)
+
+1. **Disable Phase 4 by default** — strict win 0/9 + tie 1/9 means it's wasted compute. Reclaiming the time gives ~30–60s per cell back to SA, which could add 1–2 SA rounds on the τ=0.5 / τ=0.75 cells where SA actually contributes. Expected: +30 to +80 buildings on the full sweep.
+2. **SA early termination on plateau** — frees ~50–100s per cell on τ=0.25 cells where SA wastes most of its budget on plateau. Reclaimed time goes to harder cells.
+3. **Time allocation across cells based on first-pass quality** — currently each cell gets `1/(remaining+1)` of the budget evenly; the data shows τ=0.75 is where the gains are. Expected: +50 to +150 buildings.
+4. **Integrate `RtVisibilityEngine` for n ≥ 100K** — unblocks 1M-building datasets entirely. Highest impact for any future dataset that exceeds the precompute cliff.
+
+## Earlier next-up items
 
 1. ~~**Investigate low-k optimality gap**~~ — INVESTIGATED: LP bounds (57-68% on k=5/10) are misleading. The LP relaxation is loose for small k because fractional antennas can spread partial coverage in ways integer antennas cannot (integrality gap up to 1-1/e). Exhaustive 2-swap, 107 GRASP starts, SA, and corridor all converge to the same local optimum (296 for k=5 τ=0.3). Our solver is likely within 10-15% of the true integer optimum.
 
