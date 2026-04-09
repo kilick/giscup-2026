@@ -1266,22 +1266,41 @@ fn solve_tiled(
             const PLATEAU_THRESHOLD: u32 = 2;
             let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
-                // Compute how many sub-problems remain after this one.
+                // τ-weighted time allocation. WS2 observability showed SA
+                // contribution scales dramatically with τ (~0.4% gain at
+                // τ=0.25, ~12% at τ=0.5, ~92% at τ=0.75), so the harder
+                // cells deserve a larger share of the remaining budget.
+                fn cell_weight(tau: f64) -> f64 {
+                    if tau <= 0.3 { 0.5 }
+                    else if tau <= 0.6 { 1.0 }
+                    else { 1.5 }
+                }
                 let total_subproblems = tau_values.len() * k_values.len();
-                let current_subproblem = _tau_idx * k_values.len() + _ki + 1;
-                let remaining_subproblems = total_subproblems.saturating_sub(current_subproblem);
+                let current_idx = _tau_idx * k_values.len() + _ki;
+                let remaining_count = total_subproblems.saturating_sub(current_idx);
+                let my_weight = cell_weight(tau);
+                // Sum of weights of all cells from this one to the end
+                // (including this one). Used to compute the τ-weighted share.
+                let remaining_weight: f64 = (current_idx..total_subproblems)
+                    .map(|idx| cell_weight(tau_values[idx / k_values.len()]))
+                    .sum();
 
-                // This sub-problem's deadline: allocate a fair share of remaining time.
-                // For the last sub-problem, use (almost) all remaining time.
-                // For earlier sub-problems, use 1/(remaining_count+1) of the time.
-                let sub_deadline = if remaining_subproblems == 0 {
-                    dl // last sub-problem: use all remaining time
+                // This sub-problem's deadline: take a τ-weighted share of the
+                // remaining time. The last sub-problem uses (almost) all of it.
+                let sub_deadline = if remaining_count <= 1 {
+                    dl
                 } else {
                     let now = Instant::now();
                     let total_remaining = dl.saturating_duration_since(now).as_secs_f64();
-                    let my_share = total_remaining / (remaining_subproblems + 1) as f64;
-                    // Give this sub-problem its share, but at least 10s
-                    let my_budget = my_share.max(10.0).min(total_remaining * 0.5);
+                    let share_frac = my_weight / remaining_weight.max(my_weight);
+                    let my_share = total_remaining * share_frac;
+                    // Floor at 30s so even the smallest-weight cells (τ=0.25)
+                    // get enough time for at least one SA round to actually
+                    // complete and produce a rescue result.  The earlier 10s
+                    // floor meant τ=0.25 k=50 received 100s but couldn't
+                    // schedule a single round before the per-tile budget
+                    // exhausted itself.
+                    let my_budget = my_share.max(30.0).min(total_remaining * 0.5);
                     now + Duration::from_secs_f64(my_budget)
                 };
 
