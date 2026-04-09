@@ -1259,6 +1259,12 @@ fn solve_tiled(
             }
 
             let mut sa_round = 0u32;
+            // Consecutive rounds where the rescued score did NOT improve.
+            // After PLATEAU_THRESHOLD non-improving rounds, break out of the
+            // SA refinement loop early — the freed time goes to later cells
+            // via the `sub_deadline` recomputation at the start of each cell.
+            const PLATEAU_THRESHOLD: u32 = 2;
+            let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
                 // Compute how many sub-problems remain after this one.
                 let total_subproblems = tau_values.len() * k_values.len();
@@ -1515,15 +1521,19 @@ fn solve_tiled(
                         best_round_score = rescued_score;
                         best_round_antennas = antennas_pts.clone();
                         best_round_serviced = rescued_serviced.clone();
+                        consecutive_no_improvement = 0;
+                    } else {
+                        consecutive_no_improvement += 1;
                     }
                     round_progression.push((rescued_score, elapsed.as_secs_f64()));
                     info!(
-                        "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{}",
+                        "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{} (plateau={})",
                         sa_round + 1,
                         rescued_score,
                         best_round_score,
                         rescued_score as i64 - prev_best as i64,
                         if improved { " ★" } else { "" },
+                        consecutive_no_improvement,
                     );
                     if let Some(viz) = viz_sender {
                         viz.force_send(crate::live_viz::VizSnapshot::minimal(
@@ -1537,6 +1547,19 @@ fn solve_tiled(
                     }
 
                     sa_round += 1;
+
+                    // Plateau early-termination: if SA has produced
+                    // PLATEAU_THRESHOLD consecutive non-improving rounds, the
+                    // search has saturated this cell.  Break and return the
+                    // remaining time to the global deadline pool — later
+                    // cells will pick up the slack via `sub_deadline` recompute.
+                    if consecutive_no_improvement >= PLATEAU_THRESHOLD {
+                        info!(
+                            "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={})",
+                            consecutive_no_improvement, sa_round,
+                        );
+                        break;
+                    }
                 }
             }
 
