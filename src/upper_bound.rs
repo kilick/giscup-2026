@@ -44,24 +44,29 @@ pub mod lp {
         let n_buildings = sampled_buildings.len();
 
         // Size check: minilp is a pure-Rust simplex solver, fast for small LPs
-        // but slow for large ones. Cap at ~2000 candidates.
+        // but slow for large ones. Cap at ~2000 buildings.
         if n_buildings > 2_000 {
             info!("LP upper bound: skipping (too many buildings: {})", n_buildings);
             return (n_buildings, 0.0);
         }
-        // Subsample candidates if too many
-        let max_lp_cands = 200;
-        let cand_stride = if n_candidates > max_lp_cands {
-            (n_candidates + max_lp_cands - 1) / max_lp_cands
-        } else {
-            1
-        };
-        let lp_cand_indices: Vec<usize> = (0..n_candidates).step_by(cand_stride).collect();
-        let lp_n_cands = lp_cand_indices.len();
-        if cand_stride > 1 {
-            info!("LP upper bound: subsampled {} → {} candidates (stride {})",
-                n_candidates, lp_n_cands, cand_stride);
+        // CRITICAL: do NOT subsample candidates here.  The LP over a SUBSET
+        // of candidates is a *lower* bound on the LP over all candidates,
+        // not an upper bound — restricting the search space can only make
+        // the LP optimum smaller, breaking the upper bound guarantee on
+        // the integer optimum.  An earlier version of this code subsampled
+        // to 200 and produced LP bounds < solver scores at high k, which
+        // is impossible for a real upper bound.
+        //
+        // minilp gets very slow past ~2000 candidates × 2000 buildings, so
+        // we hard-cap and return the trivial bound (= n_buildings) when the
+        // problem is too big.  Better to report "no useful bound" than to
+        // silently return a wrong one.
+        if n_candidates > 2_500 {
+            info!("LP upper bound: skipping (too many candidates: {} > 2500), returning trivial bound", n_candidates);
+            return (n_buildings, 0.0);
         }
+        let lp_cand_indices: Vec<usize> = (0..n_candidates).collect();
+        let lp_n_cands = lp_cand_indices.len();
 
         // Precompute coverage_weight[lp_idx][b] = total sample weight on building b
         // visible from candidate lp_cand_indices[lp_idx].
