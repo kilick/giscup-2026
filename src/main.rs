@@ -226,7 +226,44 @@ struct Args {
     /// fewer boundaries).  Used for ablation experiments.
     #[arg(long)]
     tile_target: Option<usize>,
+
+    /// Audit cross-tile coverage by re-running the final rescue with an
+    /// unbounded antenna range and reporting any buildings the bbox_diag/4
+    /// rescue missed.  These would be buildings serviced only by antennas
+    /// far outside the per-building filter window — i.e. coverage that
+    /// would be invisible to the rescue's spatial filter.  A 0 count means
+    /// the antenna R-tree window is wide enough.  Adds ~30s per cell.
+    #[arg(long, default_value = "false")]
+    audit_cross_tile: bool,
+
+    /// Partitioning strategy for the tiled solver.
+    ///   grid     — regular nx × ny grid with nearest-center building
+    ///              assignment (the default)
+    ///   adaptive — quadtree subdivision: recursively splits the bbox
+    ///              into 4 quadrants until each leaf has ≤ tile_target
+    ///              buildings.  Helps on non-uniform density datasets
+    ///              where the regular grid wastes compute on sparse cells.
+    #[arg(long, value_enum, default_value_t = PartitionStrategy::Grid)]
+    partition: PartitionStrategy,
 }
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PartitionStrategy {
+    Grid,
+    Adaptive,
+}
+
+// Borderline-aware exact rescue tuning.  Used by both the per-cell rescue
+// inside `solve_tiled` and the post-loop final verification + audit pass
+// in `main()`, so all callers see the same accuracy/cost tradeoff.
+//   - RESCUE_SPU: sampled coverage density for the rescue's first pass.
+//     0.5 = half the default 1.0 — fast enough to run per-round but
+//     dense enough to flag borderline buildings reliably.
+//   - RESCUE_BORDERLINE_RADIUS: how close to τ a building must be to
+//     trigger an exact recheck.  0.10 covers the sampling-noise band
+//     where the +51.5% under-count gap originates.
+const RESCUE_SPU: f64 = 0.5;
+const RESCUE_BORDERLINE_RADIUS: f64 = 0.10;
 
 // ---------------------------------------------------------------------------
 // Phase timing tracker
@@ -471,20 +508,12 @@ fn solve_tiled(
     viz_sender: &Option<VizSender>,
     bbox_diag: f64,
     tile_target_per_tile: usize,
+    partition_strategy: PartitionStrategy,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
-    // Borderline-aware exact rescue tuning.  These knobs are kept together
-    // so the rescue cost vs accuracy tradeoff is documented in one place:
-    //   - RESCUE_SPU: sampled coverage density for the rescue's first pass.
-    //     0.5 = half the default 1.0 — fast enough to run per-round but
-    //     dense enough to flag borderline buildings reliably.
-    //   - RESCUE_BORDERLINE_RADIUS: how close to τ a building must be to
-    //     trigger an exact recheck.  0.10 covers the sampling-noise band
-    //     where the +51.5% under-count gap originates.
-    //   - max_range = bbox_diag/4: per-building antenna search radius,
-    //     same as the final exact-verify uses (lossless within the
-    //     observed 0.05–0.6% filter loss range).
-    const RESCUE_SPU: f64 = 0.5;
-    const RESCUE_BORDERLINE_RADIUS: f64 = 0.10;
+    // Per-building antenna search radius for the rescue: bbox_diag/4 is
+    // the same window the final exact-verify uses (lossless within the
+    // observed 0.05–0.6% filter loss range).  RESCUE_SPU and
+    // RESCUE_BORDERLINE_RADIUS live at module scope.
     let rescue_max_range = bbox_diag / 4.0;
 
     let n = buildings.len();
@@ -496,7 +525,10 @@ fn solve_tiled(
         target_per_tile: tile_target_per_tile,
         ..TileConfig::default()
     };
-    let tiles = tiling::build_tiles(buildings, &tile_config);
+    let tiles = match partition_strategy {
+        PartitionStrategy::Adaptive => tiling::build_tiles_adaptive(buildings, &tile_config),
+        PartitionStrategy::Grid => tiling::build_tiles(buildings, &tile_config),
+    };
     let n_tiles = tiles.len();
 
     // Send tile layout to live-viz
@@ -2274,6 +2306,7 @@ fn main() {
             &viz_sender,
             bbox_diag,
             effective_tile_target,
+            args.partition,
         );
         results = tiled_results;
         phase_scores = tiled_scores;
@@ -3610,7 +3643,7 @@ fn main() {
         for result in results.iter_mut() {
             let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
                 &result.antennas, result.tau, &buildings, &rtree,
-                0.5, 0.10, Some(max_verify_range),
+                RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(max_verify_range),
             );
             let serviced_orig: Vec<String> = serviced.iter()
                 .map(|&idx| original_ids[idx].clone())
@@ -3627,6 +3660,54 @@ fn main() {
             result.serviced_building_ids = serviced_orig;
         }
         timer.finish();
+
+        // ── Cross-tile audit (--audit-cross-tile) ────────────────────────
+        // Re-run the rescue with no antenna range limit. Any building it
+        // catches that the bbox_diag/4 rescue missed is one that's serviced
+        // by an antenna far outside the per-building filter window — i.e.
+        // cross-tile coverage that the spatial filter is hiding.  On the
+        // sample dataset bbox_diag/4 ≈ 1625m, far larger than any antenna's
+        // realistic service range, so the audit is expected to report 0.
+        // Runs only when --audit-cross-tile is set.
+        if args.audit_cross_tile {
+            timer.start("Cross-tile audit");
+            info!("Cross-tile audit: re-running rescue with unbounded antenna range");
+            let mut audit_total_extra = 0i64;
+            for result in results.iter() {
+                let (audit_score, audit_serviced) = crate::optimizer::rescue_with_borderline_exact(
+                    &result.antennas, result.tau, &buildings, &rtree,
+                    RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, None,
+                );
+                let extra = audit_score as i64 - result.serviced_building_ids.len() as i64;
+                audit_total_extra += extra;
+                if extra > 0 {
+                    let claimed: std::collections::HashSet<&str> = result.serviced_building_ids
+                        .iter().map(|s| s.as_str()).collect();
+                    let extra_buildings: Vec<usize> = audit_serviced.iter()
+                        .filter(|&&bid| !claimed.contains(original_ids[bid].as_str()))
+                        .copied()
+                        .take(5)
+                        .collect();
+                    info!(
+                        "  AUDIT τ={} k={}: bounded={} unbounded={} Δ={:+}, sample missed bids={:?}",
+                        result.tau, result.k,
+                        result.serviced_building_ids.len(), audit_score, extra,
+                        extra_buildings,
+                    );
+                } else {
+                    info!(
+                        "  AUDIT τ={} k={}: bounded={} unbounded={} Δ={:+}",
+                        result.tau, result.k,
+                        result.serviced_building_ids.len(), audit_score, extra,
+                    );
+                }
+            }
+            info!(
+                "Cross-tile audit complete: total extra buildings under unbounded rescue = {:+}",
+                audit_total_extra,
+            );
+            timer.finish();
+        }
     }
 
     // ── Write final submission ────────────────────────────────────────────────
