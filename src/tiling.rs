@@ -161,6 +161,114 @@ pub fn build_tiles(
     tiles
 }
 
+/// Build spatial tiles via quadtree subdivision: recursively split the
+/// bounding box into 4 quadrants until each leaf has ≤ `target` buildings,
+/// or the leaf side length is below half the regular-grid tile size.
+///
+/// This adapts naturally to non-uniform building density: dense regions get
+/// many small tiles, sparse regions get a few large ones.  On uniform-density
+/// data the result is similar to the regular grid but with fewer
+/// underpopulated edge tiles.
+///
+/// The split-size floor (`regular_tile_size * 0.5`) prevents pathological
+/// recursion in dense pockets where 4-way splits would produce many
+/// near-empty children.
+pub fn build_tiles_adaptive(
+    buildings: &[Polygon],
+    config: &TileConfig,
+) -> Vec<Tile> {
+    let n = buildings.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Compute global bbox.
+    let (mut gmin_x, mut gmin_y) = (f64::MAX, f64::MAX);
+    let (mut gmax_x, mut gmax_y) = (f64::MIN, f64::MIN);
+    for b in buildings {
+        let (bx0, by0, bx1, by1) = b.bbox();
+        gmin_x = gmin_x.min(bx0);
+        gmin_y = gmin_y.min(by0);
+        gmax_x = gmax_x.max(bx1);
+        gmax_y = gmax_y.max(by1);
+    }
+
+    // Pre-compute centroids for all buildings (so we don't recompute on every split).
+    let centroids: Vec<Point> = buildings.iter().map(|b| b.centroid()).collect();
+
+    // Estimate min tile size from the regular-grid algorithm so the quadtree
+    // doesn't subdivide forever in dense pockets.  Same overlap fraction as
+    // the regular path.
+    let total_area = (gmax_x - gmin_x) * (gmax_y - gmin_y);
+    let regular_tile_size = (total_area * config.target_per_tile as f64 / n as f64).sqrt();
+    let min_split_size = regular_tile_size * 0.5;
+    let overlap = regular_tile_size * config.overlap_fraction;
+
+    // BFS quadtree split.
+    let mut leaves: Vec<Tile> = Vec::new();
+    let mut stack: Vec<(f64, f64, f64, f64, Vec<usize>)> = vec![(
+        gmin_x, gmin_y, gmax_x, gmax_y, (0..n).collect(),
+    )];
+
+    while let Some((min_x, min_y, max_x, max_y, bids)) = stack.pop() {
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        let too_small = width < min_split_size || height < min_split_size;
+
+        if bids.len() <= config.target_per_tile || too_small {
+            // Leaf — emit as a tile.
+            if !bids.is_empty() {
+                let ext_min_x = min_x - overlap;
+                let ext_min_y = min_y - overlap;
+                let ext_max_x = max_x + overlap;
+                let ext_max_y = max_y + overlap;
+                leaves.push(Tile {
+                    id: leaves.len(),
+                    building_indices: bids,
+                    bounds: (min_x, min_y, max_x, max_y),
+                    extended_bounds: (ext_min_x, ext_min_y, ext_max_x, ext_max_y),
+                });
+            }
+            continue;
+        }
+
+        // Split into 4 quadrants based on centroid position.
+        let mid_x = (min_x + max_x) * 0.5;
+        let mid_y = (min_y + max_y) * 0.5;
+        let mut q: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for bid in bids {
+            let c = centroids[bid];
+            let qi = (if c.x > mid_x { 1 } else { 0 })
+                | (if c.y > mid_y { 2 } else { 0 });
+            q[qi].push(bid);
+        }
+        // Tile IDs are reassigned at the end via leaves.iter_mut().enumerate(),
+        // so the order in which we push children doesn't affect downstream
+        // consumers — only the order in which the BFS visits them.
+        let [q0, q1, q2, q3] = q;
+        stack.push((mid_x, mid_y, max_x, max_y, q3));
+        stack.push((min_x, mid_y, mid_x, max_y, q2));
+        stack.push((mid_x, min_y, max_x, mid_y, q1));
+        stack.push((min_x, min_y, mid_x, mid_y, q0));
+    }
+
+    // Re-number tile IDs so they're contiguous after the BFS.
+    for (i, tile) in leaves.iter_mut().enumerate() {
+        tile.id = i;
+    }
+
+    let counts: Vec<usize> = leaves.iter().map(|t| t.building_indices.len()).collect();
+    let min_c = counts.iter().copied().min().unwrap_or(0);
+    let max_c = counts.iter().copied().max().unwrap_or(0);
+    let avg_c = n as f64 / leaves.len().max(1) as f64;
+    info!(
+        "Adaptive tiling: {} non-empty tiles (quadtree), buildings/tile: min={}, max={}, avg={:.0}",
+        leaves.len(), min_c, max_c, avg_c,
+    );
+
+    leaves
+}
+
 /// Compute proportional antenna budget for each tile.
 ///
 /// `k_tile = max(1, round(k * n_buildings_in_tile / n_total))`
