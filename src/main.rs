@@ -606,19 +606,35 @@ fn solve_tiled(
     //
     // Adaptive SPU: fewer samples for larger datasets to keep precompute fast.
     // SA/greedy only need relative ranking, not fine-grained accuracy.
-    let precompute_spu = if n >= 50_000 {
-        (greedy_spu * 0.25).max(0.5)  // very aggressive for 50K+ buildings
+    let precompute_spu = if n >= 500_000 {
+        0.2  // ultra-aggressive for 500K+ — keeps precompute under ~15s
+    } else if n >= 50_000 {
+        (greedy_spu * 0.25).max(0.5)
     } else if n >= 20_000 {
         (greedy_spu * 0.33).max(0.5)
     } else {
         (greedy_spu * 0.5).max(1.0)
     };
-    // Also scale down candidate cap for very large datasets
-    let max_cands_per_tile = if n >= 50_000 { 800 } else { 1500 };
+    let max_cands_per_tile = if n >= 500_000 {
+        200  // ultra-aggressive for 500K+ — 200 candidates × 300 buildings
+             // × ~4 samples (SPU=0.2) = 240K vis checks/tile, ~50ms/tile
+    } else if n >= 50_000 {
+        800
+    } else {
+        1500
+    };
 
     info!("Tile precompute SPU: {:.2}, max candidates/tile: {}", precompute_spu, max_cands_per_tile);
 
     let deadline_exceeded = global_deadline.map(|dl| Instant::now() >= dl).unwrap_or(false);
+
+    // For very large datasets, skip the precompute entirely — the greedy +
+    // SA both fall back to dense is_visible() evaluation which is too slow
+    // at 4000+ candidates per tile.  Instead, we'll use even more aggressive
+    // precompute settings (fewer candidates, lower SPU) so the vis_table
+    // builds in seconds instead of minutes.  See the SPU / max_cands overrides
+    // below for n >= 500K.
+    let skip_precompute_large = false; // kept for future on-the-fly GPU path
 
     // Phase A: Build local buildings, R-tree, candidates for each tile (CPU parallel).
     // This is fast geometry work — always runs on CPU with Rayon.
@@ -718,7 +734,7 @@ fn solve_tiled(
                 Instant::now() >= dl
             }).unwrap_or(false);
 
-            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute && !skip_precompute_large {
                 // Per-tile range limit: half the tile's building diagonal
                 let tile_range = {
                     let mut mn_x = f64::MAX; let mut mn_y = f64::MAX;
@@ -802,7 +818,7 @@ fn solve_tiled(
                 Instant::now() >= dl
             }).unwrap_or(false);
 
-            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute {
+            let tile_vis_table: Option<Arc<VisibilityTable>> = if !prep.candidates.is_empty() && !skip_precompute && !skip_precompute_large {
                 // Per-tile range limit: half the tile's building diagonal
                 let tile_range = {
                     let mut mn_x = f64::MAX; let mut mn_y = f64::MAX;
