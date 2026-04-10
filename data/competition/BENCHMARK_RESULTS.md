@@ -7,24 +7,24 @@ the official competition sample dataset (12,860 buildings, EPSG:32611,
 best** table below. New best runs replace the table; previous bests move
 to the **History** section.
 
-## Current best — `realloc` (1800s budget per τ-cell)
+## Current best — `post_autoresearch` (1800s budget per τ-cell)
 
-Run on 2026-04-09 against `data/competition/sample.geojson`, post-PRs #49
-(disable Phase 4 by default), #50 (SA plateau early-termination), and #51
-(τ-weighted per-cell time allocation). Solver-internal verified scores
-via the borderline-aware rescue.
+Run on 2026-04-10 against `data/competition/sample.geojson`, post-PR #54
+(autoresearch: greedy menu depth 20->50, tile_spacing 8.0->5.0).
+Solver-internal verified scores via the borderline-aware rescue.
 
 | τ \ k | 50 | 500 | 1000 |
 |---|---:|---:|---:|
-| **0.25** | **1833** (14.3%) | **8954** (69.6%) | **9312** (72.4%) |
-| **0.5**  | **622** (4.8%)   | **5109** (39.7%) | **7910** (61.5%) |
-| **0.75** | **123** (1.0%)   | **2206** (17.2%) | **4155** (32.3%) |
+| **0.25** | **1830** (14.2%) | **8897** (69.2%) | **11549** (89.8%) |
+| **0.5**  | **599** (4.7%)   | **5010** (38.9%) | **8425** (65.5%) |
+| **0.75** | **128** (1.0%)   | **2206** (17.2%) | **4248** (33.0%) |
 
-**Total verified across all 9 sub-problems: 40,224 buildings**
-**Wall time: 2,116 s (35 min 16 s)**
+**Total verified across all 9 sub-problems: 42,892 buildings (+2,668 vs prior, +6.6%)**
+**Wall time: ~1,746 s (29 min 6 s)**
 
-The biggest gains over the prior baseline are on τ=0.75 k=500 (+29) and
-τ=0.75 k=1000 (+81), the cells where SA contributes the most over greedy.
+The biggest gain is on τ=0.25 k=1000 (+2,237) — denser candidate spacing
+(5.0m vs 8.0m) and deeper greedy menus (50 vs 20) dramatically improved
+the DP allocation for high-k cells. τ=0.5 k=1000 also gained +515.
 
 ## How to reproduce
 
@@ -41,7 +41,8 @@ Use `--name <label>` to differentiate runs so they don't overwrite each other.
 
 | Run (date) | Total verified | Δ vs prev | Wall | Notable change |
 |---|---:|---:|---:|---|
-| `realloc`         (2026-04-09) | **40,224** | +111   | 2116s | τ-weighted per-cell time allocation (PR #51) |
+| `post_autoresearch` (2026-04-10) | **42,892** | +2,668 | ~1746s | Greedy menu depth 50 + tile spacing 5.0 (PR #54) |
+| `realloc`         (2026-04-09) | 40,224     | +111   | 2116s | τ-weighted per-cell time allocation (PR #51) |
 | `plateau`         (2026-04-09) | 40,113     | +307   | 2089s | SA plateau early-termination (PR #50, ties prior baseline) |
 | `skip_phase4`     (2026-04-09) | 39,806     | -307   | 2093s | Disable Phase 4 by default (PR #49) |
 | `phase4_obs`      (2026-04-08) | 39,806     | -307   | 2153s | Phase 4 measurement-mismatch fix + observability (PR #47) |
@@ -49,7 +50,7 @@ Use `--name <label>` to differentiate runs so they don't overwrite each other.
 | `target1_v4_full` (2026-04-08) | 39,969     | +3,074 | 3029s | Inline borderline-aware exact rescue per SA round (PR #40) |
 | `sample_run3`     (2026-04-07) | 36,895     | —      | 2580s | First complete 9-cell sweep on the sample dataset |
 
-**Cumulative gain since `sample_run3`: +3,329 buildings (+9.0%) at -18.0% wall time.**
+**Cumulative gain since `sample_run3`: +5,997 buildings (+16.3%) at -32.3% wall time.**
 
 ## Per-cell sub-problem timing (`realloc`)
 
