@@ -2982,7 +2982,9 @@ fn main() {
     let corridor_deadline_ok = global_deadline
         .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() > 15)
         .unwrap_or(false);
-    let run_corridor = corridor_deadline_ok && !skip_sa && vis_table.is_some();
+    // Skip corridor for time-budgeted runs — the time is better spent on
+    // parallel SA which can explore many sub-problems simultaneously.
+    let run_corridor = corridor_deadline_ok && !skip_sa && vis_table.is_some() && !use_time_budget;
 
     if run_corridor {
         info!("=== Phase 3b: Corridor refinement ===");
