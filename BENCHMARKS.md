@@ -9,6 +9,9 @@ Benchmark: 2 datasets (5K + 12K synthetic buildings, tiled solver path),
 | Timestamp | Commit | Score | Avg | Status | Description |
 |---|---|---:|---:|---|---|
 | 2026-04-10 09:42 | d2b95ec | 7.1432 | 0.3968 | baseline | master baseline (pre-autoresearch) |
+| 2026-04-10 10:45 | 8e5ab8f | 7.2934 | 0.4052 | keep | increase greedy menu depth cap 20 -> 30 |
+| 2026-04-10 11:05 | ea5cb53 | 7.3624 | 0.4090 | keep | increase greedy menu depth cap 30 -> 50 |
+| 2026-04-10 12:19 | e72e005 | 7.9798 | 0.4433 | keep | reduce tile_spacing from 8.0 to 5.0 for moderate tiles |
 
 ---
 
