@@ -195,19 +195,66 @@ recover the τ=0.75 gains.
 
 No PR. Documented as a tried-and-discarded item.
 
+### WS6 — τ=0.25 k=50 SA round-1 floor — abandoned (-55 net)
+
+Hypothesis: WS3's reduced τ=0.25 cell budgets sometimes leave SA round 1
+with 0 per-tile improvements, and the loop bails out before the
+borderline rescue catches anything.  Fix: don't break on round-1
+empty improvements; let round 2 try with fresh RNG.
+
+Result: the targeted cell (τ=0.25 k=50) does correctly recover its +10
+buildings (1833 → 1843).  But the full sweep is **-55 vs master** because
+other cells regress more than that — RNG variance run-to-run is
+±50–100 buildings on the medium cells.  The fix is correct but the
+gain is below the noise floor.
+
+| Cell | master (40,224) | floor_v2 | Δ |
+|---|---:|---:|---:|
+| τ=0.25 k=50  | 1833 | 1843 | **+10** ✓ (target recovered) |
+| τ=0.25 k=1000 | 9312 | 9357 | **+45** |
+| τ=0.5 k=500  | 5157 | 5114 | -43 |
+| τ=0.5 k=1000 | 7910 | 7884 | -26 |
+| τ=0.75 k=500 | 2206 | 2192 | -14 |
+| τ=0.75 k=1000| 4155 | 4141 | -14 |
+
+To ship this in a follow-up PR, I'd need to either run multiple sweeps
+to average out the RNG noise, or pin the SA seeds.  Both are out of
+scope for this session.
+
+### WS7 — Per-k temperature for τ=0.75 — abandoned (-139 net)
+
+Implemented: `base_temp = if k ≤ 600 { 15.0 } else { 10.0 }` for τ ≥ 0.6.
+Calibration came from WS4's smoke-test data (k=500 liked temp 15,
+k=1000 liked temp 10).
+
+Result: **-139 vs master** on the full sweep.  τ=0.75 row alone went
+-71 — including τ=0.75 k=500 going *down* by -19 with temp 15, the
+exact opposite of what the WS4 smoke showed.  RNG variance dominates
+single-cell smoke tests, and the apparent +17 from WS4 wasn't real.
+
+Same conclusion as WS6: any improvement at this scale needs to be
+validated against multi-run averages, not single sweeps.  Reverted.
+
 ## Top follow-up opportunities (not yet implemented)
 
-1. **Per-k temperature schedule** for τ=0.75 cells. The WS4 data hints
-   that k=500 wants hotter, k=1000 wants cooler. A two-line conditional
-   could capture +20 to +50 buildings if calibrated carefully.
-2. **Floor τ=0.25 k=50 to at least 1 SA round** so the WS3 trade-off
-   doesn't leave -10 on the table. Probably 5 lines of code.
-3. **More tile-target ablation per τ**. Yesterday's WS3 wrote up the
-   "no single value works globally" finding, but the data motivates a
-   per-(τ, k) tile sizing experiment. Highest leverage on τ=0.75
-   cells where the antenna density is highest.
-4. **Integrate `RtVisibilityEngine`** for n ≥ 100K (carried over from
-   yesterday). Unblocks 1M-building datasets entirely.
+The two highest-ranked items from the previous list (WS6 floor and WS7
+per-k temperature) were attempted in this session and reverted as net
+negative; see the WS6/WS7 sections above.  Remaining items:
+
+1. **Multi-run averaging for the benchmark.** Both WS6 and WS7 produced
+   single-cell wins on smoke tests but lost on full sweeps.  RNG variance
+   per cell is ±50–100 buildings, large enough to mask any improvement
+   under ~150 buildings.  Either pin the SA seeds or run each candidate
+   change 3–5 times and compare averages.  Pre-requisite for any further
+   single-cell tuning work.
+2. **Per-(τ, k) tile sizing.**  WS3 (yesterday) wrote up the "no single
+   value works globally" finding for `--tile-target`, but the data
+   motivates per-(τ, k) tile sizing.  Most leverage on τ=0.75 cells
+   where the antenna density is highest.  Requires restructuring
+   `solve_tiled` to rebuild tiles per iteration.
+3. **Integrate `RtVisibilityEngine`** for n ≥ 100K (carried over from
+   yesterday). Unblocks 1M-building datasets entirely.  Highest impact
+   for any dataset that exceeds the precompute cliff.
 
 ## 12-hour session — April 8 2026 (PRs #46, #47, #48)
 
