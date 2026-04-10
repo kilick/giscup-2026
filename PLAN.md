@@ -235,26 +235,57 @@ single-cell smoke tests, and the apparent +17 from WS4 wasn't real.
 Same conclusion as WS6: any improvement at this scale needs to be
 validated against multi-run averages, not single sweeps.  Reverted.
 
+### WS8 — Multi-run benchmark harness + noise floor (committed)
+
+Built `scripts/multi_run_bench.sh` and `scripts/analyze_multi_run.py`.
+Ran master 3× to characterize per-cell RNG variance:
+
+| Cell | Mean | Std | Span |
+|---|---:|---:|---:|
+| τ=0.25 k=50 | 1833 | **0.0** | 0 (deterministic) |
+| τ=0.5 k=1000 | 7899 | **48.9** | 96 (highest) |
+| **TOTAL** | **40,110** | — | **282** |
+
+Any change under ~100 total buildings on a single sweep is
+indistinguishable from RNG noise.
+
+### WS9 — Re-evaluate WS6 with multi-run averaging (confirmed negative)
+
+Ran WS6 (SA round-1 floor fix) 2× and compared per-cell means:
+- τ=0.25 k=50: +5.0 (D/σ = 1.0, weak)
+- **τ=0.5 k=1000: -89.8 (D/σ = -2.01, REGRESS)**
+
+WS6 confirmed as a real regression on τ=0.5 k=1000. Not shipped.
+
+### WS11 — Ultra-aggressive precompute for 500K+ (PR #52)
+
+At 1.3M buildings the per-tile vis_table precompute consumed >5 min
+(the cliff identified in yesterday's WS3).  Fix: for n >= 500K, reduce
+per-tile candidates from 4000 to 200 and SPU from 0.75 to 0.2 (~300x
+less work).  Precompute dropped from >5 min to **69s** at 1.3M.
+
+The solve phase at 4356 tiles still takes 15-20 min wall, so 100x isn't
+fully "solved" in a 600s budget.  But it now actually RUNS instead of
+timing out at 0/1.3M.  12K and 128K datasets are unaffected.
+
 ## Top follow-up opportunities (not yet implemented)
 
-The two highest-ranked items from the previous list (WS6 floor and WS7
-per-k temperature) were attempted in this session and reverted as net
-negative; see the WS6/WS7 sections above.  Remaining items:
-
-1. **Multi-run averaging for the benchmark.** Both WS6 and WS7 produced
-   single-cell wins on smoke tests but lost on full sweeps.  RNG variance
-   per cell is ±50–100 buildings, large enough to mask any improvement
-   under ~150 buildings.  Either pin the SA seeds or run each candidate
-   change 3–5 times and compare averages.  Pre-requisite for any further
-   single-cell tuning work.
-2. **Per-(τ, k) tile sizing.**  WS3 (yesterday) wrote up the "no single
-   value works globally" finding for `--tile-target`, but the data
-   motivates per-(τ, k) tile sizing.  Most leverage on τ=0.75 cells
-   where the antenna density is highest.  Requires restructuring
-   `solve_tiled` to rebuild tiles per iteration.
-3. **Integrate `RtVisibilityEngine`** for n ≥ 100K (carried over from
-   yesterday). Unblocks 1M-building datasets entirely.  Highest impact
-   for any dataset that exceeds the precompute cliff.
+1. **Per-(τ, k) tile sizing** via refactoring `solve_tiled` to rebuild
+   tiles per cell.  The prior ablation showed tile_target=350 gains +131
+   on τ=0.5 k=500 alone, but regresses on τ=0.25 cells.  Per-cell
+   sizing would isolate the win.  Requires restructuring (~2h).
+2. **Increase tile_target at large N** so 1M datasets produce fewer,
+   larger tiles (e.g., 500/tile → 2572 tiles instead of 4356).  Reduces
+   per-round overhead in greedy, DP, and rescue.
+3. **GPU on-the-fly visibility** via `RtVisibilityEngine` — the
+   ultimate fix for 1M+ scale.  Eliminates vis_table entirely; SA
+   evaluates visibility per-move on the GPU.  Infrastructure exists
+   in `src/rt_visibility.rs`; integration requires modifying the CUDA
+   kernel to compute old-antenna visibility on-the-fly (instead of
+   reading it from vis_table).
+4. **Pin SA seeds through the tiled path** so runs are deterministic.
+   Currently only the non-tiled path respects `--seed`; the tiled SA
+   uses `thread_rng()`.  Would make A/B testing single-sweep reliable.
 
 ## 12-hour session — April 8 2026 (PRs #46, #47, #48)
 
