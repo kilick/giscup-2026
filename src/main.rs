@@ -519,6 +519,7 @@ fn solve_tiled(
     tile_target_per_tile: usize,
     partition_strategy: PartitionStrategy,
     enable_phase4: bool,
+    seed: Option<u64>,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
     // Per-building antenna search radius for the rescue: bbox_diag/4 is
     // the same window the final exact-verify uses (lossless within the
@@ -1244,13 +1245,25 @@ fn solve_tiled(
             }).collect();
 
             // Post-greedy/DP rescue: compute global borderline-aware score
-            // and seed the best-round tracker.  Also keep `greedy_initial`
-            // for the per-cell summary so we can see how much SA actually
-            // contributes vs the greedy starting point.
+            // and seed the best-round tracker.
+            //
+            // For very large N (500K+), the rescue on all buildings is
+            // prohibitively slow (~7 min per call at 1.3M due to deep R-tree
+            // queries).  Skip it and use the per-tile score sum instead.
+            // The SA will track best_round via tile_scores; the final pass
+            // in main() does a proper rescue on the submission.
             let greedy_initial: usize;
-            // round_progression[i] = (rescued_score, elapsed_secs) for SA round i (0 = post-greedy).
             let mut round_progression: Vec<(usize, f64)> = Vec::new();
-            {
+            let skip_per_round_rescue = n >= 500_000;
+            if skip_per_round_rescue {
+                let tile_score_sum: usize = tile_scores.iter().sum();
+                greedy_initial = tile_score_sum;
+                let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
+                best_round_score = tile_score_sum;
+                best_round_antennas = antennas_pts;
+                best_round_serviced = Vec::new(); // will be recomputed by final pass
+                round_progression.push((tile_score_sum, solve_start.elapsed().as_secs_f64()));
+            } else {
                 let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
                 let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
                     &antennas_pts, tau, buildings, global_rtree,
@@ -1450,20 +1463,24 @@ fn solve_tiled(
                                 let (ti, sa_input, sa_dl) = build_sa_input(ti)?;
                                 let td = &tile_data[ti];
 
-                                let sa_result = simulated_annealing_timed(
-                                    sa_input.clone(),
-                                    tau,
-                                    &td.local_buildings,
-                                    &td.candidates,
-                                    &td.local_rtree,
-                                    sa_dl,
-                                    eff_temp,
-                                    td.vis_table.as_deref(),
-                                    td.effective_spu,
-                                    None,
-                                    0.1,
-                                    0,
-                                );
+                                let sa_result = if let Some(master_seed) = seed {
+                                    let tile_seed = master_seed
+                                        .wrapping_add(ti as u64 * 7919)
+                                        .wrapping_add(sa_round as u64 * 104729);
+                                    simulated_annealing_timed_seeded(
+                                        sa_input.clone(), tau,
+                                        &td.local_buildings, &td.candidates, &td.local_rtree,
+                                        sa_dl, eff_temp, td.vis_table.as_deref(),
+                                        td.effective_spu, 0.1, tile_seed,
+                                    )
+                                } else {
+                                    simulated_annealing_timed(
+                                        sa_input.clone(), tau,
+                                        &td.local_buildings, &td.candidates, &td.local_rtree,
+                                        sa_dl, eff_temp, td.vis_table.as_deref(),
+                                        td.effective_spu, None, 0.1, 0,
+                                    )
+                                };
 
                                 if sa_result.service_score > sa_input.service_score {
                                     Some((ti, sa_result.antennas, sa_result.service_score))
@@ -1479,20 +1496,25 @@ fn solve_tiled(
                             let (ti, sa_input, sa_dl) = build_sa_input(ti)?;
                             let td = &tile_data[ti];
 
-                            let sa_result = simulated_annealing_timed(
-                                sa_input.clone(),
-                                tau,
-                                &td.local_buildings,
-                                &td.candidates,
-                                &td.local_rtree,
-                                sa_dl,
-                                eff_temp,
-                                td.vis_table.as_deref(),
-                                td.effective_spu,
-                                None,
-                                0.1,
-                                0,
-                            );
+                            let sa_result = if let Some(master_seed) = seed {
+                                // Derive a deterministic per-(tile, round) seed.
+                                let tile_seed = master_seed
+                                    .wrapping_add(ti as u64 * 7919)
+                                    .wrapping_add(sa_round as u64 * 104729);
+                                simulated_annealing_timed_seeded(
+                                    sa_input.clone(), tau,
+                                    &td.local_buildings, &td.candidates, &td.local_rtree,
+                                    sa_dl, eff_temp, td.vis_table.as_deref(),
+                                    td.effective_spu, 0.1, tile_seed,
+                                )
+                            } else {
+                                simulated_annealing_timed(
+                                    sa_input.clone(), tau,
+                                    &td.local_buildings, &td.candidates, &td.local_rtree,
+                                    sa_dl, eff_temp, td.vis_table.as_deref(),
+                                    td.effective_spu, None, 0.1, 0,
+                                )
+                            };
 
                             if sa_result.service_score > sa_input.service_score {
                                 Some((ti, sa_result.antennas, sa_result.service_score))
@@ -1541,44 +1563,66 @@ fn solve_tiled(
                         total_score as f64 / n as f64 * 100.0, elapsed.as_secs_f64(),
                     );
 
-                    // Post-round rescue + best-round tracking.  Always compute
-                    // the global borderline-aware score for the merged solution
-                    // so we capture transient exact peaks before SA's per-tile
-                    // sampled scoring potentially walks away from them.
+                    // Post-round rescue + best-round tracking.
+                    // For large N, skip the expensive global rescue and use
+                    // the per-tile score sum as the tracking metric.
                     let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
-                    let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
-                        &antennas_pts, tau, buildings, global_rtree,
-                        RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
-                    );
-                    let prev_best = best_round_score;
-                    let improved = rescued_score > best_round_score;
-                    if improved {
-                        best_round_score = rescued_score;
-                        best_round_antennas = antennas_pts.clone();
-                        best_round_serviced = rescued_serviced.clone();
-                        consecutive_no_improvement = 0;
+                    if skip_per_round_rescue {
+                        let prev_best = best_round_score;
+                        let round_score = total_score;
+                        let improved = round_score > best_round_score;
+                        if improved {
+                            best_round_score = round_score;
+                            best_round_antennas = antennas_pts.clone();
+                            consecutive_no_improvement = 0;
+                        } else {
+                            consecutive_no_improvement += 1;
+                        }
+                        round_progression.push((round_score, elapsed.as_secs_f64()));
+                        info!(
+                            "  SA round {} tile-score τ={tau} k={k}: score={}, best={}, Δ={:+}{} (plateau={})",
+                            sa_round + 1, round_score, best_round_score,
+                            round_score as i64 - prev_best as i64,
+                            if improved { " ★" } else { "" },
+                            consecutive_no_improvement,
+                        );
                     } else {
-                        consecutive_no_improvement += 1;
+                        let (rescued_score, rescued_serviced) = rescue_with_borderline_exact(
+                            &antennas_pts, tau, buildings, global_rtree,
+                            RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(rescue_max_range),
+                        );
+                        let prev_best = best_round_score;
+                        let improved = rescued_score > best_round_score;
+                        if improved {
+                            best_round_score = rescued_score;
+                            best_round_antennas = antennas_pts.clone();
+                            best_round_serviced = rescued_serviced.clone();
+                            consecutive_no_improvement = 0;
+                        } else {
+                            consecutive_no_improvement += 1;
+                        }
+                        round_progression.push((rescued_score, elapsed.as_secs_f64()));
+                        info!(
+                            "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{} (plateau={})",
+                            sa_round + 1, rescued_score, best_round_score,
+                            rescued_score as i64 - prev_best as i64,
+                            if improved { " ★" } else { "" },
+                            consecutive_no_improvement,
+                        );
                     }
-                    round_progression.push((rescued_score, elapsed.as_secs_f64()));
-                    info!(
-                        "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{} (plateau={})",
-                        sa_round + 1,
-                        rescued_score,
-                        best_round_score,
-                        rescued_score as i64 - prev_best as i64,
-                        if improved { " ★" } else { "" },
-                        consecutive_no_improvement,
-                    );
-                    if let Some(viz) = viz_sender {
-                        viz.force_send(crate::live_viz::VizSnapshot::minimal(
-                            tau, k, crate::live_viz::VizPhase::SA,
-                            sa_round as u64 + 1,
-                            rescued_score, n,
-                            antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
-                            &rescued_serviced,
-                            elapsed.as_secs_f64(),
-                        ));
+                    if !skip_per_round_rescue {
+                        if let Some(viz) = viz_sender {
+                            let viz_score = best_round_score;
+                            let viz_serviced = &best_round_serviced;
+                            viz.force_send(crate::live_viz::VizSnapshot::minimal(
+                                tau, k, crate::live_viz::VizPhase::SA,
+                                sa_round as u64 + 1,
+                                viz_score, n,
+                                antennas_pts.iter().map(|p| [p.x, p.y]).collect(),
+                                viz_serviced,
+                                elapsed.as_secs_f64(),
+                            ));
+                        }
                     }
 
                     sa_round += 1;
@@ -2037,7 +2081,14 @@ fn main() {
     // Effective tile target buildings/tile.  CLI override > TileConfig
     // default (auto-tune's value is intentionally ignored — see solve_tiled
     // for the rationale).
-    let effective_tile_target = args.tile_target.unwrap_or(300);
+    let effective_tile_target = args.tile_target.unwrap_or_else(|| {
+        // At very large N, use bigger tiles to reduce per-round overhead
+        // (fewer tiles = less DP / greedy / rescue work per SA round).
+        // The precompute is already kept cheap by the SPU/candidate cap
+        // reduction at n >= 500K.
+        if n >= 500_000 { 1000 }
+        else { 300 }
+    });
 
     // Effective SA temperature (auto-tuned or CLI)
     let effective_sa_temp = if let Some(ref cfg) = auto_config {
@@ -2384,6 +2435,7 @@ fn main() {
             effective_tile_target,
             args.partition,
             args.enable_phase4,
+            args.seed,
         );
         results = tiled_results;
         phase_scores = tiled_scores;
