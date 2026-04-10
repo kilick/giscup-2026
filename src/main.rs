@@ -2162,7 +2162,16 @@ fn main() {
     // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
     // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
     // Subsampling keeps every N-th candidate for a uniform spatial distribution.
-    let max_candidates = args.max_candidates;
+    // Auto-scale max_candidates: more candidates for smaller datasets where
+    // precompute is cheap and SA benefits from finer placement resolution.
+    let max_candidates = if auto_config.is_some() && n <= 10000 {
+        // For moderate datasets, allow more candidates (4× per building).
+        // The precompute is O(max_candidates × n × samples) — for n=5K and
+        // 20K candidates this is ~50M vis checks, finishing in <3s.
+        (n * 4).max(args.max_candidates)
+    } else {
+        args.max_candidates
+    };
     if candidates.len() > max_candidates {
         let step = (candidates.len() as f64 / max_candidates as f64).ceil() as usize;
         let before = candidates.len();
