@@ -20,10 +20,10 @@ SOLVER="$PROJECT_DIR/target/release/giscup-2026"
 BDIR="$PROJECT_DIR/data/benchmarks"
 
 # Datasets: path:n_buildings
-# Two datasets: 5K (fast tiled) + 12K (competition-scale tiled)
+# Single dataset: 5K (tiled path, all cells score meaningfully at 120s budget)
+# Use scripts/benchmark.sh for full competition validation on the 12K sample.
 DATASETS=(
     "$BDIR/bench_5k.geojson:5000"
-    "$BDIR/bench_12k.geojson:12000"
 )
 
 # Competition tau values; k scaled to dataset sizes (k/n ~ 0.4%, 4%, 8%)
