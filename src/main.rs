@@ -3388,7 +3388,7 @@ fn main() {
             };
             // Reserve 1 core for live-viz SSE + rendering when --live-viz is active
             let reserved = if viz_sender.is_some() { 1 } else { 0 };
-            let n_workers = (n_cpus - reserved).max(1).min(8).min(active_subs.max(1));
+            let n_workers = (n_cpus - reserved).max(1).min(4).min(active_subs.max(1));
             info!("  Spawning {} worker threads ({} CPUs, {} active sub-problems{})",
                 n_workers, n_cpus, active_subs,
                 if reserved > 0 { ", 1 reserved for live-viz" } else { "" });
