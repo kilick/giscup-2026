@@ -6,7 +6,7 @@ Autonomous optimization of the antenna placement solver. You are a completely au
 
 To set up a new experiment run, work with the user to:
 
-1. **Agree on a run tag**: propose a tag based on today's date (e.g. `mar24`). The branch `autoresearch/<tag>` must not already exist.
+1. **Agree on a run tag**: propose a tag based on today's date (e.g. `apr10`). The branch `autoresearch/<tag>` must not already exist.
 2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
 3. **Read the in-scope files**: Read these files for full context:
    - `SOLUTION.md` — current solver analysis, architecture, quality results.
@@ -18,7 +18,7 @@ To set up a new experiment run, work with the user to:
 
 ## Experimentation
 
-Each experiment runs the solver on 3 fixed benchmark datasets with k=5,10,25 and τ=0.3,0.5,0.7 (27 sub-problems). Time budget: ~3-5 minutes per run.
+Each experiment runs the solver on 2 benchmark datasets (5K + 12K buildings) with competition parameters: k=50,500,1000 and tau=0.25,0.5,0.75 (18 sub-problems). Both datasets are above the 5K tiling threshold, so the tiled solver path is exercised. Time budget: ~5 minutes per run.
 
 Launch an experiment:
 ```bash
@@ -28,20 +28,20 @@ bash autoresearch/benchmark.sh > run.log 2>&1
 ```
 
 **What you CAN modify:**
-- `src/optimizer.rs` — SA parameters, move strategies, GRASP alpha, backtracking logic, candidate evaluation
-- `src/coverage.rs` — fractional gain weighting, early termination thresholds, diversity bonuses
-- `src/main.rs` — SA iteration scaling, temperature scaling, GRASP starts, k-threshold for GRASP
+- `src/optimizer.rs` — SA parameters, move strategies, GRASP alpha, backtracking logic, candidate evaluation, `simulated_annealing_timed`, `simulated_annealing_timed_seeded`, `sa_restart_loop`, `generate_candidates`, `greedy_placement_with_snapshots_spu`, `grasp_construction`, `backtracking_refinement`, `rescue_with_borderline_exact`
+- `src/coverage.rs` — fractional gain weighting, early termination thresholds, diversity bonuses, `CoverageState`, `marginal_gain_from_table`
+- `src/main.rs` — SA iteration scaling, temperature scaling, time allocation weights, plateau detection thresholds, tiled solver orchestration (`solve_tiled`), per-tile SA parameters, tau-group budget proportioning
+- `src/tiling.rs` — tile construction, DP allocation, boundary regions (modifiable because the tiled path is what the benchmarks exercise)
 
 **What you CANNOT modify:**
 - `src/geometry.rs` — core geometric primitives (correctness-critical)
 - `src/visibility.rs` — visibility computation (correctness-critical)
 - `src/precompute.rs` — visibility table construction (correctness-critical)
-- `src/shadowmap.rs` — shadow map pre-filter (correctness-critical)
 - `src/io.rs` — I/O parsing (correctness-critical)
 - `src/tests.rs` — tests must continue to pass
 - `autoresearch/benchmark.sh` — the evaluation harness is fixed
 
-**The goal: maximize total_score** (sum of score/max_possible across 27 sub-problems). Higher is better. Maximum possible is 27.0 (all buildings serviced in all sub-problems).
+**The goal: maximize total_score** (sum of score/max_possible across 18 sub-problems). Higher is better. Maximum possible is 18.0 (all buildings serviced in all sub-problems).
 
 **Before each experiment**: Run `cargo test 2>&1 | tail -5` as a quick sanity check. If tests fail, fix or revert immediately.
 
@@ -63,8 +63,10 @@ grep "^total_score:" run.log
 
 For detailed per-sub-problem breakdown, also check:
 ```
-grep "Sub-problem" run.log
+grep "RESULT" run.log
 ```
+
+Each RESULT line has the format: `RESULT tau=X k=Y final=Z n=W`
 
 ## Logging results
 
@@ -105,21 +107,47 @@ LOOP FOREVER:
 9. If total_score improved → keep the commit ("advance branch")
 10. If total_score is equal or worse → `git reset --hard HEAD~1` (revert). results.tsv is safe — it's untracked.
 
-**Timeout**: Each experiment should take ~5 minutes. If a build+run exceeds 10 minutes, kill it and treat as failure.
+**Timeout**: Each experiment should take ~7 minutes (build + 3 datasets × 90s each). If a build+run exceeds 15 minutes, kill it and treat as failure.
 
 **Crashes**: If a run crashes (compile error, panic, etc.), use judgment: fix typos and re-run, or skip the idea and log "crash".
 
 **NEVER STOP**: Once the loop has begun, do NOT pause to ask the human anything. The human may be asleep. You are autonomous. If you run out of ideas, think harder — re-read SOLUTION.md, look at which sub-problems lose the most points, try combining previous near-misses, try more radical changes. The loop runs until the human interrupts you.
+
+## Architecture context
+
+The solver has two paths depending on dataset size:
+- **Non-tiled** (n < 5000): greedy → GRASP → SA → corridor refinement → scheduler-based parallel improvement.
+- **Tiled** (n >= 5000): per-tile greedy → DP knapsack allocation → iterative SA refinement. **This is the path exercised by autoresearch benchmarks and the competition.**
+
+Key optimization pipeline (tiled path, what autoresearch exercises):
+1. Partition buildings into ~300-building spatial tiles (regular grid or adaptive quadtree)
+2. Per tile (parallel via Rayon):
+   - `generate_candidates` — candidate antenna positions on building perimeters
+   - `VisibilityTable::build` — precompute visibility per candidate-building pair
+3. Per tau-group (tau values grouped for time allocation):
+   - Per tile: `greedy_placement_with_snapshots_spu` — greedy with marginal gain
+   - DP knapsack allocation across tiles — distribute k optimally
+   - Iterative SA refinement on imperfect tiles:
+     - `simulated_annealing_timed_seeded` — SA with slide/targeted/levy/swap moves
+     - `rescue_with_borderline_exact` — borderline-aware exact recheck (the scoring function)
+     - Plateau detection: 2 consecutive non-improving rounds → break loop
+   - tau-weighted time allocation: harder tau values (0.75) get 1.5x budget, easier (0.25) get 0.5x
+
+Current best on competition sample (12,860 buildings, 1800s budget): **40,224 total buildings serviced** across 9 sub-problems.
+
+Changes to SA parameters, move distributions, greedy heuristics, gain metrics, tile sizing, and time allocation all show up in autoresearch benchmarks.
 
 ## Ideas to explore
 
 Cycle through these categories:
 
 1. **SA cooling/temperature**: cooling_rate (0.999 to 0.99999), initial_temp (1 to 50), interaction with tau scaling
-2. **SA move distribution**: slide/targeted/global ratios (currently 20/20/60), targeted band width
+2. **SA move distribution**: slide/targeted/global/levy ratios, targeted band width
 3. **GRASP parameters**: alpha (0.1 to 0.5), n_starts (5 to 50), k threshold for GRASP
-4. **Greedy gain metric**: fractional gain weighting curve, progress exponent
+4. **Greedy gain metric**: fractional gain weighting curve, progress exponent, SPU (samples per unit perimeter)
 5. **Multi-pass strategies**: greedy → SA → backtracking → SA again
 6. **Adaptive parameters**: scale SA iters/temp by dataset size, tau, k
 7. **Candidate density**: spacing parameter (2.0 to 10.0)
 8. **SA restart**: if SA plateaus, restart from best with higher temperature
+9. **Plateau detection**: threshold for when to stop SA rounds (currently 2 consecutive non-improving rounds)
+10. **Rescue tuning**: borderline radius, rescue SPU — these affect scoring accuracy vs speed

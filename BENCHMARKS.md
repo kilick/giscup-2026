@@ -1,5 +1,19 @@
 # Benchmarks — GIS Cup 2026
 
+## Autoresearch Progress Log
+
+Benchmark: 2 datasets (5K + 12K synthetic buildings, tiled solver path),
+18 sub-problems (tau={0.25,0.5,0.75} x k={50,500,1000} x 2 datasets),
+120s budget each. Score = sum of (serviced/total). Max = 18.0.
+
+| Timestamp | Commit | Score | Avg | Status | Description |
+|---|---|---:|---:|---|---|
+| 2026-04-10 09:42 | d2b95ec | 7.1432 | 0.3968 | baseline | master baseline (pre-autoresearch) |
+
+---
+
+## Historical Benchmarks (early development)
+
 Tracking solver performance over time. All benchmarks on `data/competition_sim2.json` (1500 buildings, 8 clusters, rotated, seed 4003) unless noted.
 
 ## SA Iteration Throughput

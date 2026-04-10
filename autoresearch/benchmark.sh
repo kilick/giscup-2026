@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Fixed evaluation harness for autoresearch experiments.
-# Runs the solver on 3 benchmark datasets with k=5,10,25 and tau=0.3,0.5,0.7.
-# Outputs a total normalized score (higher = better, max = 27.0).
+# Runs the solver on 2 benchmark datasets (5K/12K buildings) with the
+# competition tau values and k values (18 sub-problems).
+# All datasets are above the 5K tiling threshold so the tiled solver path
+# is exercised — matching what the competition will actually use.
 #
 # DO NOT MODIFY THIS FILE. It is the ground truth evaluation.
 #
@@ -10,51 +12,58 @@
 
 set -euo pipefail
 
+export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOLVER="$PROJECT_DIR/target/release/giscup-2026"
 BDIR="$PROJECT_DIR/data/benchmarks"
 
 # Datasets: path:n_buildings
+# Two datasets: 5K (fast tiled) + 12K (competition-scale tiled)
 DATASETS=(
-    "$BDIR/medium_dense.json:200"
-    "$BDIR/large_sparse.json:500"
-    "$BDIR/extreme_density.json:300"
+    "$BDIR/bench_5k.geojson:5000"
+    "$BDIR/bench_12k.geojson:12000"
 )
 
-TAUS="0.3,0.5,0.7"
-KS="5,10,25"
+# Competition tau values; k scaled to dataset sizes (k/n ~ 0.4%, 4%, 8%)
+TAUS="0.25,0.5,0.75"
+KS="50,500,1000"
 
 # Collect all scores, then compute totals with python
 ALL_SCORES=""
 
 for entry in "${DATASETS[@]}"; do
     IFS=: read -r dataset n_buildings <<< "$entry"
-    name=$(basename "$dataset" .json)
+    name=$(basename "$dataset" .geojson)
 
-    # Run solver
-    output=$(RUST_LOG=info "$SOLVER" \
+    echo "=== Running $name ($n_buildings buildings) ===" >&2
+
+    # Run solver — RESULT lines go to stdout, info logs to stderr
+    # 120s budget per dataset; total ~5 min for 2 datasets.
+    output=$("$SOLVER" \
         --input "$dataset" \
         --output /dev/null \
         --tau "$TAUS" \
         --k "$KS" \
-        --spacing 5.0 \
-        2>&1)
+        --time-budget 120 \
+        --auto \
+        2>/dev/null)
 
-    # Parse each Sub-problem line
+    # Parse each RESULT line: RESULT tau=X k=Y final=Z n=W
     while IFS= read -r line; do
+        tau=$(echo "$line" | sed -n 's/.*tau=\([0-9.]*\).*/\1/p')
+        k=$(echo "$line" | sed -n 's/.*k=\([0-9]*\).*/\1/p')
         final=$(echo "$line" | sed -n 's/.*final=\([0-9]*\).*/\1/p')
-        tau=$(echo "$line" | sed -n 's/.*τ=\([0-9.]*\).*/\1/p')
-        k=$(echo "$line" | sed -n 's/.*k=\([0-9]*\)).*/\1/p')
 
         if [ -n "$final" ]; then
             ALL_SCORES="${ALL_SCORES}${name},${tau},${k},${final},${n_buildings}\n"
         fi
-    done <<< "$(echo "$output" | grep 'Sub-problem')"
+    done <<< "$(echo "$output" | grep '^RESULT')"
 done
 
-# Compute totals with python
-echo -e "$ALL_SCORES" | python3 -c "
+# Compute totals with py (Windows Python launcher)
+echo -e "$ALL_SCORES" | py -c "
 import sys
 
 total = 0.0

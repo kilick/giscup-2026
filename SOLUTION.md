@@ -110,63 +110,67 @@ Warm-started from greedy/GRASP. Uses precomputed visibility table for O(1) looku
 - Default (`--time-budget` without `--sequential`): parallel SA workers via `Scheduler`, each grabbing the highest-priority sub-problem.
 - Sequential (`--sequential` or `--live-viz`): single-threaded SA restart loop per sub-problem, useful for debugging and benchmarking.
 
-### Quality results (synthetic benchmarks, k=5,10,25)
+### Quality results — competition sample dataset (12,860 buildings, 1800s budget)
 
-| Dataset | τ=0.3 k=5 | τ=0.3 k=25 | τ=0.5 k=10 | τ=0.7 k=5 | τ=0.7 k=25 |
-|---------|-----------|------------|------------|-----------|------------|
-| 50 buildings (sparse) | 100% | — | 100% | 70% | 100% |
-| 200 buildings (dense) | 63% | 100% | 76% | 21% | 88% |
-| 500 buildings (sparse) | 54% | 100% | 68% | 15% | 77% |
-| 750 buildings | 41% | 98% | 48% | 9% | 62% |
+Current best (`realloc`, April 10 2026). Solver-internal verified scores via borderline-aware rescue.
 
-SA move improvement progression (τ=0.7 k=25, 750 buildings, 5 min):
+| tau \ k | 50 | 500 | 1000 |
+|---|---:|---:|---:|
+| **0.25** | 1,833 (14.3%) | 8,954 (69.6%) | 9,312 (72.4%) |
+| **0.50** | 622 (4.8%) | 5,109 (39.7%) | 7,910 (61.5%) |
+| **0.75** | 123 (1.0%) | 2,206 (17.2%) | 4,155 (32.3%) |
 
-| Configuration | Score | Change |
-|--------------|-------|--------|
-| Uniform random (old) | 446 | baseline |
-| + Levy flight 0.1 | 454 | +8 |
-| + Gradient-guided moves | 460 | +14 |
-| + Swap, gap, chain, LNS | 463 | +17 |
+**Total verified across all 9 sub-problems: 40,224 buildings**
+**Wall time: 2,116s (35 min 16s)**
 
-The hardest sub-problems are high τ + low k + dense layouts.
+Multi-run noise floor (3 runs): total span = 282 buildings, per-cell std ranges from 0 (tau=0.25 k=50, deterministic) to 49 (tau=0.5 k=1000). Any change under ~100 buildings on a single sweep is indistinguishable from RNG noise.
+
+**Key patterns:**
+- SA contribution scales dramatically with tau: +0.4% at tau=0.25 (greedy near-optimal), +11.6% at tau=0.5, **+92% at tau=0.75** (greedy is poor, SA carries the cell).
+- Diminishing returns at low tau: tau=0.25 k=500 -> 69.6%, k=1000 -> 72.4% — only +3% for 2x antennas. ~27% of buildings are structurally unreachable.
+- tau=0.75 is brutally hard: even at k=1000 only 32.3% are serviced. Large buildings with complex perimeters need many distributed antennas to reach 75% visibility.
+
+### Borderline-aware rescue
+
+The rescue mechanism (`rescue_with_borderline_exact` in `optimizer.rs`) is load-bearing. It re-checks buildings near the tau threshold with exact visibility (adaptive binary-search coverage), then attempts small antenna adjustments to rescue borderline buildings. This is the unified scoring function used by both SA rounds and the final verification.
+
+Without the rescue, claimed scores would be ~14% lower and a third of wall time would be exact-verification overhead. The rescue contributed nearly all of the +2,864 building gain from `sample_run3` to `target1_v4`.
+
+### Phase 4 boundary optimization — disabled
+
+Phase 4 (cross-tile boundary SA) was found to regress scores on 8/9 cells due to a measurement mismatch bug (rescue-counted scores vs raw exact counts). After fixing the bug, Phase 4 still showed 0/9 strict wins. It is now disabled by default (`--enable-phase4` to opt in). The reclaimed ~30-60s per cell goes to additional SA rounds on harder cells.
+
+### SA plateau detection and tau-weighted allocation
+
+Two optimizations work together:
+1. **Plateau detection**: after 2 consecutive non-improving SA rounds, break the loop and return time to the global deadline pool.
+2. **tau-weighted allocation**: weight cells by tau difficulty (0.5/1.0/1.5 for tau <= 0.3/0.6/> 0.6) so harder cells get more SA budget.
+
+Together these added +271 buildings (+0.7%) over the prior baseline.
 
 ## Latency
 
-### Pipeline phases (500 buildings, spacing=5.0, k=5,10,25)
+### Pipeline phases — tiled solver (12,860 buildings, 1800s budget)
 
-| Phase | Time | Technique |
-|-------|------|-----------|
-| Parse + R-tree | <0.1s | serde + rstar bulk load |
-| Generate candidates | <0.1s | ~10K candidates at spacing=5.0 |
-| Precompute visibility table | **~20s** | Exact `is_visible()` per candidate-sample pair, parallel (Rayon) |
-| Greedy (all τ) | <30s | Lazy eval, range-limited, tau-aware early termination |
-| GRASP + backtracking (per k≤25) | 5-10s | Uses precomputed table, 10-20 randomized starts |
-| SA (per sub-problem) | 35-70s | 300K iters with precomputed table O(1) lookups |
-| Verification | <1s | Adaptive binary-search coverage per building |
-| **Total (9 sub-problems)** | **~3-5 min** | Fixed-iteration mode |
-
-With `--time-budget`, total runtime is exactly the budget. The SA restart loop fills remaining time with progressively diminishing-return restarts.
+| Phase | Time | Notes |
+|-------|------|-------|
+| Parse + R-tree | <0.5s | serde + rstar bulk load |
+| Partition into ~43 tiles | <0.1s | Regular grid, ~300 buildings/tile |
+| Per-tile precompute (parallel) | ~15s | Candidates + vis_table per tile via Rayon |
+| Per tau-group greedy + SA | ~2100s | 3 tau groups, SA rounds until plateau or deadline |
+| Verification + rescue | included | Per-round rescue (borderline-aware) |
+| **Total** | **~2116s** | 9 sub-problems |
 
 ### Scaling
 
-Large-scale results (6 sub-problems: τ=0.3,0.5,0.7 x k=50,200, 300s budget):
+| Dataset | n | Precompute | Total | Notes |
+|---|---|---|---|---|
+| Competition sample | 12,860 | ~15s | 2,116s | Full 9-cell, 1800s budget |
+| Synthetic 10x | 128,600 | ~55s | ~250s | Tiled, 300s budget |
+| Synthetic 100x | 1,286,000 | ~69s | ~350s | Ultra-aggressive precompute (SPU=0.2, 200 cands) |
+| Stress 1M | 1,000,000 | ~274s | ~700s | Sublinear scaling |
 
-| Dataset | τ=0.3 k=50 | τ=0.3 k=200 | τ=0.5 k=50 | τ=0.5 k=200 | τ=0.7 k=50 | τ=0.7 k=200 | Time |
-|---------|-----------|------------|-----------|------------|-----------|------------|------|
-| 10K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 98.5% | 99.9% | 122s |
-| 10K dense | 100.0% | 100.0% | 99.8% | 100.0% | 96.4% | 99.5% | 133s |
-| 50K sparse | 100.0% | 100.0% | 100.0% | 100.0% | 97.5% | 99.6% | 158s |
-| 50K dense | 100.0% | 100.0% | 99.9% | 100.0% | 97.4% | 99.6% | 154s |
-| 100K sparse | 100.0% | 100.0% | 99.9% | 100.0% | 96.3% | 98.5% | 253s |
-| 100K dense | 100.0% | 100.0% | 99.9% | 100.0% | 96.0% | 98.6% | 225s |
-
-The tiled solver partitions the map into ~300-building spatial tiles, builds per-tile
-visibility tables in parallel (Rayon), runs per-tile greedy, then per-tile SA
-refinement on imperfect tiles (also parallel). This makes 100K buildings tractable
-within a 5-minute budget.
-
-For small datasets (< 5K), the monolithic solver with full precompute + SA refinement
-achieves near-optimal results.
+For n >= 500K: per-tile candidates capped at 200, SPU reduced to 0.2, per-round rescue skipped (tile_scores sum used instead). These aggressive settings keep precompute under 70s at 1.3M buildings.
 
 ### Key optimizations and their impact
 
@@ -333,7 +337,7 @@ The plateau test surfaced a separate, real, addressable issue. The SA optimizes 
 
 ### Test coverage
 
-92 tests covering:
+86+ tests covering:
 - Visibility edge cases (tangent touches, vertex grazes, collinear segments)
 - Convex self-occlusion (Phase 2 midpoint check)
 - Concave polygon containment, visibility, coverage

@@ -3874,6 +3874,11 @@ fn main() {
     println!("╚══════════╩═════╩══════════╩══════════╩═════════════════════════╝  ║");
     println!("╚═══════════════════════════════════════════════════════════════════╝");
 
+    // Machine-parseable result lines (used by autoresearch/benchmark.sh)
+    for r in &results {
+        println!("RESULT tau={} k={} final={} n={}", r.tau, r.k, r.serviced_building_ids.len(), n);
+    }
+
     println!();
     println!(
         "  Input:      {} buildings,  {} candidates",
