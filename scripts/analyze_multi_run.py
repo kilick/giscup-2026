@@ -115,7 +115,7 @@ def compare(ctrl_label, test_label):
     print()
     print(
         f"  {'cell':<14}{'ctrl mean':>11}{'test mean':>11}"
-        f"{'Δ mean':>10}{'pooled σ':>11}{'Δ/σ':>8}{'verdict':>10}"
+        f"{'D mean':>10}{'pooled s':>11}{'D/s':>8}{'verdict':>10}"
     )
     print("  " + "-" * 76)
     total_ctrl = 0.0
@@ -136,7 +136,7 @@ def compare(ctrl_label, test_label):
                 verdict = "noise"
         else:
             z = float("nan")
-            verdict = "(no σ)"
+            verdict = "(no s)"
         print(
             f"  {fmt_cell(key):<14}{c['mean']:>11.1f}{t['mean']:>11.1f}"
             f"{delta:>+10.1f}{pooled:>11.1f}{z:>+8.2f} {verdict:>9}"
