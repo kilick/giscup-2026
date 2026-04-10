@@ -216,7 +216,7 @@ struct Args {
     /// Cap on global candidate count (subsampled if exceeded). Default 10000
     /// keeps vis_table memory and on-the-fly greedy tractable. Raise for
     /// experiments with very fine spacing on small datasets.
-    #[arg(long, default_value = "10000")]
+    #[arg(long, default_value = "15000")]
     max_candidates: usize,
 
     /// Override the per-tile target building count for the tiled solver.
