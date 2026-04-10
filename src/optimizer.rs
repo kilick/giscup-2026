@@ -1100,7 +1100,7 @@ pub fn simulated_annealing(
             let mut worst_gap = 0.0f64;
             gap_building = None;
             for b in 0..n_buildings {
-                if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
+                if !serviced[b] && coverage[b] >= (tau * 0.5).max(0.0) {
                     near_threshold.push(b);
                 }
                 if !serviced[b] {
@@ -1852,7 +1852,7 @@ fn simulated_annealing_timed_inner(
             let mut worst_gap = 0.0f64;
             gap_building = None;
             for b in 0..n_buildings {
-                if !serviced[b] && coverage[b] >= (tau - 0.2).max(0.0) {
+                if !serviced[b] && coverage[b] >= (tau * 0.5).max(0.0) {
                     near_threshold.push(b);
                 }
                 if !serviced[b] {
