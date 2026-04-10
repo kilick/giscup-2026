@@ -580,7 +580,7 @@ fn solve_tiled(
     let tile_spacing = if avg_per_tile < 200.0 {
         5.0 // very small tiles
     } else if avg_per_tile < 500.0 {
-        8.0 // moderate tiles — balance speed vs quality
+        5.0 // denser candidates for better greedy menus
     } else {
         spacing // already auto-scaled for large n
     };
