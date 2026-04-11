@@ -2,16 +2,13 @@
 
 ## Autoresearch Progress Log
 
-Benchmark: 2 datasets (5K + 12K synthetic buildings, tiled solver path),
-18 sub-problems (tau={0.25,0.5,0.75} x k={50,500,1000} x 2 datasets),
-120s budget each. Score = sum of (serviced/total). Max = 18.0.
+Benchmark: 1 dataset (5K synthetic buildings, tiled solver path),
+9 sub-problems (tau={0.25,0.5,0.75} x k={50,500,1000}),
+120s budget. Score = sum of (serviced/total). Max = 9.0.
 
 | Timestamp | Commit | Score | Avg | Status | Description |
 |---|---|---:|---:|---|---|
-| 2026-04-10 09:42 | d2b95ec | 7.1432 | 0.3968 | baseline | master baseline (pre-autoresearch) |
-| 2026-04-10 10:45 | 8e5ab8f | 7.2934 | 0.4052 | keep | increase greedy menu depth cap 20 -> 30 |
-| 2026-04-10 11:05 | ea5cb53 | 7.3624 | 0.4090 | keep | increase greedy menu depth cap 30 -> 50 |
-| 2026-04-10 12:19 | e72e005 | 7.9798 | 0.4433 | keep | reduce tile_spacing from 8.0 to 5.0 for moderate tiles |
+| 2026-04-10 14:22 | 78fd135 | 5.5460 | 0.6162 | baseline | master post-PR#54 (5K-only benchmark) |
 
 ---
 
