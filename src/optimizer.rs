@@ -1660,9 +1660,11 @@ pub fn simulated_annealing_timed_seeded(
     seed: u64,
 ) -> Solution {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    // Enable LAHC for hard cells (high tau) — matches the non-seeded variant's behavior.
+    let lahc = if tau >= 0.6 { 5000 } else { 0 };
     simulated_annealing_timed_inner(
         initial, tau, buildings, candidates, rtree, deadline, initial_temp,
-        vis_table, samples_per_unit, None, levy_scale_frac, &mut rng, 0,
+        vis_table, samples_per_unit, None, levy_scale_frac, &mut rng, lahc,
     )
 }
 
