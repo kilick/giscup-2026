@@ -436,8 +436,8 @@ fn auto_tune(
     // ── LAHC vs SA ───────────────────────────────────────────────────────
     // LAHC is better for harder configurations (high tau, small k).
     // SA is better for easier ones where greedy already does well.
-    let lahc_length = if max_tau >= 0.6 && max_k <= 50 {
-        5000 // hard config: use LAHC
+    let lahc_length = if max_tau >= 0.6 {
+        5000 // hard config: use LAHC for all k values
     } else {
         0 // easy config: use SA
     };
