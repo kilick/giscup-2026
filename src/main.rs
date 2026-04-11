@@ -216,7 +216,7 @@ struct Args {
     /// Cap on global candidate count (subsampled if exceeded). Default 10000
     /// keeps vis_table memory and on-the-fly greedy tractable. Raise for
     /// experiments with very fine spacing on small datasets.
-    #[arg(long, default_value = "20000")]
+    #[arg(long, default_value = "10000")]
     max_candidates: usize,
 
     /// Override the per-tile target building count for the tiled solver.
@@ -436,8 +436,8 @@ fn auto_tune(
     // ── LAHC vs SA ───────────────────────────────────────────────────────
     // LAHC is better for harder configurations (high tau, small k).
     // SA is better for easier ones where greedy already does well.
-    let lahc_length = if max_tau >= 0.6 {
-        5000 // hard config: use LAHC for all k values
+    let lahc_length = if max_tau >= 0.6 && max_k <= 50 {
+        5000 // hard config: use LAHC
     } else {
         0 // easy config: use SA
     };
@@ -2162,16 +2162,7 @@ fn main() {
     // Cap candidates to prevent quadratic blowup in on-the-fly greedy.
     // With 50K+ buildings, vertex+midpoint alone yield 100K+ candidates.
     // Subsampling keeps every N-th candidate for a uniform spatial distribution.
-    // Auto-scale max_candidates: more candidates for smaller datasets where
-    // precompute is cheap and SA benefits from finer placement resolution.
-    let max_candidates = if auto_config.is_some() && n <= 10000 {
-        // For moderate datasets, allow more candidates (4× per building).
-        // The precompute is O(max_candidates × n × samples) — for n=5K and
-        // 20K candidates this is ~50M vis checks, finishing in <3s.
-        (n * 4).max(args.max_candidates)
-    } else {
-        args.max_candidates
-    };
+    let max_candidates = args.max_candidates;
     if candidates.len() > max_candidates {
         let step = (candidates.len() as f64 / max_candidates as f64).ceil() as usize;
         let before = candidates.len();
@@ -2991,9 +2982,7 @@ fn main() {
     let corridor_deadline_ok = global_deadline
         .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs() > 15)
         .unwrap_or(false);
-    // Skip corridor for time-budgeted runs — the time is better spent on
-    // parallel SA which can explore many sub-problems simultaneously.
-    let run_corridor = corridor_deadline_ok && !skip_sa && vis_table.is_some() && !use_time_budget;
+    let run_corridor = corridor_deadline_ok && !skip_sa && vis_table.is_some();
 
     if run_corridor {
         info!("=== Phase 3b: Corridor refinement ===");
@@ -3397,7 +3386,7 @@ fn main() {
             };
             // Reserve 1 core for live-viz SSE + rendering when --live-viz is active
             let reserved = if viz_sender.is_some() { 1 } else { 0 };
-            let n_workers = (n_cpus - reserved).max(1).min(4).min(active_subs.max(1));
+            let n_workers = (n_cpus - reserved).max(1).min(8).min(active_subs.max(1));
             info!("  Spawning {} worker threads ({} CPUs, {} active sub-problems{})",
                 n_workers, n_cpus, active_subs,
                 if reserved > 0 { ", 1 reserved for live-viz" } else { "" });
