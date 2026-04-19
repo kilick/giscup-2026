@@ -1354,9 +1354,9 @@ fn solve_tiled(
 
                     // Allocate remaining time across imperfect tiles.
                     // Use 80% of remaining time this round, keep 20% for future rounds.
-                    let round_budget = remaining * 0.8;
+                    let round_budget = remaining * 0.9;
                     let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
-                        .max(1.0).min(30.0);
+                        .max(1.0).min(45.0);
 
                     info!(
                         "  SA refinement round {}: {} imperfect tiles, {:.1}s/tile, {:.0}s remaining",
