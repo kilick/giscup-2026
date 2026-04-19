@@ -2,16 +2,30 @@
 
 ## Autoresearch Progress Log
 
-Benchmark: 2 datasets (5K + 12K synthetic buildings, tiled solver path),
-18 sub-problems (tau={0.25,0.5,0.75} x k={50,500,1000} x 2 datasets),
-120s budget each. Score = sum of (serviced/total). Max = 18.0.
+Benchmark: competition sample (12,860 buildings), 9 sub-problems
+(tau={0.25,0.5,0.75} x k={50,500,1000}), 300s budget, --auto.
+Score = sum of (serviced/total). Max = 9.0.
+
+Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 
 | Timestamp | Commit | Score | Avg | Status | Description |
 |---|---|---:|---:|---|---|
-| 2026-04-10 09:42 | d2b95ec | 7.1432 | 0.3968 | baseline | master baseline (pre-autoresearch) |
-| 2026-04-10 10:45 | 8e5ab8f | 7.2934 | 0.4052 | keep | increase greedy menu depth cap 20 -> 30 |
-| 2026-04-10 11:05 | ea5cb53 | 7.3624 | 0.4090 | keep | increase greedy menu depth cap 30 -> 50 |
-| 2026-04-10 12:19 | e72e005 | 7.9798 | 0.4433 | keep | reduce tile_spacing from 8.0 to 5.0 for moderate tiles |
+| 2026-04-19 09:07 | afc4cb5 | 2.5200 | 0.2800 | baseline | master baseline on competition sample (300s) |
+| 2026-04-19 ~10:00 | 18e4c4c | 2.6754 | 0.2973 | keep | rebalance tau weights 0.5/2.0/0.3 |
+| 2026-04-19 ~11:00 | 414c1aa | 2.7261 | 0.3029 | keep | deeper menus 3*(k/n_tiles)+3 cap 80 |
+| 2026-04-19 ~12:00 | 8418af4 | 3.3354 | 0.3706 | keep | skip per-round rescue n>=5000 (needs 1800s validation) |
+| 2026-04-19 ~13:00 | 2412c4f | 3.3426 | 0.3714 | keep | easy-cell menu factor 0.75 |
+| 2026-04-19 ~14:00 | e67b407 | 3.3450 | 0.3717 | keep | plateau threshold 2->3 |
+
+Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
+(apr18b validation). Must validate at 1800s before merging to master.
+
+### Previous rounds (synthetic benchmarks, deprecated)
+
+| Timestamp | Commit | Score/Max | Status | Description |
+|---|---|---|---|---|
+| 2026-04-10 09:42 | d2b95ec | 7.14/18 | baseline | pre-autoresearch (2x synthetic) |
+| 2026-04-10 12:19 | e72e005 | 7.98/18 | keep | tile_spacing 8->5 + menu depth 50 |
 
 ---
 
