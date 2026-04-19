@@ -1328,7 +1328,10 @@ fn solve_tiled(
                     // floor meant τ=0.25 k=50 received 100s but couldn't
                     // schedule a single round before the per-tile budget
                     // exhausted itself.
-                    let my_budget = my_share.max(30.0).min(total_remaining * 0.5);
+                    // For tau>=0.7, scores are near-zero at 300s budget, so
+                    // use a lower floor (10s) to free up time for productive cells.
+                    let floor = if tau >= 0.7 { 10.0 } else { 30.0 };
+                    let my_budget = my_share.max(floor).min(total_remaining * 0.5);
                     now + Duration::from_secs_f64(my_budget)
                 };
 
