@@ -1290,8 +1290,8 @@ fn solve_tiled(
                 // cells deserve a larger share of the remaining budget.
                 fn cell_weight(tau: f64) -> f64 {
                     if tau <= 0.3 { 0.5 }
-                    else if tau <= 0.6 { 2.0 }
-                    else { 0.3 }
+                    else if tau <= 0.6 { 1.5 }
+                    else { 1.0 }
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
                 let current_idx = _tau_idx * k_values.len() + _ki;
