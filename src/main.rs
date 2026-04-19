@@ -1238,7 +1238,12 @@ fn solve_tiled(
             // in main() does a proper rescue on the submission.
             let greedy_initial: usize;
             let mut round_progression: Vec<(usize, f64)> = Vec::new();
-            let skip_per_round_rescue = n >= 500_000;
+            // Skip the expensive global rescue during SA rounds for datasets
+            // with 5K+ buildings. Each rescue call on 12K buildings costs ~90s,
+            // which is catastrophic for a 300s budget. Instead, track progress
+            // via per-tile score sums — the final pass in main() does a proper
+            // rescue on the submission.
+            let skip_per_round_rescue = n >= 5_000;
             if skip_per_round_rescue {
                 let tile_score_sum: usize = tile_scores.iter().sum();
                 greedy_initial = tile_score_sum;
