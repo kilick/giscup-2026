@@ -16,6 +16,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-19 ~12:00 | 8418af4 | 3.3354 | 0.3706 | keep | skip per-round rescue n>=5000 (needs 1800s validation) |
 | 2026-04-19 ~13:00 | 2412c4f | 3.3426 | 0.3714 | keep | easy-cell menu factor 0.75 |
 | 2026-04-19 ~14:00 | e67b407 | 3.3450 | 0.3717 | keep | plateau threshold 2->3 |
+| 2026-04-19 ~15:30 | 2fdd841 | 3.3641 | 0.3738 | keep | lazy expand: skip alloc for rejected SA moves (+0.95%) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.

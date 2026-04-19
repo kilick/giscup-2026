@@ -2065,7 +2065,9 @@ fn simulated_annealing_timed_inner(
         let affected_buildings: Vec<usize>;
 
         if let Some(vt) = vis_table {
-            // SPARSE PATH: only evaluate buildings reachable from old or new position
+            // SPARSE PATH: only evaluate buildings reachable from old or new position.
+            // LAZY EXPAND: compute delta using sparse reachable() entries directly
+            // (no allocation). Only expand() when the move is accepted.
             let old_ci = antenna_cand_idx[ant_idx];
             let old_entries = vt.reachable(old_ci);
             let new_entries = vt.reachable(new_cand_idx);
@@ -2077,19 +2079,23 @@ fn simulated_annealing_timed_inner(
             affected_set.sort_unstable();
             affected_set.dedup();
 
-            // Build new_sees only for affected buildings (rest stays as-is in antenna_sees)
-            new_sees = vt.expand(new_cand_idx, n_buildings);
-
-            // Delta evaluation: only scan affected buildings
+            // Delta evaluation using sparse entries directly (no expand allocation).
+            // For each affected building, look up new candidate's visibility via
+            // binary search in new_entries (sorted by building_idx).
             let old_sees = &antenna_sees[ant_idx];
             for &b in &affected_set {
                 if sampled[b].perimeter < EPS { continue; }
                 let was_serviced = serviced[b];
+                // Find new candidate's visibility for building b via binary search
+                let new_bv = new_entries.binary_search_by_key(&b, |bv| bv.building_idx).ok();
                 let mut new_vis_len = 0.0f64;
                 for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
                     let count = vis_count[b][s];
                     let loses = old_sees[b][s] as u8;
-                    let gains = new_sees[b][s] as u8;
+                    let gains = match new_bv {
+                        Some(idx) => new_entries[idx].sees(s) as u8,
+                        None => 0u8,
+                    };
                     let new_count = count.saturating_sub(loses) + gains;
                     if new_count > 0 { new_vis_len += w; }
                 }
@@ -2101,6 +2107,8 @@ fn simulated_annealing_timed_inner(
                     frac_delta += new_cov - coverage[b];
                 }
             }
+            // Defer new_sees expansion until accept (avoid allocation for rejected moves)
+            new_sees = Vec::new(); // placeholder; expanded lazily on accept
             affected_buildings = affected_set;
         } else {
             // DENSE PATH (no vis_table): evaluate all buildings
@@ -2170,6 +2178,12 @@ fn simulated_annealing_timed_inner(
                 lahc_idx += 1;
             }
 
+            // Lazy expand: if vis_table was used, new_sees is empty — expand now.
+            let new_sees = if new_sees.is_empty() && vis_table.is_some() {
+                vis_table.unwrap().expand(new_cand_idx, n_buildings)
+            } else {
+                new_sees
+            };
             // State update: only scan affected buildings (sparse)
             for &b in &affected_buildings {
                 if sampled[b].perimeter < EPS { continue; }
