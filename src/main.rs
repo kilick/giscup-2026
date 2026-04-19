@@ -946,9 +946,9 @@ fn solve_tiled(
         let max_k = *k_values.iter().max().unwrap();
         let mut max_k_per_tile = (3 * max_k / n_tiles + 3).max(3).min(80).min(max_k);
         // For easy thresholds (τ≤0.3), each antenna covers many buildings
-        // so fewer greedy rounds suffice. Scale down by 60%.
+        // so fewer greedy rounds suffice. Scale down by 75%.
         if tau <= 0.3 + 1e-9 {
-            max_k_per_tile = (max_k_per_tile as f64 * 0.6).ceil() as usize;
+            max_k_per_tile = (max_k_per_tile as f64 * 0.75).ceil() as usize;
             max_k_per_tile = max_k_per_tile.max(3);
         }
 
