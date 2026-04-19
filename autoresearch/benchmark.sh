@@ -40,14 +40,14 @@ for entry in "${DATASETS[@]}"; do
     echo "=== Running $name ($n_buildings buildings) ===" >&2
 
     # Run solver — RESULT lines go to stdout, info logs to stderr
-    # 120s budget per dataset; total ~5 min for 2 datasets.
+    # 120s budget. No --auto so TILE_THRESHOLD=5000 applies (6K always tiles).
     output=$("$SOLVER" \
         --input "$dataset" \
         --output /dev/null \
         --tau "$TAUS" \
         --k "$KS" \
         --time-budget 120 \
-        --auto \
+        --spacing 5.0 \
         2>/dev/null)
 
     # Parse each RESULT line: RESULT tau=X k=Y final=Z n=W
