@@ -19,11 +19,9 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOLVER="$PROJECT_DIR/target/release/giscup-2026"
 BDIR="$PROJECT_DIR/data/benchmarks"
 
-# Datasets: path:n_buildings
-# Single 6K dataset: above the 5K tiling threshold so the tiled solver is exercised.
-# (5K hit the monolithic path — PR#56/#57 proved this causes false positives.)
+# Use the actual competition sample — synthetic benchmarks don't transfer (PR#56-59).
 DATASETS=(
-    "$BDIR/bench_6k.geojson:6000"
+    "$PROJECT_DIR/data/competition/sample.geojson:12860"
 )
 
 # Competition tau values; k scaled to dataset sizes (k/n ~ 0.4%, 4%, 8%)
@@ -39,15 +37,15 @@ for entry in "${DATASETS[@]}"; do
 
     echo "=== Running $name ($n_buildings buildings) ===" >&2
 
-    # Run solver — RESULT lines go to stdout, info logs to stderr
-    # 120s budget. No --auto so TILE_THRESHOLD=5000 applies (6K always tiles).
+    # Run solver on actual competition sample. 300s budget (~10 min total).
+    # Uses --auto for competition-realistic parameter selection.
     output=$("$SOLVER" \
         --input "$dataset" \
         --output /dev/null \
         --tau "$TAUS" \
         --k "$KS" \
-        --time-budget 120 \
-        --spacing 5.0 \
+        --time-budget 300 \
+        --auto \
         2>/dev/null)
 
     # Parse each RESULT line: RESULT tau=X k=Y final=Z n=W
