@@ -1281,7 +1281,7 @@ fn solve_tiled(
             // After PLATEAU_THRESHOLD non-improving rounds, break out of the
             // SA refinement loop early — the freed time goes to later cells
             // via the `sub_deadline` recomputation at the start of each cell.
-            const PLATEAU_THRESHOLD: u32 = 2;
+            const PLATEAU_THRESHOLD: u32 = 3;
             let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
