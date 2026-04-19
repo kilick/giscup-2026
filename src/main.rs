@@ -1288,19 +1288,28 @@ fn solve_tiled(
                 // contribution scales dramatically with τ (~0.4% gain at
                 // τ=0.25, ~12% at τ=0.5, ~92% at τ=0.75), so the harder
                 // cells deserve a larger share of the remaining budget.
-                fn cell_weight(tau: f64) -> f64 {
-                    if tau <= 0.3 { 0.5 }
-                    else if tau <= 0.6 { 1.5 }
-                    else { 1.0 }
+                fn cell_weight(tau: f64, k: usize, k_values: &[usize]) -> f64 {
+                    let tau_w = if tau <= 0.3 { 0.5 }
+                        else if tau <= 0.6 { 1.5 }
+                        else { 1.0 };
+                    // k-proportional scaling: sqrt(k / min_k) so higher k
+                    // gets more SA time (more antennas to optimize).
+                    let min_k = k_values.iter().copied().min().unwrap_or(50) as f64;
+                    let k_factor = (k as f64 / min_k).sqrt();
+                    tau_w * k_factor
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
                 let current_idx = _tau_idx * k_values.len() + _ki;
                 let remaining_count = total_subproblems.saturating_sub(current_idx);
-                let my_weight = cell_weight(tau);
+                let my_weight = cell_weight(tau, k, k_values);
                 // Sum of weights of all cells from this one to the end
-                // (including this one). Used to compute the τ-weighted share.
+                // (including this one). Used to compute the τ/k-weighted share.
                 let remaining_weight: f64 = (current_idx..total_subproblems)
-                    .map(|idx| cell_weight(tau_values[idx / k_values.len()]))
+                    .map(|idx| {
+                        let ti = idx / k_values.len();
+                        let ki = idx % k_values.len();
+                        cell_weight(tau_values[ti], k_values[ki], k_values)
+                    })
                     .sum();
 
                 // This sub-problem's deadline: take a τ-weighted share of the
