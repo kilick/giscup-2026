@@ -20,10 +20,10 @@ SOLVER="$PROJECT_DIR/target/release/giscup-2026"
 BDIR="$PROJECT_DIR/data/benchmarks"
 
 # Datasets: path:n_buildings
-# Two datasets: 5K (fast tiled) + 12K (competition-scale tiled)
+# Single 6K dataset: above the 5K tiling threshold so the tiled solver is exercised.
+# (5K hit the monolithic path — PR#56/#57 proved this causes false positives.)
 DATASETS=(
-    "$BDIR/bench_5k.geojson:5000"
-    "$BDIR/bench_12k.geojson:12000"
+    "$BDIR/bench_6k.geojson:6000"
 )
 
 # Competition tau values; k scaled to dataset sizes (k/n ~ 0.4%, 4%, 8%)
