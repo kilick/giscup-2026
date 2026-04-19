@@ -1415,9 +1415,7 @@ fn solve_tiled(
                     };
 
                     // Adaptive temperature
-                    let base_temp = if tau >= 0.6 { 10.0 }
-                        else if tau >= 0.4 { 8.0 }
-                        else { 5.0 };
+                    let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
                     let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
 
                     #[cfg(feature = "cuda")]
