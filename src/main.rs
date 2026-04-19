@@ -956,8 +956,8 @@ fn solve_tiled(
             // all tiles. This concentrates antennas in high-ROI tiles rather
             // than spreading them thinly (which fails when k << n_tiles).
             // Adaptive menu depth: scale with k/n_tiles ratio.
-            // Use 4*(k/n_tiles)+4, clamped to [3, 100].
-            let mut k_per_tile = (4 * k / n_tiles + 4).max(3).min(100).min(k);
+            // Use 3*(k/n_tiles)+3, clamped to [3, 80].
+            let mut k_per_tile = (3 * k / n_tiles + 3).max(3).min(80).min(k);
             // For easy thresholds (τ≤0.3), each antenna covers many buildings
             // so fewer greedy rounds suffice. Scale down by 60%.
             if tau <= 0.3 + 1e-9 {
