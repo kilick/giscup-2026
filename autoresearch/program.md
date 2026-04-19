@@ -18,7 +18,7 @@ To set up a new experiment run, work with the user to:
 
 ## Experimentation
 
-Each experiment runs the solver on 2 benchmark datasets (5K + 12K buildings) with competition parameters: k=50,500,1000 and tau=0.25,0.5,0.75 (18 sub-problems). Both datasets are above the 5K tiling threshold, so the tiled solver path is exercised. Time budget: ~5 minutes per run.
+Each experiment runs the solver on the **actual competition sample** (12,860 buildings) with competition parameters: k=50,500,1000 and tau=0.25,0.5,0.75 (9 sub-problems). Uses --auto and 300s budget (~10 min per run). Improvements here transfer to the full 1800s competition run.
 
 Launch an experiment:
 ```bash
@@ -41,7 +41,7 @@ bash autoresearch/benchmark.sh > run.log 2>&1
 - `src/tests.rs` — tests must continue to pass
 - `autoresearch/benchmark.sh` — the evaluation harness is fixed
 
-**The goal: maximize total_score** (sum of score/max_possible across 18 sub-problems). Higher is better. Maximum possible is 18.0 (all buildings serviced in all sub-problems).
+**The goal: maximize total_score** (sum of score/max_possible across 9 sub-problems). Higher is better. Maximum possible is 9.0 (all buildings serviced in all sub-problems).
 
 **Before each experiment**: Run `cargo test 2>&1 | tail -5` as a quick sanity check. If tests fail, fix or revert immediately.
 
@@ -104,10 +104,12 @@ LOOP FOREVER:
 6. Read results: `grep "^total_score:\|^avg_score:" run.log`
 7. If empty, the run crashed. Run `tail -n 50 run.log` to diagnose
 8. Record results in results.tsv — it is **gitignored** so it survives `git reset`. NEVER commit it. ALWAYS append, never overwrite.
-9. If total_score improved → keep the commit ("advance branch")
+9. If total_score improved → keep the commit ("advance branch"). Then:
+   - Append a row to the **Autoresearch Progress Log** table in `BENCHMARKS.md` with timestamp, commit hash, score, avg, status=keep, and description.
+   - `git add BENCHMARKS.md && git commit --amend --no-edit` to include the log update in the same commit.
 10. If total_score is equal or worse → `git reset --hard HEAD~1` (revert). results.tsv is safe — it's untracked.
 
-**Timeout**: Each experiment should take ~7 minutes (build + 3 datasets × 90s each). If a build+run exceeds 15 minutes, kill it and treat as failure.
+**Timeout**: Each experiment should take ~12 minutes (build + competition sample × 300s). If a build+run exceeds 15 minutes, kill it and treat as failure.
 
 **Crashes**: If a run crashes (compile error, panic, etc.), use judgment: fix typos and re-run, or skip the idea and log "crash".
 
