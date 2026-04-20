@@ -19,6 +19,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-19 ~15:30 | 2fdd841 | 3.3641 | 0.3738 | keep | lazy expand: skip alloc for rejected SA moves (+0.95%) |
 | 2026-04-19 ~17:00 | 140d5d0 | 3.3660 | 0.3740 | keep | in-place antenna_sees update (no expand on accept) |
 | 2026-04-19 ~18:30 | b10ce87 | 3.3700 | 0.3744 | keep | LNS freq 5000->3000 (marginal, benefits from faster SA) |
+| 2026-04-19 20:00 | 431cd07 | 3.3704 | 0.3745 | keep | plateau_threshold 5 for tau>=0.6 (+76 on k=1000 tau=0.5/0.75) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.

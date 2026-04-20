@@ -1281,7 +1281,9 @@ fn solve_tiled(
             // After PLATEAU_THRESHOLD non-improving rounds, break out of the
             // SA refinement loop early — the freed time goes to later cells
             // via the `sub_deadline` recomputation at the start of each cell.
-            const PLATEAU_THRESHOLD: u32 = 3;
+            // Hard cells (τ≥0.6) benefit from more rounds since they have more
+            // room to improve and SA often takes longer to escape local optima.
+            let plateau_threshold: u32 = if tau >= 0.6 { 5 } else { 3 };
             let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
@@ -1630,7 +1632,7 @@ fn solve_tiled(
                     // search has saturated this cell.  Break and return the
                     // remaining time to the global deadline pool — later
                     // cells will pick up the slack via `sub_deadline` recompute.
-                    if consecutive_no_improvement >= PLATEAU_THRESHOLD {
+                    if consecutive_no_improvement >= plateau_threshold {
                         info!(
                             "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={})",
                             consecutive_no_improvement, sa_round,
