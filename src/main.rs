@@ -1301,7 +1301,7 @@ fn solve_tiled(
                     // gets more SA time (more antennas to optimize). k=50 cells
                     // saturate quickly, so starving them is cheap.
                     let min_k = k_values.iter().copied().min().unwrap_or(50) as f64;
-                    let k_factor = (k as f64 / min_k).powf(0.75);
+                    let k_factor = (k as f64 / min_k).powf(1.0);
                     tau_w * k_factor
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
