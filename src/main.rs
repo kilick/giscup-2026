@@ -1419,9 +1419,13 @@ fn solve_tiled(
                         Some((ti, sa_input, sa_dl))
                     };
 
-                    // Adaptive temperature
+                    // Adaptive temperature. Normally decays each round, but
+                    // non-improving rounds (plateau) trigger a reheat to 1.5x
+                    // the prior temperature to escape local optima.
                     let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
-                    let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
+                    let decay = (0.8f64).powi(sa_round as i32);
+                    let reheat = if consecutive_no_improvement > 0 { 1.5 } else { 1.0 };
+                    let eff_temp = (base_temp * decay * reheat).max(1.0);
 
                     #[cfg(feature = "cuda")]
                     let sa_improvements: Vec<(usize, Vec<Point>, usize)> = if _use_gpu_sa {
