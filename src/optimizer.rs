@@ -1136,8 +1136,8 @@ pub fn simulated_annealing(
             }
         }
 
-        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
-        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+        // Large Neighborhood Search: every 3000 iters, destroy-and-repair a spatial region
+        if iter % 3000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
             let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
                 / sampled[center_bld].samples.len().max(1) as f64;
@@ -1887,8 +1887,8 @@ fn simulated_annealing_timed_inner(
             }
         }
 
-        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
-        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+        // Large Neighborhood Search: every 3000 iters, destroy-and-repair a spatial region
+        if iter % 3000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
             let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
                 / sampled[center_bld].samples.len().max(1) as f64;
@@ -2065,7 +2065,9 @@ fn simulated_annealing_timed_inner(
         let affected_buildings: Vec<usize>;
 
         if let Some(vt) = vis_table {
-            // SPARSE PATH: only evaluate buildings reachable from old or new position
+            // SPARSE PATH: only evaluate buildings reachable from old or new position.
+            // LAZY EXPAND: compute delta using sparse reachable() entries directly
+            // (no allocation). Only expand() when the move is accepted.
             let old_ci = antenna_cand_idx[ant_idx];
             let old_entries = vt.reachable(old_ci);
             let new_entries = vt.reachable(new_cand_idx);
@@ -2077,19 +2079,23 @@ fn simulated_annealing_timed_inner(
             affected_set.sort_unstable();
             affected_set.dedup();
 
-            // Build new_sees only for affected buildings (rest stays as-is in antenna_sees)
-            new_sees = vt.expand(new_cand_idx, n_buildings);
-
-            // Delta evaluation: only scan affected buildings
+            // Delta evaluation using sparse entries directly (no expand allocation).
+            // For each affected building, look up new candidate's visibility via
+            // binary search in new_entries (sorted by building_idx).
             let old_sees = &antenna_sees[ant_idx];
             for &b in &affected_set {
                 if sampled[b].perimeter < EPS { continue; }
                 let was_serviced = serviced[b];
+                // Find new candidate's visibility for building b via binary search
+                let new_bv = new_entries.binary_search_by_key(&b, |bv| bv.building_idx).ok();
                 let mut new_vis_len = 0.0f64;
                 for (s, &(_, w)) in sampled[b].samples.iter().enumerate() {
                     let count = vis_count[b][s];
                     let loses = old_sees[b][s] as u8;
-                    let gains = new_sees[b][s] as u8;
+                    let gains = match new_bv {
+                        Some(idx) => new_entries[idx].sees(s) as u8,
+                        None => 0u8,
+                    };
                     let new_count = count.saturating_sub(loses) + gains;
                     if new_count > 0 { new_vis_len += w; }
                 }
@@ -2101,6 +2107,8 @@ fn simulated_annealing_timed_inner(
                     frac_delta += new_cov - coverage[b];
                 }
             }
+            // Defer new_sees expansion until accept (avoid allocation for rejected moves)
+            new_sees = Vec::new(); // placeholder; expanded lazily on accept
             affected_buildings = affected_set;
         } else {
             // DENSE PATH (no vis_table): evaluate all buildings
@@ -2170,29 +2178,67 @@ fn simulated_annealing_timed_inner(
                 lahc_idx += 1;
             }
 
-            // State update: only scan affected buildings (sparse)
-            for &b in &affected_buildings {
-                if sampled[b].perimeter < EPS { continue; }
-                let mut changed = false;
-                for s in 0..sampled[b].samples.len() {
-                    let o = antenna_sees[ant_idx][b][s];
-                    let n = new_sees[b][s];
-                    if o != n {
-                        if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
-                        changed = true;
+            // State update: sparse vis_count update + in-place antenna_sees mutation.
+            // Avoids allocating a new Vec<Vec<bool>> — instead updates affected
+            // buildings in-place from the vis_table's sparse reachable entries.
+            if vis_table.is_some() {
+                let vt = vis_table.unwrap();
+                let new_entries = vt.reachable(new_cand_idx);
+
+                // Update vis_count and antenna_sees for affected buildings
+                for &b in &affected_buildings {
+                    if sampled[b].perimeter < EPS { continue; }
+                    let new_bv = new_entries.binary_search_by_key(&b, |bv| bv.building_idx).ok();
+                    let mut changed = false;
+                    for s in 0..sampled[b].samples.len() {
+                        let o = antenna_sees[ant_idx][b][s];
+                        let n = match new_bv {
+                            Some(idx) => new_entries[idx].sees(s),
+                            None => false,
+                        };
+                        if o != n {
+                            if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                            antenna_sees[ant_idx][b][s] = n;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
+                        let was = serviced[b];
+                        let now = new_cov >= tau;
+                        coverage[b] = new_cov;
+                        serviced[b] = now;
+                        if now && !was { score += 1; }
+                        if !now && was { score -= 1; }
                     }
                 }
-                if changed {
-                    let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
-                    let was = serviced[b];
-                    let now = new_cov >= tau;
-                    coverage[b] = new_cov;
-                    serviced[b] = now;
-                    if now && !was { score += 1; }
-                    if !now && was { score -= 1; }
+                // No need to clear old_sees separately — the affected_buildings loop
+                // above already set all samples to false for buildings not in new_entries.
+            } else {
+                // Dense path: use the pre-computed new_sees
+                for &b in &affected_buildings {
+                    if sampled[b].perimeter < EPS { continue; }
+                    let mut changed = false;
+                    for s in 0..sampled[b].samples.len() {
+                        let o = antenna_sees[ant_idx][b][s];
+                        let n = new_sees[b][s];
+                        if o != n {
+                            if o { vis_count[b][s] -= 1; } else { vis_count[b][s] += 1; }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let new_cov = sampled[b].coverage_from_counts(&vis_count[b]);
+                        let was = serviced[b];
+                        let now = new_cov >= tau;
+                        coverage[b] = new_cov;
+                        serviced[b] = now;
+                        if now && !was { score += 1; }
+                        if !now && was { score -= 1; }
+                    }
                 }
+                antenna_sees[ant_idx] = new_sees;
             }
-            antenna_sees[ant_idx] = new_sees;
             current_antennas[ant_idx] = new_pos;
             antenna_cand_idx[ant_idx] = new_cand_idx;
             antenna_building[ant_idx] = candidates[new_cand_idx].building_id;

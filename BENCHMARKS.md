@@ -16,6 +16,22 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-19 ~12:00 | 8418af4 | 3.3354 | 0.3706 | keep | skip per-round rescue n>=5000 (needs 1800s validation) |
 | 2026-04-19 ~13:00 | 2412c4f | 3.3426 | 0.3714 | keep | easy-cell menu factor 0.75 |
 | 2026-04-19 ~14:00 | e67b407 | 3.3450 | 0.3717 | keep | plateau threshold 2->3 |
+| 2026-04-19 ~15:30 | 2fdd841 | 3.3641 | 0.3738 | keep | lazy expand: skip alloc for rejected SA moves (+0.95%) |
+| 2026-04-19 ~17:00 | 140d5d0 | 3.3660 | 0.3740 | keep | in-place antenna_sees update (no expand on accept) |
+| 2026-04-19 ~18:30 | b10ce87 | 3.3700 | 0.3744 | keep | LNS freq 5000->3000 (marginal, benefits from faster SA) |
+| 2026-04-19 20:00 | 431cd07 | 3.3704 | 0.3745 | keep | plateau_threshold 5 for tau>=0.6 (+76 on k=1000 tau=0.5/0.75) |
+| 2026-04-19 20:15 | 70b6225 | 3.3772 | 0.3752 | keep | k_factor (k/min_k)^0.75 (+66 on k=1000 across all tau) |
+| 2026-04-19 22:15 | 7c99bca | 3.3795 | 0.3755 | keep | plateau=2 for tau<=0.3 (+41 on tau=0.5 k=500 from freed time) |
+| 2026-04-19 22:45 | 72d4b00 | 3.3943 | 0.3771 | keep | reheat SA 1.5x on non-improving round (+143 across k=500/1000 hard cells; big +0.015 win) |
+| 2026-04-19 23:00 | 6f562eb | 3.3973 | 0.3775 | keep | reheat SA 2.0x on non-improving round (+71 tau=0.25 k=500, +25 tau=0.5 k=1000) |
+| 2026-04-20 00:30 | 60f8aae | 3.3991 | 0.3777 | keep | round_budget 0.9 on plateau rounds (+46 tau=0.75 cells) |
+| 2026-04-20 01:25 | 68d852c | 3.4007 | 0.3779 | keep | faster decay 0.8->0.75 (+21 tau=0.25 k=500, +26 tau=0.5 k=500) |
+| 2026-04-20 01:40 | 3572102 | 3.4103 | 0.3789 | keep | even faster decay 0.75->0.7 (+85 tau=0.75 k=1000, big +0.010 win) |
+| 2026-04-20 02:20 | fd34e2c | 3.4166 | 0.3796 | keep | base_temp 10/5->8/4 (+51 tau=0.25 k=500, +22 tau=0.5 k=1000) |
+| 2026-04-20 02:45 | 477955c | 3.4190 | 0.3799 | keep | tiled SA levy 0.1->0.15 (+25 tau=0.5 k=500) |
+| 2026-04-20 03:00 | bc2ae1f | 3.4196 | 0.3800 | keep | tiled SA levy 0.15->0.2 (+30 tau=0.25 k=1000; marginal +0.0006) |
+| 2026-04-20 03:15 | 11df8c9 | 3.4240 | 0.3804 | keep | tiled SA levy 0.2->0.25 (+35 tau=0.25 k=500, +27 k=1000) |
+| 2026-04-20 04:35 | 8d0206f | 3.4313 | 0.3813 | keep | tile_target 500->700 (+42 tau=0.75 k=1000, +27 tau=0.5 k=500) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.

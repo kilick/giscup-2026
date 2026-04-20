@@ -386,7 +386,7 @@ fn auto_tune(
     } else if density > 0.001 {
         300
     } else {
-        500
+        700
     };
 
     // ── Spacing ──────────────────────────────────────────────────────────
@@ -614,7 +614,7 @@ fn solve_tiled(
     } else if n >= 20_000 {
         (greedy_spu * 0.33).max(0.5)
     } else {
-        (greedy_spu * 0.5).max(1.0)
+        (greedy_spu * 0.5).max(0.75)
     };
     let max_cands_per_tile = if n >= 500_000 {
         200  // ultra-aggressive for 500K+ — 200 candidates × 300 buildings
@@ -938,6 +938,151 @@ fn solve_tiled(
             }
         }
 
+        // ── Shared greedy menus per tau ─────────────────────────────────
+        // Compute greedy menus ONCE per tau using the max k value's depth.
+        // Since greedy is incremental, the first N antennas of a depth-M
+        // menu are the same as a depth-N menu (N < M). This saves 2/3 of
+        // the greedy time (3 k values share one computation).
+        let max_k = *k_values.iter().max().unwrap();
+        let mut max_k_per_tile = (3 * max_k / n_tiles + 3).max(3).min(80).min(max_k);
+        // For easy thresholds (τ≤0.3), each antenna covers many buildings
+        // so fewer greedy rounds suffice. Scale down by 75%.
+        if tau <= 0.3 + 1e-9 {
+            max_k_per_tile = (max_k_per_tile as f64 * 0.75).ceil() as usize;
+            max_k_per_tile = max_k_per_tile.max(3);
+        }
+
+        info!(
+            "  Shared greedy τ={tau}: {} tiles, max_k_per_tile={} (menu budget for all k values)",
+            n_tiles, max_k_per_tile,
+        );
+
+        // Phase 1: Parallel greedy — collect per-tile menus (ONCE per tau).
+        // Each menu: Vec<(antenna_position, marginal_gain)> in placement order.
+        #[allow(dead_code)]
+        struct TileMenu {
+            antennas: Vec<Point>,
+            /// marginal_gains[i] = buildings newly serviced by antenna i
+            marginal_gains: Vec<usize>,
+            /// solution with all k_per_tile antennas (for SA refinement later)
+            full_solution: Option<optimizer::Solution>,
+        }
+
+        let tile_menus: Vec<TileMenu> = tile_data.par_iter().enumerate()
+            .map(|(_ti, td)| {
+                if td.candidates.is_empty() {
+                    return TileMenu {
+                        antennas: Vec::new(),
+                        marginal_gains: Vec::new(),
+                        full_solution: None,
+                    };
+                }
+
+                // Check deadline
+                if let Some(dl) = global_deadline {
+                    if Instant::now() >= dl {
+                        return TileMenu {
+                            antennas: Vec::new(),
+                            marginal_gains: Vec::new(),
+                            full_solution: None,
+                        };
+                    }
+                }
+
+                // Request snapshots at every step for marginal gain tracking
+                let snapshot_ks: Vec<usize> = (1..=max_k_per_tile).collect();
+                let tile_solutions = greedy_placement_with_snapshots_spu(
+                    max_k_per_tile,
+                    tau,
+                    &td.local_buildings,
+                    &td.candidates,
+                    &td.local_rtree,
+                    &snapshot_ks,
+                    td.effective_spu,
+                    td.vis_table.as_deref(),
+                    global_deadline,
+                );
+
+                if tile_solutions.is_empty() {
+                    return TileMenu {
+                        antennas: Vec::new(),
+                        marginal_gains: Vec::new(),
+                        full_solution: None,
+                    };
+                }
+
+                let full_solution = tile_solutions.last().unwrap().clone();
+                let antennas = full_solution.antennas.clone();
+
+                let mut marginal_gains: Vec<usize> = Vec::with_capacity(antennas.len());
+                let mut prev_score = 0usize;
+                for i in 0..antennas.len() {
+                    let score = if i < tile_solutions.len() {
+                        tile_solutions[i].service_score
+                    } else {
+                        full_solution.service_score
+                    };
+                    let gain = score.saturating_sub(prev_score);
+                    marginal_gains.push(gain);
+                    prev_score = score;
+                }
+
+                TileMenu {
+                    antennas,
+                    marginal_gains,
+                    full_solution: Some(full_solution),
+                }
+            }).collect();
+
+        // Phase 1b: Cross-tile bonus estimation (computed once per tau).
+        let cross_tile_bonus: Vec<Vec<usize>> = if n_tiles > 1 {
+            let vr2 = cached_vis_range * cached_vis_range;
+
+            tile_menus.iter().enumerate().map(|(ti, menu)| {
+                if menu.antennas.is_empty() || cached_neighbor_blds[ti].is_empty() {
+                    return vec![0; menu.antennas.len() + 1];
+                }
+                let neighbor_blds = &cached_neighbor_blds[ti];
+
+                let mut bonus = Vec::with_capacity(menu.antennas.len() + 1);
+                bonus.push(0);
+                for n_ant in 1..=menu.antennas.len() {
+                    let count = neighbor_blds.iter().filter(|&&(cx, cy)| {
+                        menu.antennas[..n_ant].iter().any(|ant| {
+                            let dx = ant.x - cx;
+                            let dy = ant.y - cy;
+                            dx * dx + dy * dy < vr2
+                        })
+                    }).count();
+                    bonus.push(count / 10);
+                }
+                bonus
+            }).collect()
+        } else {
+            tile_menus.iter().map(|m| vec![0; m.antennas.len() + 1]).collect()
+        };
+
+        let total_cross_bonus: usize = cross_tile_bonus.iter()
+            .map(|b| b.last().copied().unwrap_or(0))
+            .sum();
+        if total_cross_bonus > 0 {
+            info!("  Cross-tile bonus estimate: ~{} extra buildings from boundary antennas", total_cross_bonus);
+        }
+
+        // Build cumulative score arrays per tile (own + cross-tile bonus).
+        // Shared across all k values for this tau.
+        let tile_cum_scores: Vec<Vec<usize>> = tile_menus.iter().enumerate().map(|(ti, menu)| {
+            let mut cum = Vec::with_capacity(menu.antennas.len() + 1);
+            cum.push(0);
+            let mut total = 0usize;
+            for (i, &g) in menu.marginal_gains.iter().enumerate() {
+                total += g;
+                let bonus = cross_tile_bonus[ti].get(i + 1).copied().unwrap_or(0);
+                cum.push(total + bonus);
+            }
+            cum
+        }).collect();
+
         for (_ki, &k) in k_values.iter().enumerate() {
             if let Some(dl) = global_deadline {
                 if Instant::now() >= dl {
@@ -949,174 +1094,14 @@ fn solve_tiled(
             timer.start(format!("Tiled solve τ={tau} k={k}"));
             let solve_start = Instant::now();
 
-            // ── Priority-queue allocation across tiles ─────────────────────
-            // Each tile runs greedy with a generous budget to build a "menu"
-            // of antennas ranked by marginal gain. Then a global priority
-            // queue picks the k antennas with highest marginal gain across
-            // all tiles. This concentrates antennas in high-ROI tiles rather
-            // than spreading them thinly (which fails when k << n_tiles).
-            // Adaptive menu depth: scale with k/n_tiles ratio.
-            // Use 2*(k/n_tiles)+2, clamped to [3, 50].
-            let mut k_per_tile = (2 * k / n_tiles + 2).max(3).min(50).min(k);
-            // For easy thresholds (τ≤0.3), each antenna covers many buildings
-            // so fewer greedy rounds suffice. Scale down by 60%.
-            if tau <= 0.3 + 1e-9 {
-                k_per_tile = (k_per_tile as f64 * 0.6).ceil() as usize;
-                k_per_tile = k_per_tile.max(3);
-            }
-
             info!(
-                "  Tiled solve τ={tau} k={k}: {} tiles, k_per_tile={} (menu budget)",
-                n_tiles, k_per_tile,
+                "  Tiled solve τ={tau} k={k}: {} tiles (using shared greedy menus)",
+                n_tiles,
             );
 
-            // Phase 1: Parallel greedy — collect per-tile menus.
-            // Each menu: Vec<(antenna_position, marginal_gain)> in placement order.
-            // We request snapshots at every step to get incremental scores.
-            #[allow(dead_code)]
-            struct TileMenu {
-                antennas: Vec<Point>,
-                /// marginal_gains[i] = buildings newly serviced by antenna i
-                marginal_gains: Vec<usize>,
-                /// solution with all k_per_tile antennas (for SA refinement later)
-                full_solution: Option<optimizer::Solution>,
-            }
-
-            let tile_menus: Vec<TileMenu> = tile_data.par_iter().enumerate()
-                .map(|(_ti, td)| {
-                    if td.candidates.is_empty() {
-                        return TileMenu {
-                            antennas: Vec::new(),
-                            marginal_gains: Vec::new(),
-                            full_solution: None,
-                        };
-                    }
-
-                    // Check deadline
-                    if let Some(dl) = global_deadline {
-                        if Instant::now() >= dl {
-                            return TileMenu {
-                                antennas: Vec::new(),
-                                marginal_gains: Vec::new(),
-                                full_solution: None,
-                            };
-                        }
-                    }
-
-                    // Request snapshots at every step for marginal gain tracking
-                    let snapshot_ks: Vec<usize> = (1..=k_per_tile).collect();
-                    let tile_solutions = greedy_placement_with_snapshots_spu(
-                        k_per_tile,
-                        tau,
-                        &td.local_buildings,
-                        &td.candidates,
-                        &td.local_rtree,
-                        &snapshot_ks,
-                        td.effective_spu,
-                        td.vis_table.as_deref(),
-                        global_deadline,
-                    );
-
-                    if tile_solutions.is_empty() {
-                        return TileMenu {
-                            antennas: Vec::new(),
-                            marginal_gains: Vec::new(),
-                            full_solution: None,
-                        };
-                    }
-
-                    // Extract per-antenna marginal gains from snapshots.
-                    // tile_solutions has snapshots at k=1,2,...,k_per_tile, plus a
-                    // final solution. The snapshots are in order; the last entry is
-                    // the full solution (may duplicate the last snapshot).
-                    let full_solution = tile_solutions.last().unwrap().clone();
-                    let antennas = full_solution.antennas.clone();
-
-                    // Build marginal gains from snapshot service_scores
-                    let mut marginal_gains: Vec<usize> = Vec::with_capacity(antennas.len());
-                    let mut prev_score = 0usize;
-                    // Snapshots: tile_solutions[0] = k=1, [1] = k=2, etc.
-                    // The last entry is the "final" solution which may be a dup of
-                    // the last snapshot, so iterate only over antenna count.
-                    for i in 0..antennas.len() {
-                        // Find the snapshot for step i+1.
-                        // Snapshots are at indices 0..snapshot_count, final is last.
-                        let score = if i < tile_solutions.len() {
-                            tile_solutions[i].service_score
-                        } else {
-                            full_solution.service_score
-                        };
-                        let gain = score.saturating_sub(prev_score);
-                        marginal_gains.push(gain);
-                        prev_score = score;
-                    }
-
-                    TileMenu {
-                        antennas,
-                        marginal_gains,
-                        full_solution: Some(full_solution),
-                    }
-                }).collect();
-
-            // Phase 1b: Cross-tile bonus estimation.
-            // Uses cached adjacency and neighbor building lists (computed once
-            // before the tau/k loops). Only the per-menu antenna distance check
-            // runs per sub-problem.
-            let cross_tile_bonus: Vec<Vec<usize>> = if n_tiles > 1 {
-                let vr2 = cached_vis_range * cached_vis_range;
-
-                tile_menus.iter().enumerate().map(|(ti, menu)| {
-                    if menu.antennas.is_empty() || cached_neighbor_blds[ti].is_empty() {
-                        return vec![0; menu.antennas.len() + 1];
-                    }
-                    let neighbor_blds = &cached_neighbor_blds[ti];
-
-                    // Estimate cumulative bonus: count neighbor buildings within
-                    // visibility range of any antenna in the first n positions
-                    let mut bonus = Vec::with_capacity(menu.antennas.len() + 1);
-                    bonus.push(0);
-                    for n_ant in 1..=menu.antennas.len() {
-                        let count = neighbor_blds.iter().filter(|&&(cx, cy)| {
-                            menu.antennas[..n_ant].iter().any(|ant| {
-                                let dx = ant.x - cx;
-                                let dy = ant.y - cy;
-                                dx * dx + dy * dy < vr2
-                            })
-                        }).count();
-                        // Heavy discount (~10%) since distance doesn't guarantee coverage
-                        bonus.push(count / 10);
-                    }
-                    bonus
-                }).collect()
-            } else {
-                tile_menus.iter().map(|m| vec![0; m.antennas.len() + 1]).collect()
-            };
-
-            let total_cross_bonus: usize = cross_tile_bonus.iter()
-                .map(|b| b.last().copied().unwrap_or(0))
-                .sum();
-            if total_cross_bonus > 0 {
-                info!("  Cross-tile bonus estimate: ~{} extra buildings from boundary antennas", total_cross_bonus);
-            }
-
             // Phase 2: DP-based optimal allocation across tiles.
-            //
-            // dp[j] = max buildings serviced using exactly j antennas
-            // For each tile, try allocating 0..menu_len antennas to it
-            // Scores include cross-tile bonus estimates.
-
-            // Build cumulative score arrays per tile (own + cross-tile bonus)
-            let tile_cum_scores: Vec<Vec<usize>> = tile_menus.iter().enumerate().map(|(ti, menu)| {
-                let mut cum = Vec::with_capacity(menu.antennas.len() + 1);
-                cum.push(0);
-                let mut total = 0usize;
-                for (i, &g) in menu.marginal_gains.iter().enumerate() {
-                    total += g;
-                    let bonus = cross_tile_bonus[ti].get(i + 1).copied().unwrap_or(0);
-                    cum.push(total + bonus);
-                }
-                cum
-            }).collect();
+            // Greedy menus, cross-tile bonuses, and cumulative scores
+            // are shared across all k values for this tau (computed above).
 
             // DP allocation
             // dp[j] = max total buildings serviced with j antennas across tiles
@@ -1253,7 +1238,12 @@ fn solve_tiled(
             // in main() does a proper rescue on the submission.
             let greedy_initial: usize;
             let mut round_progression: Vec<(usize, f64)> = Vec::new();
-            let skip_per_round_rescue = n >= 500_000;
+            // Skip the expensive global rescue during SA rounds for datasets
+            // with 5K+ buildings. Each rescue call on 12K buildings costs ~90s,
+            // which is catastrophic for a 300s budget. Instead, track progress
+            // via per-tile score sums — the final pass in main() does a proper
+            // rescue on the submission.
+            let skip_per_round_rescue = n >= 5_000;
             if skip_per_round_rescue {
                 let tile_score_sum: usize = tile_scores.iter().sum();
                 greedy_initial = tile_score_sum;
@@ -1291,26 +1281,41 @@ fn solve_tiled(
             // After PLATEAU_THRESHOLD non-improving rounds, break out of the
             // SA refinement loop early — the freed time goes to later cells
             // via the `sub_deadline` recomputation at the start of each cell.
-            const PLATEAU_THRESHOLD: u32 = 2;
+            // Hard cells (τ≥0.6) benefit from more rounds since they have more
+            // room to improve and SA often takes longer to escape local optima.
+            // Easy cells (τ≤0.3) saturate quickly; fast exit frees time for later cells.
+            let plateau_threshold: u32 = if tau >= 0.6 { 5 }
+                else if tau <= 0.3 { 2 }
+                else { 3 };
             let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
                 // contribution scales dramatically with τ (~0.4% gain at
                 // τ=0.25, ~12% at τ=0.5, ~92% at τ=0.75), so the harder
                 // cells deserve a larger share of the remaining budget.
-                fn cell_weight(tau: f64) -> f64 {
-                    if tau <= 0.3 { 0.5 }
-                    else if tau <= 0.6 { 1.0 }
-                    else { 1.5 }
+                fn cell_weight(tau: f64, k: usize, k_values: &[usize]) -> f64 {
+                    let tau_w = if tau <= 0.3 { 0.5 }
+                        else if tau <= 0.6 { 1.5 }
+                        else { 1.0 };
+                    // k-proportional scaling: (k / min_k)^0.75 so higher k
+                    // gets more SA time (more antennas to optimize). k=50 cells
+                    // saturate quickly, so starving them is cheap.
+                    let min_k = k_values.iter().copied().min().unwrap_or(50) as f64;
+                    let k_factor = (k as f64 / min_k).powf(0.75);
+                    tau_w * k_factor
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
                 let current_idx = _tau_idx * k_values.len() + _ki;
                 let remaining_count = total_subproblems.saturating_sub(current_idx);
-                let my_weight = cell_weight(tau);
+                let my_weight = cell_weight(tau, k, k_values);
                 // Sum of weights of all cells from this one to the end
-                // (including this one). Used to compute the τ-weighted share.
+                // (including this one). Used to compute the τ/k-weighted share.
                 let remaining_weight: f64 = (current_idx..total_subproblems)
-                    .map(|idx| cell_weight(tau_values[idx / k_values.len()]))
+                    .map(|idx| {
+                        let ti = idx / k_values.len();
+                        let ki = idx % k_values.len();
+                        cell_weight(tau_values[ti], k_values[ki], k_values)
+                    })
                     .sum();
 
                 // This sub-problem's deadline: take a τ-weighted share of the
@@ -1353,8 +1358,10 @@ fn solve_tiled(
                     }
 
                     // Allocate remaining time across imperfect tiles.
-                    // Use 80% of remaining time this round, keep 20% for future rounds.
-                    let round_budget = remaining * 0.8;
+                    // Use 80% normally, 90% on plateau rounds (reheated SA
+                    // needs more iterations to find improvements).
+                    let round_budget_frac = if consecutive_no_improvement > 0 { 0.9 } else { 0.8 };
+                    let round_budget = remaining * round_budget_frac;
                     let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
                         .max(1.0).min(30.0);
 
@@ -1414,9 +1421,13 @@ fn solve_tiled(
                         Some((ti, sa_input, sa_dl))
                     };
 
-                    // Adaptive temperature
-                    let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
-                    let eff_temp = base_temp * (0.8f64).powi(sa_round as i32).max(1.0);
+                    // Adaptive temperature. Normally decays each round, but
+                    // non-improving rounds (plateau) trigger a reheat to 1.5x
+                    // the prior temperature to escape local optima.
+                    let base_temp = if tau >= 0.6 { 8.0 } else { 4.0 };
+                    let decay = (0.7f64).powi(sa_round as i32);
+                    let reheat = if consecutive_no_improvement > 0 { 2.0 } else { 1.0 };
+                    let eff_temp = (base_temp * decay * reheat).max(1.0);
 
                     #[cfg(feature = "cuda")]
                     let sa_improvements: Vec<(usize, Vec<Point>, usize)> = if _use_gpu_sa {
@@ -1470,14 +1481,14 @@ fn solve_tiled(
                                         sa_input.clone(), tau,
                                         &td.local_buildings, &td.candidates, &td.local_rtree,
                                         sa_dl, eff_temp, td.vis_table.as_deref(),
-                                        td.effective_spu, 0.1, tile_seed,
+                                        td.effective_spu, 0.25, tile_seed,
                                     )
                                 } else {
                                     simulated_annealing_timed(
                                         sa_input.clone(), tau,
                                         &td.local_buildings, &td.candidates, &td.local_rtree,
                                         sa_dl, eff_temp, td.vis_table.as_deref(),
-                                        td.effective_spu, None, 0.1, 0,
+                                        td.effective_spu, None, 0.25, 0,
                                     )
                                 };
 
@@ -1504,14 +1515,14 @@ fn solve_tiled(
                                     sa_input.clone(), tau,
                                     &td.local_buildings, &td.candidates, &td.local_rtree,
                                     sa_dl, eff_temp, td.vis_table.as_deref(),
-                                    td.effective_spu, 0.1, tile_seed,
+                                    td.effective_spu, 0.25, tile_seed,
                                 )
                             } else {
                                 simulated_annealing_timed(
                                     sa_input.clone(), tau,
                                     &td.local_buildings, &td.candidates, &td.local_rtree,
                                     sa_dl, eff_temp, td.vis_table.as_deref(),
-                                    td.effective_spu, None, 0.1, 0,
+                                    td.effective_spu, None, 0.25, 0,
                                 )
                             };
 
@@ -1631,7 +1642,7 @@ fn solve_tiled(
                     // search has saturated this cell.  Break and return the
                     // remaining time to the global deadline pool — later
                     // cells will pick up the slack via `sub_deadline` recompute.
-                    if consecutive_no_improvement >= PLATEAU_THRESHOLD {
+                    if consecutive_no_improvement >= plateau_threshold {
                         info!(
                             "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={})",
                             consecutive_no_improvement, sa_round,

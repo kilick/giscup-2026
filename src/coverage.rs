@@ -375,4 +375,5 @@ impl<'a> CoverageState<'a> {
             .map(|(i, _)| i)
             .collect()
     }
+
 }
