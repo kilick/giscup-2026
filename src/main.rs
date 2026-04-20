@@ -1424,7 +1424,7 @@ fn solve_tiled(
                     // the prior temperature to escape local optima.
                     let base_temp = if tau >= 0.6 { 10.0 } else { 5.0 };
                     let decay = (0.8f64).powi(sa_round as i32);
-                    let reheat = if consecutive_no_improvement > 0 { 1.5 } else { 1.0 };
+                    let reheat = if consecutive_no_improvement > 0 { 2.0 } else { 1.0 };
                     let eff_temp = (base_temp * decay * reheat).max(1.0);
 
                     #[cfg(feature = "cuda")]

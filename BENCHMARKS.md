@@ -23,6 +23,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-19 20:15 | 70b6225 | 3.3772 | 0.3752 | keep | k_factor (k/min_k)^0.75 (+66 on k=1000 across all tau) |
 | 2026-04-19 22:15 | 7c99bca | 3.3795 | 0.3755 | keep | plateau=2 for tau<=0.3 (+41 on tau=0.5 k=500 from freed time) |
 | 2026-04-19 22:45 | 72d4b00 | 3.3943 | 0.3771 | keep | reheat SA 1.5x on non-improving round (+143 across k=500/1000 hard cells; big +0.015 win) |
+| 2026-04-19 23:00 | 6f562eb | 3.3973 | 0.3775 | keep | reheat SA 2.0x on non-improving round (+71 tau=0.25 k=500, +25 tau=0.5 k=1000) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.
