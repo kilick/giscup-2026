@@ -614,7 +614,7 @@ fn solve_tiled(
     } else if n >= 20_000 {
         (greedy_spu * 0.33).max(0.5)
     } else {
-        (greedy_spu * 0.5).max(1.0)
+        (greedy_spu * 0.5).max(0.75)
     };
     let max_cands_per_tile = if n >= 500_000 {
         200  // ultra-aggressive for 500K+ — 200 candidates × 300 buildings
