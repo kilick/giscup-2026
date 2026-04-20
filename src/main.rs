@@ -1294,10 +1294,11 @@ fn solve_tiled(
                     let tau_w = if tau <= 0.3 { 0.5 }
                         else if tau <= 0.6 { 1.5 }
                         else { 1.0 };
-                    // k-proportional scaling: sqrt(k / min_k) so higher k
-                    // gets more SA time (more antennas to optimize).
+                    // k-proportional scaling: (k / min_k)^0.75 so higher k
+                    // gets more SA time (more antennas to optimize). k=50 cells
+                    // saturate quickly, so starving them is cheap.
                     let min_k = k_values.iter().copied().min().unwrap_or(50) as f64;
-                    let k_factor = (k as f64 / min_k).sqrt();
+                    let k_factor = (k as f64 / min_k).powf(0.75);
                     tau_w * k_factor
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
