@@ -1283,7 +1283,10 @@ fn solve_tiled(
             // via the `sub_deadline` recomputation at the start of each cell.
             // Hard cells (τ≥0.6) benefit from more rounds since they have more
             // room to improve and SA often takes longer to escape local optima.
-            let plateau_threshold: u32 = if tau >= 0.6 { 5 } else { 3 };
+            // Easy cells (τ≤0.3) saturate quickly; fast exit frees time for later cells.
+            let plateau_threshold: u32 = if tau >= 0.6 { 5 }
+                else if tau <= 0.3 { 2 }
+                else { 3 };
             let mut consecutive_no_improvement = 0u32;
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
