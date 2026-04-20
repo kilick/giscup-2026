@@ -1136,8 +1136,8 @@ pub fn simulated_annealing(
             }
         }
 
-        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
-        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+        // Large Neighborhood Search: every 3000 iters, destroy-and-repair a spatial region
+        if iter % 3000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
             let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
                 / sampled[center_bld].samples.len().max(1) as f64;
@@ -1887,8 +1887,8 @@ fn simulated_annealing_timed_inner(
             }
         }
 
-        // Large Neighborhood Search: every 5000 iters, destroy-and-repair a spatial region
-        if iter % 5000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
+        // Large Neighborhood Search: every 3000 iters, destroy-and-repair a spatial region
+        if iter % 3000 == 0 && iter > 0 && !near_threshold.is_empty() && k >= 2 {
             let center_bld = near_threshold[rng.gen_range(0..near_threshold.len())];
             let cx = sampled[center_bld].samples.iter().map(|&(p, _)| p.x).sum::<f64>()
                 / sampled[center_bld].samples.len().max(1) as f64;
