@@ -1358,8 +1358,10 @@ fn solve_tiled(
                     }
 
                     // Allocate remaining time across imperfect tiles.
-                    // Use 80% of remaining time this round, keep 20% for future rounds.
-                    let round_budget = remaining * 0.8;
+                    // Use 80% normally, 90% on plateau rounds (reheated SA
+                    // needs more iterations to find improvements).
+                    let round_budget_frac = if consecutive_no_improvement > 0 { 0.9 } else { 0.8 };
+                    let round_budget = remaining * round_budget_frac;
                     let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
                         .max(1.0).min(30.0);
 
