@@ -1481,14 +1481,14 @@ fn solve_tiled(
                                         sa_input.clone(), tau,
                                         &td.local_buildings, &td.candidates, &td.local_rtree,
                                         sa_dl, eff_temp, td.vis_table.as_deref(),
-                                        td.effective_spu, 0.1, tile_seed,
+                                        td.effective_spu, 0.15, tile_seed,
                                     )
                                 } else {
                                     simulated_annealing_timed(
                                         sa_input.clone(), tau,
                                         &td.local_buildings, &td.candidates, &td.local_rtree,
                                         sa_dl, eff_temp, td.vis_table.as_deref(),
-                                        td.effective_spu, None, 0.1, 0,
+                                        td.effective_spu, None, 0.15, 0,
                                     )
                                 };
 
@@ -1515,14 +1515,14 @@ fn solve_tiled(
                                     sa_input.clone(), tau,
                                     &td.local_buildings, &td.candidates, &td.local_rtree,
                                     sa_dl, eff_temp, td.vis_table.as_deref(),
-                                    td.effective_spu, 0.1, tile_seed,
+                                    td.effective_spu, 0.15, tile_seed,
                                 )
                             } else {
                                 simulated_annealing_timed(
                                     sa_input.clone(), tau,
                                     &td.local_buildings, &td.candidates, &td.local_rtree,
                                     sa_dl, eff_temp, td.vis_table.as_deref(),
-                                    td.effective_spu, None, 0.1, 0,
+                                    td.effective_spu, None, 0.15, 0,
                                 )
                             };
 
