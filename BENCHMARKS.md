@@ -31,6 +31,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-20 02:45 | 477955c | 3.4190 | 0.3799 | keep | tiled SA levy 0.1->0.15 (+25 tau=0.5 k=500) |
 | 2026-04-20 03:00 | bc2ae1f | 3.4196 | 0.3800 | keep | tiled SA levy 0.15->0.2 (+30 tau=0.25 k=1000; marginal +0.0006) |
 | 2026-04-20 03:15 | 11df8c9 | 3.4240 | 0.3804 | keep | tiled SA levy 0.2->0.25 (+35 tau=0.25 k=500, +27 k=1000) |
+| 2026-04-20 04:35 | 8d0206f | 3.4313 | 0.3813 | keep | tile_target 500->700 (+42 tau=0.75 k=1000, +27 tau=0.5 k=500) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.
