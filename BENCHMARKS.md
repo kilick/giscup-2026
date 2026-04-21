@@ -39,6 +39,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-20 20:45 | 1175368 | 3.4305 | 0.3812 | keep | per_tile_budget cap 45 -> 47 (+70 tau=0.75 k=1000) |
 | 2026-04-20 22:40 | 2f25dfe | 3.4420 | 0.3824 | keep | tile_spacing moderate 5.0 -> 6.0 (+148 bldgs, big win from freed precompute time) |
 | 2026-04-20 23:30 | 2aa496a | 3.4569 | 0.3841 | keep | tile_spacing moderate 6.0 -> 7.0 (+192 bldgs, coarser still wins) |
+| 2026-04-20 23:55 | 9642980 | 3.4637 | 0.3849 | keep | tile_spacing moderate 7.0 -> 8.0 (+90 tau=0.5 k=500) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.
