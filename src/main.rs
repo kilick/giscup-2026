@@ -610,7 +610,7 @@ fn solve_tiled(
     let precompute_spu = if n >= 500_000 {
         0.2  // ultra-aggressive for 500K+ — keeps precompute under ~15s
     } else if n >= 100_000 {
-        0.3  // 100K–500K: between aggressive and moderate
+        0.25  // 100K–500K: aggressive to fit precompute in budget
     } else if n >= 50_000 {
         (greedy_spu * 0.25).max(0.5)
     } else if n >= 20_000 {
@@ -622,7 +622,7 @@ fn solve_tiled(
         200  // ultra-aggressive for 500K+ — 200 candidates × 300 buildings
              // × ~4 samples (SPU=0.2) = 240K vis checks/tile, ~50ms/tile
     } else if n >= 100_000 {
-        500  // 100K–500K: halfway between 200 and 800
+        300  // 100K–500K: aggressive to fit precompute in budget
     } else if n >= 50_000 {
         800
     } else {
