@@ -3779,10 +3779,13 @@ fn main() {
         timer.start("Final sampled rescue (100K+ cheap path)");
         info!("Final sampled rescue (n={} >= 100K) of all {} sub-problem submissions", n, results.len());
         let cheap_range = (bbox_diag / 4.0).min(500.0);
+        // Lower SPU than the SA path (RESCUE_SPU=0.5) — 100K+ only needs a
+        // final serviced list, not score accuracy for SA decisions.
+        let cheap_spu: f64 = 0.25;
         results.par_iter_mut().for_each(|result| {
             let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
                 &result.antennas, result.tau, &buildings, &rtree,
-                RESCUE_SPU, 0.0, Some(cheap_range),  // borderline_radius=0 → no exact pass
+                cheap_spu, 0.0, Some(cheap_range),  // borderline_radius=0 → no exact pass
             );
             let serviced_orig: Vec<String> = serviced.iter()
                 .map(|&idx| original_ids[idx].clone())
