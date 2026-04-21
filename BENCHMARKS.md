@@ -36,6 +36,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-20 14:35 | 5d952d5 | 3.4245 | 0.3805 | keep | k_factor power 0.75 -> 1.0 (+60 tau=0.75 k=1000) |
 | 2026-04-20 15:10 | 26fb0d3 | 3.4276 | 0.3808 | keep | per_tile_budget cap 30s -> 45s (+49 tau=0.5 cells) |
 | 2026-04-20 17:30 | a5f7dc8 | 3.4287 | 0.3810 | keep | SA redundancy_interval 5000 -> 2500 (+38 tau=0.75 k=500) |
+| 2026-04-20 20:45 | 1175368 | 3.4305 | 0.3812 | keep | per_tile_budget cap 45 -> 47 (+70 tau=0.75 k=1000) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.
