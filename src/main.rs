@@ -1301,7 +1301,7 @@ fn solve_tiled(
                     // gets more SA time (more antennas to optimize). k=50 cells
                     // saturate quickly, so starving them is cheap.
                     let min_k = k_values.iter().copied().min().unwrap_or(50) as f64;
-                    let k_factor = (k as f64 / min_k).powf(0.75);
+                    let k_factor = (k as f64 / min_k).powf(1.0);
                     tau_w * k_factor
                 }
                 let total_subproblems = tau_values.len() * k_values.len();
@@ -1363,7 +1363,7 @@ fn solve_tiled(
                     let round_budget_frac = if consecutive_no_improvement > 0 { 0.9 } else { 0.8 };
                     let round_budget = remaining * round_budget_frac;
                     let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
-                        .max(1.0).min(30.0);
+                        .max(1.0).min(45.0);
 
                     info!(
                         "  SA refinement round {}: {} imperfect tiles, {:.1}s/tile, {:.0}s remaining",
@@ -1426,7 +1426,7 @@ fn solve_tiled(
                     // the prior temperature to escape local optima.
                     let base_temp = if tau >= 0.6 { 8.0 } else { 4.0 };
                     let decay = (0.7f64).powi(sa_round as i32);
-                    let reheat = if consecutive_no_improvement > 0 { 2.0 } else { 1.0 };
+                    let reheat = if consecutive_no_improvement > 0 { 2.5 } else { 1.0 };
                     let eff_temp = (base_temp * decay * reheat).max(1.0);
 
                     #[cfg(feature = "cuda")]
