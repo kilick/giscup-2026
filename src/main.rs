@@ -2101,6 +2101,7 @@ fn main() {
         // The precompute is already kept cheap by the SPU/candidate cap
         // reduction at n >= 500K.
         if n >= 500_000 { 1000 }
+        else if n >= 100_000 { 700 }
         else { 300 }
     });
 
