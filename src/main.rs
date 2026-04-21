@@ -3779,7 +3779,7 @@ fn main() {
         // of 9 in the target1_v4 baseline).  The R-tree antenna filter
         // (bbox_diag/4) is preserved inside `rescue_with_borderline_exact`.
         let max_verify_range = (bbox_diag / 4.0).min(2000.0);
-        for result in results.iter_mut() {
+        results.par_iter_mut().for_each(|result| {
             let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
                 &result.antennas, result.tau, &buildings, &rtree,
                 RESCUE_SPU, RESCUE_BORDERLINE_RADIUS, Some(max_verify_range),
@@ -3797,7 +3797,7 @@ fn main() {
                 );
             }
             result.serviced_building_ids = serviced_orig;
-        }
+        });
         timer.finish();
 
         // ── Cross-tile audit (--audit-cross-tile) ────────────────────────
