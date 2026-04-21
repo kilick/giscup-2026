@@ -609,6 +609,8 @@ fn solve_tiled(
     // SA/greedy only need relative ranking, not fine-grained accuracy.
     let precompute_spu = if n >= 500_000 {
         0.2  // ultra-aggressive for 500K+ — keeps precompute under ~15s
+    } else if n >= 100_000 {
+        0.25  // 100K–500K: aggressive to fit precompute in budget
     } else if n >= 50_000 {
         (greedy_spu * 0.25).max(0.5)
     } else if n >= 20_000 {
@@ -619,6 +621,8 @@ fn solve_tiled(
     let max_cands_per_tile = if n >= 500_000 {
         200  // ultra-aggressive for 500K+ — 200 candidates × 300 buildings
              // × ~4 samples (SPU=0.2) = 240K vis checks/tile, ~50ms/tile
+    } else if n >= 100_000 {
+        300  // 100K–500K: aggressive to fit precompute in budget
     } else if n >= 50_000 {
         800
     } else {
@@ -3766,7 +3770,26 @@ fn main() {
     // of 100K buildings is ~30s, which is acceptable per sub-problem). At
     // ≥100K we skip — this is the tiled-on-sparse-large case where score
     // is k/n-bounded anyway.
-    if n < 100_000 {
+    // For n >= 100K, use a cheap sampled-only rescue (no exact borderline check)
+    // so serviced_building_ids gets populated — otherwise the tiled path leaves it
+    // empty (best_round_serviced = Vec::new() when skip_per_round_rescue) and
+    // the submission reports zero serviced.
+    if n >= 100_000 {
+        timer.start("Final sampled rescue (100K+ cheap path)");
+        info!("Final sampled rescue (n={} >= 100K) of all {} sub-problem submissions", n, results.len());
+        let cheap_range = (bbox_diag / 4.0).min(500.0);
+        results.par_iter_mut().for_each(|result| {
+            let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
+                &result.antennas, result.tau, &buildings, &rtree,
+                RESCUE_SPU, 0.0, Some(cheap_range),  // borderline_radius=0 → no exact pass
+            );
+            let serviced_orig: Vec<String> = serviced.iter()
+                .map(|&idx| original_ids[idx].clone())
+                .collect();
+            result.serviced_building_ids = serviced_orig;
+        });
+        timer.finish();
+    } else if n < 100_000 {
         timer.start("Final verification (borderline rescue)");
         info!("Final verification (borderline rescue) of all {} sub-problem submissions", results.len());
         // Replaced the per-(sub-problem × building) full-exact loop with
