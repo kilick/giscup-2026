@@ -1363,7 +1363,7 @@ fn solve_tiled(
                     let round_budget_frac = if consecutive_no_improvement > 0 { 0.9 } else { 0.8 };
                     let round_budget = remaining * round_budget_frac;
                     let per_tile_budget = (round_budget / imperfect_tiles.len() as f64)
-                        .max(1.0).min(45.0);
+                        .max(1.0).min(47.0);
 
                     info!(
                         "  SA refinement round {}: {} imperfect tiles, {:.1}s/tile, {:.0}s remaining",
