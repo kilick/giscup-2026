@@ -1806,7 +1806,7 @@ fn simulated_annealing_timed_inner(
 
     let mut redundancy: Vec<f64> = vec![1.0; k];
     let mut redundancy_cumsum: Vec<f64> = Vec::with_capacity(k);
-    let redundancy_interval = 5000usize;
+    let redundancy_interval = 2500usize;
 
     // Auto-calibrate cooling rate after first 1000 iterations.
     let t_min = 0.001;
