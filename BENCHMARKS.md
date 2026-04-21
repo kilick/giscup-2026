@@ -47,6 +47,7 @@ Competition all-time high (1800s): **42,892** buildings (PR#54, 2026-04-10).
 | 2026-04-21 01:50 | 7d296bf | 3.5399 | 0.3933 | keep | tile_spacing 15 -> 20 (+127 tau=0.75 k=1000, total +3.56%) |
 | 2026-04-21 02:15 | 8554a4d | 3.5610 | 0.3957 | keep | tile_spacing 20 -> 25 (+87 tau=0.5 k=1000, +79 tau=0.75 k=500, total +4.18%) |
 | 2026-04-21 03:20 | dbdd008 | 3.5619 | 0.3958 | keep | greedy_spu 1.5/2.0 -> 2.0/2.5 (marginal +0.0009) |
+| 2026-04-21 03:45 | 2582559 | 3.5653 | 0.3961 | keep | rescue_max_range bbox_diag/4 -> bbox_diag/3 (+44 bldgs) |
 
 Note: "skip per-round rescue" gave +22% at 300s but previously regressed -8% at 1800s
 (apr18b validation). Must validate at 1800s before merging to master.
