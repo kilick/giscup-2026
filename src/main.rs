@@ -525,7 +525,7 @@ fn solve_tiled(
     // the same window the final exact-verify uses (lossless within the
     // observed 0.05–0.6% filter loss range).  RESCUE_SPU and
     // RESCUE_BORDERLINE_RADIUS live at module scope.
-    let rescue_max_range = bbox_diag / 4.0;
+    let rescue_max_range = bbox_diag / 3.0;
 
     let n = buildings.len();
     let _use_time_budget = global_deadline.is_some();
