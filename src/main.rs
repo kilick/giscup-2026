@@ -455,9 +455,9 @@ fn auto_tune(
     // ── Greedy SPU ───────────────────────────────────────────────────────
     // More samples = more accurate but slower. Scale down for large datasets.
     let greedy_spu = if n_buildings >= 5000 {
-        1.5
-    } else if n_buildings >= 2000 {
         2.0
+    } else if n_buildings >= 2000 {
+        2.5
     } else {
         3.0
     };
