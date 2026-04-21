@@ -525,7 +525,7 @@ fn solve_tiled(
     // the same window the final exact-verify uses (lossless within the
     // observed 0.05–0.6% filter loss range).  RESCUE_SPU and
     // RESCUE_BORDERLINE_RADIUS live at module scope.
-    let rescue_max_range = bbox_diag / 3.0;
+    let rescue_max_range = (bbox_diag / 3.0).min(2000.0);
 
     let n = buildings.len();
     let _use_time_budget = global_deadline.is_some();
@@ -3778,7 +3778,7 @@ fn main() {
         // claim accuracy compared to full exact (one Δ=15 sub-problem out
         // of 9 in the target1_v4 baseline).  The R-tree antenna filter
         // (bbox_diag/4) is preserved inside `rescue_with_borderline_exact`.
-        let max_verify_range = bbox_diag / 4.0;
+        let max_verify_range = (bbox_diag / 4.0).min(2000.0);
         for result in results.iter_mut() {
             let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
                 &result.antennas, result.tau, &buildings, &rtree,
