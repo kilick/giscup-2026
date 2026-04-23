@@ -1537,9 +1537,23 @@ fn solve_tiled(
                             }
                         }).collect();
 
+                    // Note: don't hard-break on empty sa_improvements. For large-n
+                    // datasets with few antennas per tile (e.g. k=50 across 289 tiles),
+                    // a single SA round may produce no improvements even though
+                    // subsequent rounds with reheat/perturbation could. Let
+                    // plateau_threshold + consecutive_no_improvement control stopping.
                     if sa_improvements.is_empty() {
-                        info!("  No SA improvements in round {}, stopping", sa_round + 1);
-                        break;
+                        info!("  No SA improvements in round {} (n_imperfect={})", sa_round + 1, imperfect_tiles.len());
+                        consecutive_no_improvement += 1;
+                        sa_round += 1;
+                        if consecutive_no_improvement >= plateau_threshold {
+                            info!(
+                                "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds",
+                                consecutive_no_improvement,
+                            );
+                            break;
+                        }
+                        continue;
                     }
 
                     // Apply SA improvements: update selected antennas for improved tiles
