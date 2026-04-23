@@ -29,9 +29,11 @@ if [ ! -f "$SUBMISSION_TXT" ]; then
     exit 1
 fi
 
-# Basic submission format check: must contain 9 "tau=X k=Y" headers
-n_headers=$(grep -c "^tau=" "$SUBMISSION_TXT" || echo 0)
-if [ "$n_headers" -ne 9 ]; then
+# Basic submission format check: must contain 9 "(tau, k)" short headers
+# (each sub-problem is 3 lines: "(tau, k)", comma-separated antennas,
+# comma-separated building IDs; the header line matches ^\([0-9.]+, [0-9]+\)$)
+n_headers=$(grep -Ec "^\([0-9.]+, [0-9]+\)$" "$SUBMISSION_TXT" 2>/dev/null | tr -d '\n' || echo 0)
+if [ "${n_headers:-0}" != "9" ]; then
     echo "WARNING: expected 9 sub-problems in submission, got $n_headers" >&2
 fi
 
@@ -60,11 +62,38 @@ fi
 # Copy the submission file to the top of the zip (not inside giscup-2026/)
 cp "$SUBMISSION_TXT" "$STAGING/submission.txt"
 
-# Create zip
+# Create zip. Prefer `zip` if available; fall back to PowerShell Compress-Archive
+# (always available on Windows with MSYS2).
 rm -f "$OUT_ZIP"
-( cd "$STAGING" && zip -r "$PROJECT_DIR/$OUT_ZIP" submission.txt giscup-2026 >/dev/null )
+OUT_ZIP_ABS="$PROJECT_DIR/$OUT_ZIP"
 
-size=$(du -h "$OUT_ZIP" | cut -f1)
+if command -v zip >/dev/null 2>&1; then
+    ( cd "$STAGING" && zip -r "$OUT_ZIP_ABS" submission.txt giscup-2026 >/dev/null )
+else
+    echo "zip not found, using PowerShell Compress-Archive..." >&2
+    # Convert to Windows path for PowerShell
+    STAGING_WIN=$(cygpath -w "$STAGING" 2>/dev/null || echo "$STAGING")
+    OUT_WIN=$(cygpath -w "$OUT_ZIP_ABS" 2>/dev/null || echo "$OUT_ZIP_ABS")
+    powershell.exe -NoProfile -Command \
+        "Compress-Archive -Path '$STAGING_WIN\\submission.txt','$STAGING_WIN\\giscup-2026' -DestinationPath '$OUT_WIN' -Force" \
+        >/dev/null 2>&1
+fi
+
+if [ ! -f "$OUT_ZIP_ABS" ]; then
+    echo "ERROR: zip not created at $OUT_ZIP_ABS" >&2
+    exit 1
+fi
+
+size=$(du -h "$OUT_ZIP_ABS" | cut -f1)
 echo "Created $OUT_ZIP ($size)" >&2
 echo "Contents:" >&2
-unzip -l "$OUT_ZIP" | tail -20 >&2
+if command -v unzip >/dev/null 2>&1; then
+    unzip -l "$OUT_ZIP_ABS" | tail -25 >&2
+else
+    OUT_WIN=$(cygpath -w "$OUT_ZIP_ABS" 2>/dev/null || echo "$OUT_ZIP_ABS")
+    powershell.exe -NoProfile -Command \
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+         \$zip = [System.IO.Compression.ZipFile]::OpenRead('$OUT_WIN'); \
+         \$zip.Entries | Select-Object FullName,Length,CompressedLength | Format-Table -AutoSize; \
+         \$zip.Dispose()" 2>&1 | head -40 >&2
+fi
