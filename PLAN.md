@@ -397,17 +397,26 @@ These approaches were implemented, benchmarked, and found to not improve over ou
 
 | Date | Event |
 |------|-------|
-| March 31, 2026 | Sample dataset expected (not yet released) |
+| (earlier) | Sample dataset released: `data/competition/sample.geojson` (12,860 buildings) |
 | August 15–16, 2026 | Competition — 24-hour window |
 
 ## Competition Day Checklist
 
-1. Download dataset → `data/`
-2. `cargo test` — all green
+The competition uses **τ ∈ {0.25, 0.5, 0.75}** × **k ∈ {50, 500, 1000}** per
+<https://sigspatial2026.sigspatial.org/giscup.html>. Submission is a zip
+containing `submission.txt` + source folder with build instructions.
+
+1. Download dataset → `data/competition/competition.geojson`
+2. `cargo test --release --lib` — all green (23 tests)
 3. `cargo build --release`
-4. Quick test run on small subset to verify I/O format
-5. `RUST_LOG=info cargo run --release -- --input data/competition.json --output submission.txt --tau 0.3,0.5,0.7 --k 50,100,200 --time-budget 3600 --auto`
-6. `cargo run --release --bin verify -- --input data/competition.json --submission submission.txt --tau 0.3,0.5,0.7 --k 50,100,200`
-7. Visually spot-check with `--visualize-dir`
-8. If GPU available: rebuild with `--features cuda`, rerun with `--gpu`
-9. Zip source + instructions + `submission.txt` → submit
+4. Quick smoke test to verify I/O format:
+   `bash scripts/benchmark.sh --input data/competition/competition.geojson --quick`
+5. Full sweep (30 min):
+   `bash scripts/benchmark.sh --input data/competition/competition.geojson --name comp_day --budget 1800`
+6. Verify the submission:
+   `./target/release/verify --input data/competition/competition.geojson --submission data/competition/results/comp_day.txt --tau 0.25,0.5,0.75 --k 50,500,1000`
+7. Sanity check: τ=0.25 k=1000 should be well above 90% (on the sample it hits 95.3% at 1800s).
+8. Package for submission:
+   `bash scripts/package_submission.sh data/competition/results/comp_day.txt giscup_2026_submission.zip`
+9. `unzip -l giscup_2026_submission.zip` — confirm layout (submission.txt + giscup-2026/{src,Cargo.toml,Cargo.lock,SUBMISSION.md})
+10. Upload the zip.
