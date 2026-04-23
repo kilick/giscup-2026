@@ -3819,7 +3819,18 @@ fn main() {
         // claim accuracy compared to full exact (one Δ=15 sub-problem out
         // of 9 in the target1_v4 baseline).  The R-tree antenna filter
         // (bbox_diag/4) is preserved inside `rescue_with_borderline_exact`.
-        let max_verify_range = (bbox_diag / 4.0).min(1000.0);
+        // For small-n, use bbox_diag/4 without the 1000m cap. The cap was
+        // added for sparse_200K (40km bbox → 10km rescue range would blow up),
+        // but small-n competition-scale datasets (≤50K) under-claim buildings
+        // served by antennas >1000m away. Validated on the sample: 5 cells
+        // showed 100 buildings under-claimed at 1000m cap → ~180 at 9 cells
+        // → ~0.014 score gap. For 12K-building sample, bbox_diag/4 ≈ 1625m
+        // which catches realistic LOS range.
+        let max_verify_range = if n < 50_000 {
+            bbox_diag / 4.0
+        } else {
+            (bbox_diag / 4.0).min(1000.0)
+        };
         results.par_iter_mut().for_each(|result| {
             let (_score, serviced) = crate::optimizer::rescue_with_borderline_exact(
                 &result.antennas, result.tau, &buildings, &rtree,
