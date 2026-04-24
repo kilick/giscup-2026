@@ -1310,6 +1310,23 @@ fn solve_tiled(
                 else if tau <= 0.3 { 2 }
                 else { 3 };
             let mut consecutive_no_improvement = 0u32;
+
+            // Submodular-greedy upper bound on OPT for this cell.
+            //   OPT ≤ greedy × e / (e - 1) ≈ greedy × 1.582
+            // (Nemhauser-Wolsey-Fisher bound for monotone submodular
+            // maximization with cardinality constraint.)
+            // Clamped to the natural max (all buildings serviced).
+            // Used below to detect "converged" cells and exit SA early.
+            let submodular_ub: usize = {
+                let theoretical = (greedy_initial as f64 * 1.582).ceil() as usize;
+                theoretical.min(n)
+            };
+            let converged_threshold_score: usize =
+                (submodular_ub as f64 * 0.97).ceil() as usize;
+            info!(
+                "  Upper bound τ={tau} k={k}: greedy={} → UB={} (97% cap={})",
+                greedy_initial, submodular_ub, converged_threshold_score,
+            );
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
                 // contribution scales dramatically with τ (~0.4% gain at
@@ -1440,7 +1457,13 @@ fn solve_tiled(
                     // floor meant τ=0.25 k=50 received 100s but couldn't
                     // schedule a single round before the per-tile budget
                     // exhausted itself.
-                    let my_budget = my_share.max(30.0).min(total_remaining * 0.5);
+                    // Warm-up floor: when dynamic_budget is on, ensure every
+                    // cell gets at least 90s so the observed SA velocity is
+                    // reliable (cells under ~60s don't produce meaningful
+                    // velocity — SA barely starts). 30s floor otherwise,
+                    // matching the static allocator.
+                    let floor_s = if dynamic_budget { 90.0 } else { 30.0 };
+                    let my_budget = my_share.max(floor_s).min(total_remaining * 0.5);
                     now + Duration::from_secs_f64(my_budget)
                 };
 
@@ -1767,6 +1790,18 @@ fn solve_tiled(
                         info!(
                             "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={})",
                             consecutive_no_improvement, sa_round,
+                        );
+                        break;
+                    }
+
+                    // Upper-bound early-termination: if we've reached 97%
+                    // of the submodular-greedy bound (OPT ≤ greedy × 1.582,
+                    // clamped to n), further SA can gain at most 3% more.
+                    // Exit and donate time to cells with more headroom.
+                    if best_round_score >= converged_threshold_score {
+                        info!(
+                            "  Upper-bound early-exit τ={tau} k={k}: best={} ≥ 0.97 × UB={} (saving time for other cells)",
+                            best_round_score, submodular_ub,
                         );
                         break;
                     }
