@@ -1595,30 +1595,13 @@ fn solve_tiled(
                     // For large N, skip the expensive global rescue and use
                     // the per-tile score sum as the tracking metric.
                     let antennas_pts: Vec<Point> = selected.iter().map(|&(p, _, _)| p).collect();
-                    // A "significant improvement" resets the plateau counter.
-                    // Threshold: Δ ≥ 2 AND Δ ≥ 0.05% of current best.
-                    // Without this, a cell like τ=0.75 k=1000 keeps gaining
-                    // +1 per round indefinitely (45 rounds observed at 1800s
-                    // budget), never hitting plateau_threshold(=5) because
-                    // consecutive_no_improvement stays at 0. The diminishing-
-                    // returns tail (rounds 14-45 on τ=0.75 k=1000 gained only
-                    // +20 total) wastes ~200s that could go to cells still
-                    // making real progress. See docs/tau075_k1000_analysis.md.
-                    fn significant_delta(new_score: usize, old_best: usize) -> bool {
-                        let delta = new_score.saturating_sub(old_best);
-                        let frac_threshold = (old_best as f64 * 0.0005).ceil() as usize;
-                        delta >= 2.max(frac_threshold)
-                    }
                     if skip_per_round_rescue {
                         let prev_best = best_round_score;
                         let round_score = total_score;
                         let improved = round_score > best_round_score;
-                        let significant = improved && significant_delta(round_score, prev_best);
                         if improved {
                             best_round_score = round_score;
                             best_round_antennas = antennas_pts.clone();
-                        }
-                        if significant {
                             consecutive_no_improvement = 0;
                         } else {
                             consecutive_no_improvement += 1;
@@ -1628,7 +1611,7 @@ fn solve_tiled(
                             "  SA round {} tile-score τ={tau} k={k}: score={}, best={}, Δ={:+}{} (plateau={})",
                             sa_round + 1, round_score, best_round_score,
                             round_score as i64 - prev_best as i64,
-                            if significant { " ★" } else { "" },
+                            if improved { " ★" } else { "" },
                             consecutive_no_improvement,
                         );
                     } else {
@@ -1638,13 +1621,10 @@ fn solve_tiled(
                         );
                         let prev_best = best_round_score;
                         let improved = rescued_score > best_round_score;
-                        let significant = improved && significant_delta(rescued_score, prev_best);
                         if improved {
                             best_round_score = rescued_score;
                             best_round_antennas = antennas_pts.clone();
                             best_round_serviced = rescued_serviced.clone();
-                        }
-                        if significant {
                             consecutive_no_improvement = 0;
                         } else {
                             consecutive_no_improvement += 1;
@@ -1654,7 +1634,7 @@ fn solve_tiled(
                             "  SA round {} rescue τ={tau} k={k}: rescued={}, best_round={}, Δ={:+}{} (plateau={})",
                             sa_round + 1, rescued_score, best_round_score,
                             rescued_score as i64 - prev_best as i64,
-                            if significant { " ★" } else { "" },
+                            if improved { " ★" } else { "" },
                             consecutive_no_improvement,
                         );
                     }
