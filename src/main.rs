@@ -254,6 +254,16 @@ struct Args {
     /// experiments or future datasets where boundary effects might matter.
     #[arg(long, default_value = "false")]
     enable_phase4: bool,
+
+    /// Enable dynamic per-cell budget allocation based on observed SA
+    /// velocity. When enabled, each cell's sub-deadline is computed from
+    /// measured gain-per-second of already-completed cells rather than
+    /// only the static tau_w × k_factor weights. Robust to unknown
+    /// dataset-shape mismatch where static weights mis-predict difficulty.
+    /// Safe to enable — falls back to static weights when insufficient
+    /// data is available (first 1-2 cells).
+    #[arg(long, default_value = "false")]
+    dynamic_budget: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -520,6 +530,7 @@ fn solve_tiled(
     partition_strategy: PartitionStrategy,
     enable_phase4: bool,
     seed: Option<u64>,
+    dynamic_budget: bool,
 ) -> (Vec<SubProblemResult>, Vec<(String, usize, usize, Duration, Duration)>) {
     // Per-building antenna search radius for the rescue: bbox_diag/4 is
     // the same window the final exact-verify uses (lossless within the
@@ -933,6 +944,13 @@ fn solve_tiled(
         (Vec::new(), Vec::new(), 0.0)
     };
 
+    // Dynamic budget allocator: tracks per-cell observed SA gain rate
+    // (buildings gained / second elapsed, measured after greedy). Populated
+    // as each cell finishes. Used by cell_weight() when --dynamic-budget is
+    // enabled. Indexed by flat_idx = tau_idx * k_values.len() + k_idx.
+    let n_subproblems = tau_values.len() * k_values.len();
+    let mut observed_gain_rate: Vec<Option<f64>> = vec![None; n_subproblems];
+
     for (_tau_idx, &tau) in tau_values.iter().enumerate() {
         // Check deadline
         if let Some(dl) = global_deadline {
@@ -1308,19 +1326,104 @@ fn solve_tiled(
                     let k_factor = (k as f64 / min_k).powf(1.0);
                     tau_w * k_factor
                 }
+                // Dynamic weight: for cells with observed gain-rate data,
+                // use (observed bldg/s) directly as the weight. For
+                // unmeasured cells, use nearest-neighbor-by-archetype
+                // estimate (same tau OR same k among completed cells) as a
+                // velocity prior. If no data yet, fall back to static.
+                // This correctly models "give the cell more time if it's
+                // actually making faster SA progress" rather than relying
+                // on static assumptions.
+                fn effective_weight(
+                    tau: f64, k: usize,
+                    cell_idx: usize,
+                    observed: &[Option<f64>],
+                    tau_values: &[f64],
+                    k_values: &[usize],
+                    dynamic: bool,
+                ) -> f64 {
+                    let static_w = cell_weight(tau, k, k_values);
+                    if !dynamic {
+                        return static_w;
+                    }
+                    // Use own observed velocity if this cell has run
+                    // (shouldn't happen on the allocator path, but safe).
+                    if let Some(v) = observed[cell_idx] {
+                        return v;
+                    }
+                    // Gather observed velocities from "similar" completed
+                    // cells (same tau or same k). If we have any, use the
+                    // mean as this cell's predicted velocity. This lets
+                    // the allocator learn cell-archetype-specific rates.
+                    let mut neighbor_vs: Vec<f64> = Vec::new();
+                    for (i, v) in observed.iter().enumerate() {
+                        if let Some(v) = v {
+                            let ot = tau_values[i / k_values.len()];
+                            let ok = k_values[i % k_values.len()];
+                            if (ot - tau).abs() < 0.01 || ok == k {
+                                neighbor_vs.push(*v);
+                            }
+                        }
+                    }
+                    if !neighbor_vs.is_empty() {
+                        let avg_v = neighbor_vs.iter().sum::<f64>()
+                            / neighbor_vs.len() as f64;
+                        // Floor at 0.1 to avoid dead cells getting zero share.
+                        return avg_v.max(0.1);
+                    }
+                    // No data from same tau or same k — use the global
+                    // observed mean, scaled by the static weight ratio.
+                    // (This preserves the shape of the static allocation
+                    // until we have enough data.)
+                    let all_obs: Vec<f64> = observed.iter()
+                        .filter_map(|o| *o)
+                        .collect();
+                    if all_obs.is_empty() {
+                        return static_w;
+                    }
+                    let mean_obs = all_obs.iter().sum::<f64>() / all_obs.len() as f64;
+                    // Scale by ratio of this static weight vs average
+                    // static weight over completed cells.
+                    let mean_completed_static = observed.iter().enumerate()
+                        .filter_map(|(i, o)| o.map(|_| {
+                            let t = tau_values[i / k_values.len()];
+                            let k = k_values[i % k_values.len()];
+                            cell_weight(t, k, k_values)
+                        }))
+                        .sum::<f64>() / all_obs.len().max(1) as f64;
+                    if mean_completed_static < 1e-9 {
+                        return static_w;
+                    }
+                    mean_obs * static_w / mean_completed_static
+                }
                 let total_subproblems = tau_values.len() * k_values.len();
                 let current_idx = _tau_idx * k_values.len() + _ki;
                 let remaining_count = total_subproblems.saturating_sub(current_idx);
-                let my_weight = cell_weight(tau, k, k_values);
+                let my_weight = effective_weight(
+                    tau, k, current_idx, &observed_gain_rate,
+                    tau_values, k_values, dynamic_budget,
+                );
                 // Sum of weights of all cells from this one to the end
                 // (including this one). Used to compute the τ/k-weighted share.
                 let remaining_weight: f64 = (current_idx..total_subproblems)
                     .map(|idx| {
                         let ti = idx / k_values.len();
                         let ki = idx % k_values.len();
-                        cell_weight(tau_values[ti], k_values[ki], k_values)
+                        effective_weight(
+                            tau_values[ti], k_values[ki], idx,
+                            &observed_gain_rate, tau_values, k_values, dynamic_budget,
+                        )
                     })
                     .sum();
+
+                if dynamic_budget {
+                    let n_observed = observed_gain_rate.iter()
+                        .filter(|o| o.is_some()).count();
+                    info!(
+                        "  Dynamic allocator τ={tau} k={k} cell {}: obs={} cells, my_weight={:.2}, remaining_weight={:.2}",
+                        current_idx, n_observed, my_weight, remaining_weight,
+                    );
+                }
 
                 // This sub-problem's deadline: take a τ-weighted share of the
                 // remaining time. The last sub-problem uses (almost) all of it.
@@ -1920,6 +2023,27 @@ fn solve_tiled(
                 progression_str,
             );
 
+            // Record observed SA gain rate for the dynamic budget allocator.
+            // Only the gain ABOVE greedy counts (greedy is free regardless
+            // of SA budget). Divide by SA-attributable time (elapsed minus
+            // the small per-cell fixed overhead of ~0.5s for setup).
+            //
+            // Filter: require sa_time >= 10s and sa_gain >= 10. Short cells
+            // (< 10s of SA) produce unreliable velocities — a cell that
+            // gains 50 buildings in 3s measures as 17 bldg/s which way
+            // over-predicts the long-run rate. Also clamp to 15 bldg/s
+            // max (apr23 observed velocities spanned 0.8-6 bldg/s; >15
+            // is either noise or a tiny cell).
+            let sa_gain = score.saturating_sub(greedy_initial) as f64;
+            let sa_time = (elapsed.as_secs_f64() - 0.5).max(0.1);
+            if sa_gain >= 10.0 && sa_time >= 10.0 {
+                let rate = (sa_gain / sa_time).min(15.0);
+                let flat_idx = _tau_idx * k_values.len() + _ki;
+                if flat_idx < observed_gain_rate.len() {
+                    observed_gain_rate[flat_idx] = Some(rate);
+                }
+            }
+
             let serviced_orig: Vec<String> = serviced
                 .iter()
                 .map(|&bid| original_ids[bid].clone())
@@ -2465,6 +2589,7 @@ fn main() {
             args.partition,
             args.enable_phase4,
             args.seed,
+            args.dynamic_budget,
         );
         results = tiled_results;
         phase_scores = tiled_scores;
