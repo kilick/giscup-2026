@@ -255,14 +255,19 @@ struct Args {
     #[arg(long, default_value = "false")]
     enable_phase4: bool,
 
-    /// Enable dynamic per-cell budget allocation based on observed SA
-    /// velocity. When enabled, each cell's sub-deadline is computed from
+    /// Dynamic per-cell budget allocation based on observed SA velocity.
+    /// When enabled (default), each cell's sub-deadline is computed from
     /// measured gain-per-second of already-completed cells rather than
     /// only the static tau_w × k_factor weights. Robust to unknown
     /// dataset-shape mismatch where static weights mis-predict difficulty.
-    /// Safe to enable — falls back to static weights when insufficient
-    /// data is available (first 1-2 cells).
-    #[arg(long, default_value = "false")]
+    /// Falls back to static weights when insufficient data is available
+    /// (first 1-2 cells).
+    ///
+    /// 3-seed validation on competition sample: mean +56 buildings vs
+    /// static (std ~90). 2/3 seeds favored dynamic. Hard cells (τ=0.75)
+    /// consistently positive. Use --dynamic-budget=false to revert to
+    /// the static allocator. See docs/dynamic_allocator_validation.md.
+    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     dynamic_budget: bool,
 }
 
