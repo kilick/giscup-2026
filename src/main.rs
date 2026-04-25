@@ -1315,18 +1315,28 @@ fn solve_tiled(
             //   OPT ≤ greedy × e / (e - 1) ≈ greedy × 1.582
             // (Nemhauser-Wolsey-Fisher bound for monotone submodular
             // maximization with cardinality constraint.)
-            // Clamped to the natural max (all buildings serviced).
-            // Used below to detect "converged" cells and exit SA early.
+            //
+            // CRITICAL: only valid on the non-tiled / non-skip-rescue path
+            // where `greedy_initial` is the TRUE global greedy score.
+            // On the tiled path with skip_per_round_rescue=true (all
+            // competition-scale paths), `greedy_initial` is
+            // `sum(per-tile tile_score_sum)` which is a LOWER bound on
+            // the global greedy (misses cross-tile coverage). Using that
+            // as the bound input makes UB too tight and causes premature
+            // SA termination. Disable early-exit on that path.
+            let ub_valid = !skip_per_round_rescue;
             let submodular_ub: usize = {
                 let theoretical = (greedy_initial as f64 * 1.582).ceil() as usize;
                 theoretical.min(n)
             };
             let converged_threshold_score: usize =
                 (submodular_ub as f64 * 0.97).ceil() as usize;
-            info!(
-                "  Upper bound τ={tau} k={k}: greedy={} → UB={} (97% cap={})",
-                greedy_initial, submodular_ub, converged_threshold_score,
-            );
+            if ub_valid {
+                info!(
+                    "  Upper bound τ={tau} k={k}: greedy={} → UB={} (97% cap={})",
+                    greedy_initial, submodular_ub, converged_threshold_score,
+                );
+            }
             if let Some(dl) = global_deadline {
                 // τ-weighted time allocation. WS2 observability showed SA
                 // contribution scales dramatically with τ (~0.4% gain at
@@ -1457,12 +1467,14 @@ fn solve_tiled(
                     // floor meant τ=0.25 k=50 received 100s but couldn't
                     // schedule a single round before the per-tile budget
                     // exhausted itself.
-                    // Warm-up floor: when dynamic_budget is on, ensure every
-                    // cell gets at least 90s so the observed SA velocity is
-                    // reliable (cells under ~60s don't produce meaningful
-                    // velocity — SA barely starts). 30s floor otherwise,
-                    // matching the static allocator.
-                    let floor_s = if dynamic_budget { 90.0 } else { 30.0 };
+                    // Warm-up floor: when dynamic_budget is on, modestly raise
+                    // the per-cell min (30s → 45s) to get more reliable SA
+                    // velocity data, without eating too much of the 1800s
+                    // budget. 9 × 45s = 405s reserved worst-case, leaving
+                    // 1395s for redistribution. A 90s floor was tested and
+                    // regressed (-257 buildings on sample; over-allocates to
+                    // fast-saturating easy cells).
+                    let floor_s = if dynamic_budget { 45.0 } else { 30.0 };
                     let my_budget = my_share.max(floor_s).min(total_remaining * 0.5);
                     now + Duration::from_secs_f64(my_budget)
                 };
@@ -1798,7 +1810,9 @@ fn solve_tiled(
                     // of the submodular-greedy bound (OPT ≤ greedy × 1.582,
                     // clamped to n), further SA can gain at most 3% more.
                     // Exit and donate time to cells with more headroom.
-                    if best_round_score >= converged_threshold_score {
+                    // Only valid when greedy_initial is the true greedy
+                    // score (non-tiled / non-skip path).
+                    if ub_valid && best_round_score >= converged_threshold_score {
                         info!(
                             "  Upper-bound early-exit τ={tau} k={k}: best={} ≥ 0.97 × UB={} (saving time for other cells)",
                             best_round_score, submodular_ub,
