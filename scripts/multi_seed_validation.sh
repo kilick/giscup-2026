@@ -16,7 +16,7 @@ DATASET="$PROJECT_DIR/data/competition/sample.geojson"
 OUTDIR="$PROJECT_DIR/data/competition/results/multiseed"
 mkdir -p "$OUTDIR"
 
-SEEDS=(1 42 1234)
+SEEDS=(1 42 1234 2 3 7 100 200 500 999 2024 5000 9999)
 BUDGET=1800
 TAUS="0.25,0.5,0.75"
 KS="50,500,1000"
@@ -32,16 +32,22 @@ run_one() {
         return 0
     fi
 
-    local extra=""
+    # Pass explicit value: clap action=Set requires =VALUE form.
+    # Without an explicit value the static runs would inherit the default
+    # (true) and silently run as dynamic.
+    local flag_val
     if [ "$variant" = "dynamic" ]; then
-        extra="--dynamic-budget"
+        flag_val="true"
+    else
+        flag_val="false"
     fi
 
     echo "  [run] seed=$seed $variant ..." >&2
     local start=$(date +%s)
     "$SOLVER" --input "$DATASET" --output "$txt" \
         --tau "$TAUS" --k "$KS" \
-        --time-budget "$BUDGET" --auto --seed "$seed" $extra \
+        --time-budget "$BUDGET" --auto --seed "$seed" \
+        --dynamic-budget="$flag_val" \
         > "$log" 2>&1 || echo "    SOLVER FAILED" >&2
     local end=$(date +%s)
     echo "    finished in $((end - start))s" >&2
