@@ -4,101 +4,140 @@ Solution for the [ACM SIGSPATIAL 2026 GIS Cup](https://sigspatial2026.sigspatial
 
 ## Problem
 
-Place **k** antennas on building perimeters to maximize the number of buildings where **≥ τ** fraction of their perimeter has line-of-sight visibility from at least one antenna. Nine sub-problems: τ ∈ {0.3, 0.5, 0.7} × k ∈ {50, 100, 200}.
+Place **k** antennas on building perimeters to maximize the number of
+buildings where **≥ τ** fraction of the perimeter has line-of-sight visibility
+from at least one antenna. Nine sub-problems:
+**τ ∈ {0.25, 0.5, 0.75}** × **k ∈ {50, 500, 1000}**.
 
-Visibility: a point is visible from an antenna if the straight line between them doesn't pass through the **interior** of any building. Boundary touches (vertex grazes, edge tangents) do not block.
+Visibility (Definition 1 in the spec): the open line segment between an
+antenna and a boundary sample point must not pass through the **interior**
+of any building. Boundary touches (vertex grazes, edge tangents) do not
+block — strict interior crossing only.
 
 ## Quick Start
 
 ```bash
-# Build
+# Build (release)
 cargo build --release
 
-# Run all 9 sub-problems with auto-tuning
-RUST_LOG=info cargo run --release -- \
-  --input data/buildings.json --output submission.txt \
-  --tau 0.3,0.5,0.7 --k 50,100,200 \
-  --time-budget 16200 --auto
+# Run all 9 sub-problems on the official sample dataset (1800s budget)
+./target/release/giscup-2026 \
+  --input data/competition/sample.geojson --output submission.txt \
+  --tau 0.25,0.5,0.75 --k 50,500,1000 \
+  --time-budget 1800 --auto
 
-# Verify submission
-cargo run --release --bin verify -- \
-  --input data/buildings.json --submission submission.txt \
-  --tau 0.3,0.5,0.7 --k 50,100,200
+# Or use the canonical benchmark script (also runs the standalone verifier)
+bash scripts/benchmark.sh --name comp --budget 1800
+
+# Verify a submission against the dataset (independent re-computation)
+./target/release/verify \
+  --input data/competition/sample.geojson --submission submission.txt \
+  --tau 0.25,0.5,0.75 --k 50,500,1000
 ```
 
-### Watch the Search Live
+**Best score on the official sample dataset (12,860 buildings, 1800s budget,
+13-seed mean):** ~46,125 buildings serviced across the 9 sub-problems
+(see [docs/dynamic_allocator_validation.md](docs/dynamic_allocator_validation.md)).
 
-Generate a realistic dataset with concave buildings and watch the solver explore in your browser:
+## Watch the Search Live
 
 ```bash
-# Generate 1500 buildings (40% concave L/T/U shapes, 8 clusters)
-cargo run --release --bin gen_dataset -- \
-  -n 1500 --area 2000 --min-size 8 --max-size 40 \
-  --rotate --clusters 8 --seed 2026 -o data/demo.json
-
-# Solve with live visualization (open http://localhost:9876)
-RUST_LOG=info cargo run --release -- \
-  --input data/demo.json --output /dev/null \
-  --tau 0.7 --k 100 --time-budget 300 --live-viz
+# Solve with live SSE dashboard (open http://localhost:9876)
+RUST_LOG=info ./target/release/giscup-2026 \
+  --input data/competition/sample.geojson --output /dev/null \
+  --tau 0.5 --k 500 --time-budget 300 --live-viz
 ```
 
-The dashboard shows: antenna map with movement trails, convergence chart with phase labels, move acceptance rates, coverage distribution, building heatmap, move delta scatter, and antenna uniqueness.
+The dashboard shows: antenna map with movement trails, convergence chart
+with phase labels, move acceptance rates, coverage distribution, building
+heatmap, move delta scatter, and antenna uniqueness.
 
-### GPU Acceleration
+## GPU Acceleration
 
 With an NVIDIA GPU (CUDA Toolkit + driver ≥ 595):
 
 ```bash
 cargo build --release --features cuda
-
-RUST_LOG=info cargo run --release --features cuda -- \
-  --input data/buildings.json --output submission.txt \
-  --tau 0.3,0.5,0.7 --k 50,100,200 \
-  --time-budget 16200 --auto --gpu
+./target/release/giscup-2026 \
+  --input data/competition/sample.geojson --output submission.txt \
+  --tau 0.25,0.5,0.75 --k 50,500,1000 \
+  --time-budget 1800 --auto --gpu
 ```
 
-GPU batch SA evaluates 64 candidate moves per step (~95K moves/sec vs ~2K on CPU). Falls back to CPU automatically if GPU unavailable.
+GPU batch SA evaluates 64 candidate moves per step (~95K moves/sec vs ~2K
+on CPU). Falls back to CPU automatically if GPU unavailable. The CPU path
+is what's used and validated for the competition; GPU is opt-in.
 
 ## Architecture
 
 ```
 Input → Parse + R-tree → Generate candidates → Precompute visibility table
   │
-  ├─ Phase 1: Greedy (lazy CELF, snapshots at each k)
-  ├─ Phase 2: GRASP multi-start + backtracking
-  ├─ Phase 3: SA refinement (7 move types + LNS)
-  ├─ Phase 3a: Cross-pollination (larger-k → smaller-k)
-  ├─ Phase 3b: Corridor refinement
-  ├─ Phase 4: Verification rescue (exact verify + antenna adjustment)
-  ├─ Phase 5: Parallel SA improvement (multi-worker, GPU worker 0)
-  └─ Output (pad to exactly k, monotonicity enforcement)
+  ├─ Tiled path (n ≥ 5000, default for competition):
+  │   • Partition into ~300-building tiles
+  │   • Parallel per-tile precompute (vis_table)
+  │   • Per (τ, k) sub-problem:
+  │       1. Per-tile greedy with shared menus (one greedy per τ, all ks)
+  │       2. DP knapsack allocation across tiles
+  │       3. Iterative parallel per-tile SA refinement
+  │       4. Plateau detection + reheat between rounds
+  │   • Final borderline-aware exact-rescue + verification
+  │
+  └─ Monolithic path (n < 5000):
+      • Greedy + GRASP multi-start + SA refinement + corridor pass
+      • Used for sub-competition-scale benchmarks only
 ```
 
-**< 5K buildings**: monolithic solver with full precompute.
-**≥ 5K buildings**: spatial tile partitioning (~300 buildings/tile), parallel per-tile solve, DP antenna allocation, cross-tile boundary optimization.
+**Per-cell time allocation**: defaults to a dynamic allocator
+(`--dynamic-budget=true`) that observes SA gain rate from completed cells
+and reallocates remaining budget to high-velocity cells. Falls back to a
+static τ × k weight prior when data is thin. Override with
+`--dynamic-budget=false` for the static allocator (small expected
+regression on average; lower variance per single trial). See
+[docs/dynamic_allocator_validation.md](docs/dynamic_allocator_validation.md).
 
-### Key Optimizations
+### Key optimizations
 
-- **Sparse delta evaluation**: SA only scans ~100 affected buildings per move (not all 1500)
-- **GPU batch SA**: evaluates 64 candidate moves in parallel per step (46× throughput)
-- **Packed u64 bitsets**: visibility stored as 1 bit/sample for O(1) lookups
-- **Coverage from counts**: eliminates per-move `Vec<bool>` mask allocation
+- **Sparse delta evaluation** — SA only scans buildings affected by the
+  move, not all n. Backed by a packed u64 visibility table.
+- **Tile-spaced candidates** — moderate-density tiles use 25m spacing
+  (was 5m); freed precompute time funds SA. +14% on 12K sample
+  (apr20 sweep). See [memory note](https://github.com/kilick/giscup-2026/blob/master/docs/scalability_robustness.md).
+- **Range-capped verification** — `min(bbox_diag/4, 1800m)` keeps final
+  rescue O(antennas-per-building) bounded across dataset shapes.
+- **Cheap rescue path for n ≥ 100K** — sampled-only rescue populates
+  serviced-IDs without quadratic verification cost.
+- **Submodular upper bound + early-exit** (non-tiled path) — `OPT ≤ greedy
+  × e/(e-1)`; cells within 3% of bound exit early to donate time.
+- **Plateau detection with reheat** — SA rounds with no improvement
+  trigger temperature reheat then plateau exit.
+- **Sample-density-adaptive precompute** — SPU and candidate caps
+  scale with n (validated 5K → 200K).
 
 ## Building
 
-**Prerequisites**: Rust 1.70+. Windows needs MSYS2 MinGW64 on PATH.
+**Prerequisites**: Rust ≥ 1.75 stable. Windows needs MSYS2 MinGW64 on PATH
+for the GNU linker:
 
 ```bash
-cargo build --release          # CPU only
-cargo build --release --features cuda  # with GPU support
-cargo test                     # 111 tests
+export PATH="/c/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
+```
+
+```bash
+cargo build --release                      # CPU only
+cargo build --release --features cuda      # with GPU support
+cargo test --release --lib                 # 23 lib tests (geometry, visibility, coverage, …)
 ```
 
 ## Input/Output Format
 
-**Input**: JSON array of building polygons (planar coordinates, meters):
+**Input**: GeoJSON FeatureCollection (or legacy flat-JSON `[{id, coordinates}]`):
 ```json
-[{"id": 0, "coordinates": [[x0,y0], [x1,y1], ...]}, ...]
+{"type":"FeatureCollection","features":[
+  {"type":"Feature","properties":{"id":0},
+   "geometry":{"type":"Polygon","coordinates":[[[x0,y0],[x1,y1],...]]}},
+  ...
+]}
 ```
 
 **Output**: 3 lines per sub-problem:
@@ -112,41 +151,78 @@ building_id1,building_id2,...
 
 ```
 src/
-  main.rs          CLI + orchestration (auto-tune, tiled/monolithic dispatch)
+  main.rs          CLI + orchestration (auto-tune, tiled/monolithic dispatch,
+                                        dynamic-budget allocator)
   geometry.rs      Point, Segment, Polygon, R-tree wrappers
   visibility.rs    Two-phase line-of-sight (edge crossing + interior check)
-  coverage.rs      Incremental union coverage tracking
+  coverage.rs      Incremental union coverage tracking + sampled coverage
   precompute.rs    Packed u64 visibility bitsets (exact is_visible per pair)
-  optimizer.rs     Greedy, GRASP, SA (7 moves + LNS), corridor, verification rescue
-  scheduler.rs     Dynamic parallel SA worker coordination
-  tiling.rs        Spatial tile partitioning for large datasets
-  gpu_sa.rs        GPU batch SA (64 moves/step, CUDA)
-  gpu_precompute.rs  GPU visibility precompute
+  optimizer.rs     Greedy, GRASP, SA (multi-move + LNS), borderline-aware rescue
+  scheduler.rs     Dynamic parallel SA worker coordination (non-tiled path)
+  tiling.rs        Spatial tile partitioning + cross-tile boundary optimization
+  upper_bound.rs   LP relaxation upper bound (--features lp; small-n only)
   live_viz.rs      Real-time SSE browser dashboard
-  io.rs            Input parsing, submission output
-  tests.rs         111 tests (geometry, visibility, coverage, spec compliance)
+  io.rs            GeoJSON parsing, submission output, CCW normalization
+  gpu_*.rs         CUDA-backed precompute and SA (--features cuda)
+  tests.rs         86+ correctness tests (visibility edge cases, coverage union)
   bin/
-    gen_dataset.rs   Synthetic dataset generator (concave L/T/U shapes)
-    verify.rs        Independent submission verifier
-    visualize.rs     SVG renderer
+    gen_dataset_fast.rs  Sample-mimicking synthetic generator
+    verify.rs            Independent submission verifier (used by judge)
+    visualize.rs         SVG renderer
 kernels/
-  sa_delta.cu      CUDA kernels (single + batch delta, apply, reduce)
-  visibility.cu    CUDA visibility precompute kernel
+  sa_delta.cu      CUDA kernels for SA delta + apply
+  visibility.cu    CUDA precompute kernel
+scripts/
+  benchmark.sh             Canonical benchmark (1800s sweep + verify)
+  package_submission.sh    Builds the contest-submission zip
+  multi_seed_validation.sh Multi-seed A/B harness for tuning experiments
+docs/
+  scalability_robustness.md       Cross-size validation (12K/25K/50K/200K)
+  tau075_k1000_analysis.md        Per-cell SA dynamics
+  dynamic_allocator_validation.md 13-seed --dynamic-budget validation
 ```
 
 ## Competition Day
 
+See [SUBMISSION.md](SUBMISSION.md) for build/run instructions that ship
+inside the submission zip, and the **Competition Day Checklist** in
+[PLAN.md](PLAN.md). Short version:
+
 ```bash
-# 1. Download dataset → data/competition.json
-# 2. cargo test
-# 3. Full run with GPU + auto-tuning
-RUST_LOG=info cargo run --release --features cuda -- \
-  --input data/competition.json --output submission.txt \
-  --tau 0.3,0.5,0.7 --k 50,100,200 \
-  --time-budget 16200 --auto --gpu
-# 4. Verify
-cargo run --release --bin verify -- \
-  --input data/competition.json --submission submission.txt \
-  --tau 0.3,0.5,0.7 --k 50,100,200
-# 5. Submit: source + instructions + submission.txt
+# 1. Download dataset → data/competition/competition.geojson
+# 2. cargo test --release --lib                # all green
+# 3. cargo build --release
+# 4. Smoke test:
+bash scripts/benchmark.sh \
+  --input data/competition/competition.geojson --quick
+# 5. Full sweep (30 min):
+bash scripts/benchmark.sh \
+  --input data/competition/competition.geojson --name comp_day --budget 1800
+# 6. Independent verify:
+./target/release/verify \
+  --input data/competition/competition.geojson \
+  --submission data/competition/results/comp_day.txt \
+  --tau 0.25,0.5,0.75 --k 50,500,1000
+# 7. Package:
+bash scripts/package_submission.sh \
+  data/competition/results/comp_day.txt giscup_2026_submission.zip
+# 8. unzip -l giscup_2026_submission.zip      # confirm layout
+# 9. Submit.
 ```
+
+## Documentation
+
+- **[SOLUTION.md](SOLUTION.md)** — full algorithm analysis: theoretical
+  bounds, quality results, latency breakdown, optimization impact,
+  correctness invariants.
+- **[PLAN.md](PLAN.md)** — implementation status, future ideas,
+  tried-and-discarded approaches, competition-day checklist.
+- **[BENCHMARKS.md](BENCHMARKS.md)** — full autoresearch progress log.
+- **[SUBMISSION.md](SUBMISSION.md)** — build/run instructions for the
+  submission zip.
+- **docs/** — focused write-ups (scalability, allocator validation,
+  cell-level analyses).
+
+## License
+
+Code is for the GIS Cup 2026 competition. See repo for details.
