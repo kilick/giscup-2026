@@ -269,6 +269,18 @@ struct Args {
     /// the static allocator. See docs/dynamic_allocator_validation.md.
     #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     dynamic_budget: bool,
+
+    /// Override the tiled-solver activation threshold. Default behavior
+    /// (when --auto is set) is decided by auto_tune based on dataset
+    /// density; without --auto the constant TILE_THRESHOLD (=5000) is
+    /// used. Set this flag to:
+    ///   0           — always use tiled (force-tiled even for small n)
+    ///   usize::MAX  — never use tiled (force-monolithic for any n)
+    ///   any other N — use tiled when n_buildings >= N
+    /// Used for ablation experiments comparing monolithic vs tiled on
+    /// the same dataset.
+    #[arg(long)]
+    tile_threshold: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -2275,10 +2287,13 @@ fn main() {
         None
     };
 
-    // Effective tile threshold (auto-tuned or default).
-    // When auto-tune says "use tiling", set threshold to 0 so tiling always activates.
-    // When auto-tune says "no tiling", set to MAX so it never activates.
-    let effective_tile_threshold = if let Some(ref cfg) = auto_config {
+    // Effective tile threshold. Priority: explicit --tile-threshold flag >
+    // auto-tune > constant default. When auto-tune says "use tiling", set
+    // threshold to 0 so tiling always activates. When auto-tune says "no
+    // tiling", set to MAX so it never activates.
+    let effective_tile_threshold = if let Some(ov) = args.tile_threshold {
+        ov
+    } else if let Some(ref cfg) = auto_config {
         if cfg.use_tiling { 0 } else { usize::MAX }
     } else {
         TILE_THRESHOLD
