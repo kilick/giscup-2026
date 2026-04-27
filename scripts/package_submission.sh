@@ -58,6 +58,12 @@ fi
 if [ -d benches ]; then
     cp -r benches "$STAGING/giscup-2026/"
 fi
+# Ship the orchestration scripts that produced the submission so the
+# judge or reviewer can reproduce. The hybrid runner is the recommended
+# competition-day invocation (see SUBMISSION.md).
+mkdir -p "$STAGING/giscup-2026/scripts"
+cp scripts/hybrid_run.sh "$STAGING/giscup-2026/scripts/"
+cp scripts/merge_submissions.py "$STAGING/giscup-2026/scripts/"
 
 # Copy the submission file to the top of the zip (not inside giscup-2026/)
 cp "$SUBMISSION_TXT" "$STAGING/submission.txt"
