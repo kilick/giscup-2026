@@ -20,24 +20,37 @@ block — strict interior crossing only.
 # Build (release)
 cargo build --release
 
-# Run all 9 sub-problems on the official sample dataset (1800s budget)
+# Recommended: hybrid runner (tiled + mono, take per-cell max)
+bash scripts/hybrid_run.sh \
+  --input data/competition/sample.geojson --output submission.txt \
+  --time-budget 1800 --seed 42
+
+# Or, plain single-pass solver
 ./target/release/giscup-2026 \
   --input data/competition/sample.geojson --output submission.txt \
   --tau 0.25,0.5,0.75 --k 50,500,1000 \
   --time-budget 1800 --auto
 
-# Or use the canonical benchmark script (also runs the standalone verifier)
+# Or, the canonical benchmark script (also runs the standalone verifier)
 bash scripts/benchmark.sh --name comp --budget 1800
 
-# Verify a submission against the dataset (independent re-computation)
+# Verify any submission against the dataset (independent re-computation)
 ./target/release/verify \
   --input data/competition/sample.geojson --submission submission.txt \
   --tau 0.25,0.5,0.75 --k 50,500,1000
 ```
 
-**Best score on the official sample dataset (12,860 buildings, 1800s budget,
-13-seed mean):** ~46,125 buildings serviced across the 9 sub-problems
-(see [docs/dynamic_allocator_validation.md](docs/dynamic_allocator_validation.md)).
+**Best score on the official sample dataset (12,860 buildings, 1800s budget):**
+
+| Mode | 13-seed mean | vs plain |
+|---|---:|---:|
+| **Hybrid runner** | **~46,490** | **+365** |
+| Plain solver | ~46,125 | baseline |
+
+The hybrid runs the tiled path for k≥500 cells (where per-tile parallel SA
+dominates) and the monolithic path for k=50 cells (where global SA + GRASP
+multi-start dominates). 13/13 seeds win, 95% CI [+350, +379]. See
+[docs/hybrid_validation.md](docs/hybrid_validation.md).
 
 ## Watch the Search Live
 
@@ -173,10 +186,17 @@ kernels/
   sa_delta.cu      CUDA kernels for SA delta + apply
   visibility.cu    CUDA precompute kernel
 scripts/
-  benchmark.sh             Canonical benchmark (1800s sweep + verify)
+  hybrid_run.sh            Recommended runner (tiled + mono, take per-cell max)
+  merge_submissions.py     Per-cell take-max merger
+  benchmark.sh             Canonical single-pass benchmark (1800s sweep + verify)
   package_submission.sh    Builds the contest-submission zip
   multi_seed_validation.sh Multi-seed A/B harness for tuning experiments
+  multi_seed_hybrid.sh     Same, for the hybrid runner
+  ab_tiled_vs_mono.sh      Monolithic-vs-tiled head-to-head harness
 docs/
+  hybrid_validation.md            13-seed validation: hybrid +365 (95% CI [+350, +379])
+  monolithic_at_competition_scale.md  Per-cell mono vs tiled finding
+  monolithic_vs_tiled.md          Threshold validation at n=4500
   scalability_robustness.md       Cross-size validation (12K/25K/50K/200K)
   tau075_k1000_analysis.md        Per-cell SA dynamics
   dynamic_allocator_validation.md 13-seed --dynamic-budget validation
@@ -192,21 +212,20 @@ inside the submission zip, and the **Competition Day Checklist** in
 # 1. Download dataset → data/competition/competition.geojson
 # 2. cargo test --release --lib                # all green
 # 3. cargo build --release
-# 4. Smoke test:
-bash scripts/benchmark.sh \
-  --input data/competition/competition.geojson --quick
-# 5. Full sweep (30 min):
-bash scripts/benchmark.sh \
-  --input data/competition/competition.geojson --name comp_day --budget 1800
-# 6. Independent verify:
+# 4. Hybrid run (recommended; ~50 min wall, +365 buildings vs single-pass):
+bash scripts/hybrid_run.sh \
+  --input data/competition/competition.geojson \
+  --output submission.txt \
+  --time-budget 1800 \
+  --seed 42
+# 5. Independent verify:
 ./target/release/verify \
   --input data/competition/competition.geojson \
-  --submission data/competition/results/comp_day.txt \
+  --submission submission.txt \
   --tau 0.25,0.5,0.75 --k 50,500,1000
-# 7. Package:
-bash scripts/package_submission.sh \
-  data/competition/results/comp_day.txt giscup_2026_submission.zip
-# 8. unzip -l giscup_2026_submission.zip      # confirm layout
+# 6. Package:
+bash scripts/package_submission.sh submission.txt giscup_2026_submission.zip
+# 7. unzip -l giscup_2026_submission.zip      # confirm layout
 # 9. Submit.
 ```
 
