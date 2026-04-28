@@ -26,6 +26,7 @@ BUDGET=1800
 SEED=""
 TAUS="0.25,0.5,0.75"
 KS_TILED="50,500,1000"
+GPU=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,6 +35,7 @@ while [ $# -gt 0 ]; do
         --time-budget) BUDGET="$2"; shift 2 ;;
         --seed) SEED="$2"; shift 2 ;;
         --tau) TAUS="$2"; shift 2 ;;
+        --gpu) GPU="--gpu"; shift ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
 done
@@ -58,16 +60,16 @@ if [ -n "$SEED" ]; then
     SEED_FLAG="--seed $SEED"
 fi
 
-echo "[hybrid] phase 1/2: tiled run (budget=${BUDGET}s, all 9 cells)" >&2
+echo "[hybrid] phase 1/2: tiled run (budget=${BUDGET}s, all 9 cells${GPU:+, GPU})" >&2
 "$SOLVER" --input "$INPUT" --output "$TILED_OUT" \
     --tau "$TAUS" --k "$KS_TILED" \
-    --time-budget "$BUDGET" --auto $SEED_FLAG \
+    --time-budget "$BUDGET" --auto $SEED_FLAG $GPU \
     > "$WORK/tiled.log" 2>&1
 
-echo "[hybrid] phase 2/2: mono run for k=50 only (budget=${MONO_BUDGET}s)" >&2
+echo "[hybrid] phase 2/2: mono run for k=50 only (budget=${MONO_BUDGET}s${GPU:+, GPU})" >&2
 "$SOLVER" --input "$INPUT" --output "$MONO_OUT" \
     --tau "$TAUS" --k 50 \
-    --time-budget "$MONO_BUDGET" --auto $SEED_FLAG \
+    --time-budget "$MONO_BUDGET" --auto $SEED_FLAG $GPU \
     --tile-threshold 18446744073709551615 \
     > "$WORK/mono.log" 2>&1
 
