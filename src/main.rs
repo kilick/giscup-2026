@@ -629,6 +629,78 @@ fn solve_tiled(
         effective_spu: f64,
     }
 
+    // Strong ILS ruin-and-recreate kick used by the per-cell SA loop when
+    // the plateau threshold is hit. Randomly relocates ~25-35% of the
+    // current antennas to other candidates within their own tile, then
+    // recomputes local tile scores so the next SA round picks them up.
+    fn apply_ils_kick(
+        selected: &mut Vec<(Point, usize, usize)>,
+        tile_scores: &mut Vec<usize>,
+        tile_data: &[TileData],
+        tau: f64,
+        kicks_done: u32,
+        base_seed: Option<u64>,
+        sa_round: u32,
+    ) {
+        use rand::seq::SliceRandom;
+        use rand::SeedableRng;
+        use rand::Rng;
+
+        let n_total = selected.len();
+        if n_total < 2 { return; }
+
+        let ruin_frac = 0.25 + 0.10 * kicks_done as f64;
+        let n_ruin = ((n_total as f64 * ruin_frac).round() as usize).max(1).min(n_total);
+
+        let kick_seed = base_seed.unwrap_or(0xC0FFEE)
+            .wrapping_add((tau * 1_000_000.0) as u64)
+            .wrapping_add(kicks_done as u64 * 0xDEADBEEF)
+            .wrapping_add(sa_round as u64 * 0x1F00D);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(kick_seed);
+
+        let mut indices: Vec<usize> = (0..n_total).collect();
+        indices.shuffle(&mut rng);
+        let to_ruin = &indices[..n_ruin];
+
+        let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut ruined = 0usize;
+        for &si in to_ruin {
+            let (cur_pos, ti, _) = selected[si];
+            let cands = &tile_data[ti].candidates;
+            if cands.is_empty() { continue; }
+            for _ in 0..10 {
+                let new_ci = rng.gen_range(0..cands.len());
+                let new_pos = cands[new_ci].position;
+                let dx = new_pos.x - cur_pos.x;
+                let dy = new_pos.y - cur_pos.y;
+                if dx * dx + dy * dy > 25.0 {
+                    selected[si] = (new_pos, ti, si);
+                    touched.insert(ti);
+                    ruined += 1;
+                    break;
+                }
+            }
+        }
+
+        for &ti in &touched {
+            let tile_ants: Vec<Point> = selected.iter()
+                .filter(|&&(_, t, _)| t == ti)
+                .map(|&(p, _, _)| p)
+                .collect();
+            let local_serviced = compute_serviced_buildings(
+                &tile_ants, tau, &tile_data[ti].local_buildings,
+                &tile_data[ti].local_rtree, tile_data[ti].effective_spu,
+            );
+            tile_scores[ti] = local_serviced.len();
+        }
+
+        info!(
+            "  ILS kick #{} τ={tau}: ruined {}/{} antennas (~{:.0}%) across {} tiles",
+            kicks_done + 1, ruined, n_total,
+            100.0 * ruined as f64 / n_total as f64, touched.len(),
+        );
+    }
+
     // Build all tiles in PARALLEL — each tile is independent (own buildings,
     // R-tree, candidates, vis_table). With 16 cores and 333 tiles this turns
     // a multi-hour sequential precompute into minutes.
@@ -1328,6 +1400,15 @@ fn solve_tiled(
                 else { 3 };
             let mut consecutive_no_improvement = 0u32;
 
+            // Strong ILS ruin-and-recreate: when the SA loop hits the plateau
+            // threshold, instead of exiting, randomly relocate ~20-30% of
+            // antennas to other candidates within their tile and restart SA.
+            // Different from per-tile LNS (2-6 antennas, local) — this is a
+            // global, basin-leaving kick. Limited to MAX_ILS_KICKS attempts
+            // per cell to bound wallclock.
+            let mut ils_kicks_done: u32 = 0;
+            let max_ils_kicks: u32 = if tau >= 0.6 { 2 } else { 1 };
+
             // Submodular-greedy upper bound on OPT for this cell.
             //   OPT ≤ greedy × e / (e - 1) ≈ greedy × 1.582
             // (Nemhauser-Wolsey-Fisher bound for monotone submodular
@@ -1702,9 +1783,18 @@ fn solve_tiled(
                         consecutive_no_improvement += 1;
                         sa_round += 1;
                         if consecutive_no_improvement >= plateau_threshold {
+                            if ils_kicks_done < max_ils_kicks {
+                                apply_ils_kick(
+                                    &mut selected, &mut tile_scores, &tile_data,
+                                    tau, ils_kicks_done, seed, sa_round,
+                                );
+                                ils_kicks_done += 1;
+                                consecutive_no_improvement = 0;
+                                continue;
+                            }
                             info!(
-                                "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds",
-                                consecutive_no_improvement,
+                                "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds ({} kicks used)",
+                                consecutive_no_improvement, ils_kicks_done,
                             );
                             break;
                         }
@@ -1816,9 +1906,18 @@ fn solve_tiled(
                     // remaining time to the global deadline pool — later
                     // cells will pick up the slack via `sub_deadline` recompute.
                     if consecutive_no_improvement >= plateau_threshold {
+                        if ils_kicks_done < max_ils_kicks {
+                            apply_ils_kick(
+                                &mut selected, &mut tile_scores, &tile_data,
+                                tau, ils_kicks_done, seed, sa_round,
+                            );
+                            ils_kicks_done += 1;
+                            consecutive_no_improvement = 0;
+                            continue;
+                        }
                         info!(
-                            "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={})",
-                            consecutive_no_improvement, sa_round,
+                            "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={}, {} kicks used)",
+                            consecutive_no_improvement, sa_round, ils_kicks_done,
                         );
                         break;
                     }
