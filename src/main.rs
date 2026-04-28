@@ -1407,7 +1407,16 @@ fn solve_tiled(
             // global, basin-leaving kick. Limited to MAX_ILS_KICKS attempts
             // per cell to bound wallclock.
             let mut ils_kicks_done: u32 = 0;
-            let max_ils_kicks: u32 = if tau >= 0.6 { 2 } else { 1 };
+            // Single-seed validation finding (seed=42, sample dataset, 1800s):
+            //   τ=0.25 cells: kicks didn't fire (saturation); dynamic-allocator
+            //                 variance dominated (Δ −49)
+            //   τ=0.5 cells:  kicks fired and HELPED (Δ +59 over baseline)
+            //   τ=0.75 cells: kicks fired and HURT (Δ −62 over baseline)
+            // τ=0.75's 75% perimeter threshold is so strict that 25% global
+            // ruin breaks more working antenna configurations than it
+            // unlocks new basins. τ=0.5's moderate threshold rewards basin
+            // exploration. So gate kicks to τ near 0.5.
+            let max_ils_kicks: u32 = if (0.4..=0.6).contains(&tau) { 1 } else { 0 };
 
             // Submodular-greedy upper bound on OPT for this cell.
             //   OPT ≤ greedy × e / (e - 1) ≈ greedy × 1.582
