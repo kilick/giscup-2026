@@ -1783,7 +1783,11 @@ fn solve_tiled(
                         consecutive_no_improvement += 1;
                         sa_round += 1;
                         if consecutive_no_improvement >= plateau_threshold {
-                            if ils_kicks_done < max_ils_kicks {
+                            // Kick is worthless if there's no time to recover.
+                            // Need at least plateau_threshold + 1 future rounds.
+                            let kick_budget = sub_deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                            let min_kick_budget = 45.0_f64.max(per_tile_budget * (plateau_threshold + 1) as f64);
+                            if ils_kicks_done < max_ils_kicks && kick_budget >= min_kick_budget {
                                 apply_ils_kick(
                                     &mut selected, &mut tile_scores, &tile_data,
                                     tau, ils_kicks_done, seed, sa_round,
@@ -1793,8 +1797,8 @@ fn solve_tiled(
                                 continue;
                             }
                             info!(
-                                "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds ({} kicks used)",
-                                consecutive_no_improvement, ils_kicks_done,
+                                "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds ({} kicks used, kick_budget={:.0}s)",
+                                consecutive_no_improvement, ils_kicks_done, kick_budget,
                             );
                             break;
                         }
@@ -1906,7 +1910,9 @@ fn solve_tiled(
                     // remaining time to the global deadline pool — later
                     // cells will pick up the slack via `sub_deadline` recompute.
                     if consecutive_no_improvement >= plateau_threshold {
-                        if ils_kicks_done < max_ils_kicks {
+                        let kick_budget = sub_deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                        let min_kick_budget = 45.0_f64.max(per_tile_budget * (plateau_threshold + 1) as f64);
+                        if ils_kicks_done < max_ils_kicks && kick_budget >= min_kick_budget {
                             apply_ils_kick(
                                 &mut selected, &mut tile_scores, &tile_data,
                                 tau, ils_kicks_done, seed, sa_round,
@@ -1916,8 +1922,8 @@ fn solve_tiled(
                             continue;
                         }
                         info!(
-                            "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={}, {} kicks used)",
-                            consecutive_no_improvement, sa_round, ils_kicks_done,
+                            "  SA plateau τ={tau} k={k}: stopping after {} non-improving rounds (sa_round={}, {} kicks used, kick_budget={:.0}s)",
+                            consecutive_no_improvement, sa_round, ils_kicks_done, kick_budget,
                         );
                         break;
                     }
