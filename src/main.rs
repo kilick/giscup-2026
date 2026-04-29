@@ -23,7 +23,9 @@ mod optimizer;
 mod precompute;
 mod scheduler;
 mod svg;
+mod team_sa;
 mod tiling;
+
 mod upper_bound;
 mod visibility;
 #[cfg(test)]
@@ -176,6 +178,20 @@ struct Args {
     /// Build with: cargo build --release --features cuda
     #[arg(long, default_value = "false")]
     gpu: bool,
+
+    /// Run CPU and GPU SA concurrently on the same cell with periodic
+    /// best-state exchange (phase-sync team SA). Requires --gpu and CUDA.
+    /// Each thread runs SA for `team_sa_phase` seconds, then both check
+    /// the shared global-best and restart from it if a peer found better.
+    /// Useful in monolithic mode (where one cell = one SA call).
+    #[arg(long, default_value = "false")]
+    team_sa: bool,
+
+    /// Phase length in seconds for --team-sa. 30s default — too short
+    /// causes thrash on shared state and GPU re-init overhead; too long
+    /// and a stuck thread wastes budget before resyncing.
+    #[arg(long, default_value = "30")]
+    team_sa_phase: f64,
 
     /// Enable adaptive parallel search: run many SA instances with diverse
     /// configurations, learn which configs work best, and iteratively refine.
@@ -3044,7 +3060,14 @@ fn main() {
                 // Use GPU SA when available and vis_table exists and dataset is large enough
                 #[cfg(feature = "cuda")]
                 {
-                    if args.gpu && vis_table.is_some() && n >= 500 {
+                    if args.gpu && args.team_sa && vis_table.is_some() && n >= 500 {
+                        info!("  Using TEAM SA (CPU + GPU phase-sync, phase={:.0}s)", args.team_sa_phase);
+                        crate::team_sa::team_sa_timed(
+                            solution, tau, &buildings, &candidates, &rtree,
+                            sub_deadline, eff_temp, vis_table.as_ref().unwrap(),
+                            effective_spu, effective_levy, args.team_sa_phase,
+                        )
+                    } else if args.gpu && vis_table.is_some() && n >= 500 {
                         info!("  Using GPU-accelerated SA delta evaluation");
                         crate::gpu_sa::simulated_annealing_timed_gpu(
                             solution, tau, &buildings, &candidates, &rtree,
